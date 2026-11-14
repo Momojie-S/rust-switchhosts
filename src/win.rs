@@ -1,6 +1,6 @@
 //! Windows 杂项：单实例 mutex、UAC 状态检查、schtasks 开机自启（design.md §5 win.rs）。
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use log::info;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -13,14 +13,16 @@ const AUTOSTART_TASK_NAME: &str = "rust-switchhosts";
 /// 第二实例检测到冲突时弹消息框提示（design.md §4：避免 MCP 端口冲突）。
 /// 评审修正：mutex 创建失败也拒绝启动——hosts-merge.md §5.4 的进程外并发防护依赖它。
 pub fn acquire_single_instance() -> bool {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     let name: Vec<u16> = "rust-switchhosts-single\0".encode_utf16().collect();
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if handle.is_null() {
         let err = unsafe { GetLastError() };
-        message_box_error(&format!("单实例 mutex 创建失败（Win32 错误码 {err}），为避免并发写 hosts 拒绝启动。"));
+        message_box_error(&format!(
+            "单实例 mutex 创建失败（Win32 错误码 {err}），为避免并发写 hosts 拒绝启动。"
+        ));
         return false;
     }
     // 故意不关闭 handle：需要它保持持有到进程结束
@@ -35,7 +37,7 @@ pub fn acquire_single_instance() -> bool {
 pub fn is_elevated() -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -114,7 +116,9 @@ fn ensure_schtasks_ok(out: std::process::Output, what: &str) -> Result<()> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if what.contains("删除") && (stderr.contains("找不到") || stderr.contains("ERROR: The system cannot find")) {
+    if what.contains("删除")
+        && (stderr.contains("找不到") || stderr.contains("ERROR: The system cannot find"))
+    {
         return Ok(());
     }
     Err(anyhow!("{what}失败: {stderr}"))
@@ -122,7 +126,9 @@ fn ensure_schtasks_ok(out: std::process::Output, what: &str) -> Result<()> {
 
 /// 独立消息框（启动失败/重复启动提示；不依赖 egui）
 pub fn message_box_error(text: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+    };
     let title: Vec<u16> = "rust-switchhosts\0".encode_utf16().collect();
     let body: Vec<u16> = format!("{text}\0").encode_utf16().collect();
     unsafe {
@@ -132,6 +138,104 @@ pub fn message_box_error(text: &str) {
             title.as_ptr(),
             MB_OK | MB_ICONERROR | MB_SETFOREGROUND,
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 全局热键（feature-pack-v0.2.md §2.3）：Alt+Shift+S 唤起/隐藏主窗口
+// ---------------------------------------------------------------------------
+
+/// 热键监听线程句柄：持线程 id（跨线程投递 WM_QUIT）与 join。
+/// 线程退出时 Windows 自动注销其注册的热键（平台语义）——这是
+/// 「停用后再启用可重新注册」的前提。
+pub struct HotkeyHandle {
+    pub thread_id: u32,
+    join: std::thread::JoinHandle<()>,
+}
+
+impl HotkeyHandle {
+    /// 停止热键监听（设置关闭 / 端到端清理时调用）
+    pub fn stop(self) {
+        use windows_sys::Win32::Foundation::{LPARAM, WPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        unsafe {
+            PostThreadMessageW(self.thread_id, WM_QUIT, 0 as WPARAM, 0 as LPARAM);
+        }
+        let _ = self.join.join();
+    }
+}
+
+const HOTKEY_ID: i32 = 1;
+/// 固定热键 Alt+Shift+S（'S'；v1 不做自定义键位，见设计文档 §2.3）
+const HOTKEY_VK_S: u32 = 0x53;
+
+/// 注册全局热键并启动监听线程（独立线程 GetMessageW 循环，不占 UI 消息泵）。
+/// 成功经 channel 回传 thread_id；注册失败（被占用等）返回 Err——调用方写
+/// `AppState.hotkey_error` 显式可见，不中断启动。
+pub fn spawn_hotkey_thread(
+    waker: std::sync::Arc<crate::state::Waker>,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<HotkeyHandle, String> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, TranslateMessage, WM_HOTKEY,
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<u32, String>>();
+    let join = std::thread::spawn(move || {
+        let thread_id = unsafe { GetCurrentThreadId() };
+        // hwnd=NULL：WM_HOTKEY 投递到调用线程消息队列（GetMessageW 可收；
+        // RegisterHotKey 不接受 HWND_MESSAGE，会报 1400 无效句柄）
+        let ok = unsafe {
+            RegisterHotKey(
+                std::ptr::null_mut(),
+                HOTKEY_ID,
+                MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                HOTKEY_VK_S,
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            let _ = tx.send(Err(format!(
+                "热键注册失败（Win32 错误码 {err}，可能被其他程序占用）"
+            )));
+            return;
+        }
+        let _ = tx.send(Ok(thread_id));
+        info!("全局热键 Alt+Shift+S 已注册");
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        loop {
+            // 0 = WM_QUIT；-1 = 错误；>0 = 继续分发
+            let r = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
+            if r <= 0 {
+                break;
+            }
+            if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
+                // swap(true)：重复触发只置位一次，消费端 swap(false) 防丢按
+                flag.swap(true, std::sync::atomic::Ordering::SeqCst);
+                waker.wake();
+            }
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        info!("热键线程退出（Windows 已自动注销热键）");
+    });
+    match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        Ok(Ok(thread_id)) => Ok(HotkeyHandle { thread_id, join }),
+        Ok(Err(e)) => {
+            let _ = join.join();
+            Err(e)
+        }
+        Err(_) => {
+            // 线程卡死（不应发生）：放弃 join，直接报错；进程退出时 OS 清理
+            Err("热键线程启动超时".to_string())
+        }
     }
 }
 
@@ -172,5 +276,25 @@ mod tests {
             stderr: b"Access denied".to_vec(),
         };
         assert!(ensure_schtasks_ok(real_err, "删除自启任务").is_err());
+    }
+
+    #[test]
+    fn t_hotkey_register_stop_reregister() {
+        // 生命周期（feature-pack-v0.2.md §5 风险 7）：注册 → 停止 → 再注册成功。
+        // 同时验证 HotkeyHandle 停止句柄设计与「线程退出自动注销」平台语义
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let waker = Arc::new(crate::state::Waker::default());
+        let flag = Arc::new(AtomicBool::new(false));
+
+        let h1 = spawn_hotkey_thread(waker.clone(), flag.clone()).expect("首次注册应成功");
+        assert_ne!(h1.thread_id, 0);
+        h1.stop();
+        // 停止后立刻再注册（若注销未生效会因占用而失败）
+        let h2 = spawn_hotkey_thread(waker, flag.clone())
+            .expect("停止后重新注册应成功（线程退出自动注销）");
+        h2.stop();
+        // 未按热键时 flag 不被误触发
+        assert!(!flag.load(Ordering::SeqCst));
     }
 }

@@ -78,11 +78,11 @@
 | `mcp.rs` | axum `POST /mcp` JSON-RPC + 10 个工具分发 | 工具集 = GUI 可操作内容（设置类不进 MCP）；规范见 mcp-api.md，含单测 |
 | `tray.rs` | tray-icon 构建与菜单（每条目 CheckMenuItem 开关、打开窗口、刷新全部、退出） | 官方 egui.rs 示例模式 |
 | `ui.rs` | eframe 主窗口 | 交互见 §10 |
-| `win.rs` | Windows 杂项：单实例 mutex、schtasks 开机自启（`/RL HIGHEST`）、UAC 状态检查 | 自启开关放 UI 设置区 |
+| `win.rs` | Windows 杂项：单实例 mutex、schtasks 开机自启（`/RL HIGHEST`）、UAC 状态检查、全局热键线程（Alt+Shift+S，HotkeyHandle 停止句柄） | 自启与热键开关放 UI 设置区 |
 
 ## 6. 依赖（实现时取 crates.io 当前最新稳定版，不在文档锁版本）
 
-eframe（egui）、tray-icon、tokio、axum、reqwest（rustls-tls）、serde + serde_json、anyhow、log + env_logger（日志文件写 `%APPDATA%\rust-switchhosts\logs`）、dirs、uuid（v4）、chrono（时间展示）、embed-manifest + embed-resource（build.rs 用）、windows-sys（单实例/提权检查/消息框）、tower（dev-dependency，axum oneshot 测试用）。
+eframe（egui）、tray-icon、tokio、axum、reqwest（rustls-tls）、serde + serde_json、anyhow、log + env_logger（日志文件写 `%APPDATA%\rust-switchhosts\logs`）、dirs、uuid（v4）、chrono（时间展示）、futures（join_all 并发解析）、rfd（导出保存对话框，最新稳定线）、embed-manifest + embed-resource（build.rs 用）、windows-sys（单实例/提权检查/消息框/全局热键）、tower（dev-dependency，axum oneshot 测试用）。
 
 cargo（1.100+）默认对未使用依赖告警，构建时留意清理，作为 AGENTS.md §4.7「依赖保持精简」的例行检查手段。
 
@@ -108,20 +108,26 @@ cargo（1.100+）默认对未使用依赖告警，构建时留意清理，作为
       "title": "dev",
       "kind": "local",
       "on": false,
-      "content": "127.0.0.1 example.local"
+      "content": "127.0.0.1 example.local",
+      "deleted_at_ms": null
     }
   ],
   "settings": {
     "mcp_enabled": true,
     "mcp_port": 17877,
     "flush_dns_after_apply": true,
-    "autostart": false
+    "autostart": false,
+    "ui_font_scale": 1.0,
+    "hotkey_enabled": true,
+    "post_apply_cmd": null
   }
 }
 ```
 
 - 条目正文内联存储（个人规模足够，不做多文件拆分）
 - 所有写盘走 tmp + rename
+- `deleted_at_ms`：回收站软删时间（v0.2 feature-pack-v0.2.md §2.6；None=活跃）
+- 新增 settings 字段均有 serde default，旧 config.json 直接兼容（v0.2）
 
 ### 7.2 首启导入（`%APPDATA%` 无 config.json 时执行一次）
 
@@ -152,7 +158,10 @@ cargo（1.100+）默认对未使用依赖告警，构建时留意清理，作为
 - 右侧编辑区（随选中条目切换）：
   - local：多行等宽编辑器 + 保存按钮（显式保存，不做自动保存）
   - remote：url 输入框、刷新间隔（秒）、上次刷新时间、「立即刷新」按钮、缓存正文只读预览
-- 底部状态栏：上次 apply 结果（成功时间/错误详情）、MCP server 状态（端口/已启动）、提权状态
+- 底部状态栏：上次 apply 结果（成功时间/字节数/遗留剥离/**可疑行数**/错误详情/**后置命令错误**）、MCP server 状态（端口/已启动）、**热键注册错误**、提权状态、最近业务错误与通知
+- 左侧列表底部：**「回收站 (N)」**（软删条目列表窗口：恢复/彻底删除）、**「导出…」**（条目归档 JSON / 合并结果全文，rfd 保存对话框）
+- 左侧列表顶部：**过滤框**（大小写不敏感子串匹配标题/内容/url，v0.2）
+- 全局热键 Alt+Shift+S：唤起/隐藏主窗口（settings.hotkey_enabled 可关；注册失败在状态栏显式提示）
 
 ### 设置窗口（ui.rs 内 egui::Window）
 
@@ -161,6 +170,9 @@ cargo（1.100+）默认对未使用依赖告警，构建时留意清理，作为
 - 「启动 MCP」开关（settings.mcp_enabled）+ MCP 端口输入框（改动 → MCP server 热重启，状态栏同步反映）
 - 「apply 后自动 flushdns」开关（settings.flush_dns_after_apply）
 - 「开机自启」开关（settings.autostart；提权构建下 schtasks 直接生效；非提权调试构建失败须显式反馈）
+- 「界面字号」缩放（settings.ui_font_scale，0.8–2.0，×系统 DPI 即时生效）
+- 「全局热键」开关（settings.hotkey_enabled，Alt+Shift+S）
+- 「apply 后置命令」（settings.post_apply_cmd，apply 成功后后台执行 cmd /C；失败经状态栏显式提示）
 - 当前提权状态只读展示
 
 ### 托盘（tray.rs）
@@ -193,12 +205,15 @@ cargo（1.100+）默认对未使用依赖告警，构建时留意清理，作为
 6. ZCode 配置 `{"mcpServers": {"rust-switchhosts": {"type": "http", "url": "http://127.0.0.1:17877/mcp"}}}`，让 agent 实际调用切换并复核 hosts
 7. 负向：`cargo run --no-default-features`（未提权）下触发写 hosts → 得到明确权限错误反馈，程序不崩
 8. 设置区关掉「启动 MCP」→ 17877 连接拒绝；开启并改端口 → 新端口 curl 三连可用、旧端口连接拒绝
+9. **v0.2 手动项**（feature-pack-v0.2.md §5）：Alt+Shift+S 唤起/隐藏循环 20 次；字号四档目测（0.8/1.0/1.5/2.0）；过滤框输入关键词看列表/计数；删除 → 回收站恢复/彻底删除；导出两种格式落盘核对；后置命令配置后 apply 看状态栏反馈
+
 
 ## 13. 非目标（v1 明确不做）
 
-- hosts 变更历史/快照（旧版有，个人不需要）
+- hosts 变更历史/快照（旧版有，个人不需要；v0.2 的回收站是**条目级软删**，不是 hosts 内容历史，二者不冲突）
 - 主题切换、多语言
 - MCP token 鉴权（仅 127.0.0.1 + 本机使用；将来需要再加）
 - 跨平台（macOS/Linux）
 - remote 条目正文编辑（只读缓存预览）
 - 其他工具（如 old 版 SwitchHosts 3.x）配置导入
+- v0.2 特性包内排除项见 feature-pack-v0.2.md §1.3（云同步/变量模板/定时切换/退出恢复默认 hosts/泛域名等）

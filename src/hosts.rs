@@ -124,8 +124,51 @@ fn sanitize_block_lines(text: &str) -> Vec<String> {
 /// 索引错位，且保证遗留剥离不会命中自有区块内部的注入标记（红队 P0-1 修复）。
 ///
 /// 幂等：对已合并文件按相同条目再次合并，输出不变（t_idempotent 验证）。
+/// 可疑行统计（feature-pack-v0.2.md §2.8）：不符合 `<IP> + 1..n 个主机名`
+/// 格式的非注释非空行数。统计对象 = 调用方给定全文（apply 侧传合并后落盘
+/// 全文）。纯提示性计数，不改行为、不阻断（宽容解析原则不变）。
+pub fn count_suspicious_lines(content: &str) -> usize {
+    content
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                return false;
+            }
+            // 行尾 # 注释容忍：`1.2.3.4 host # 说明` 是合法 hosts 行
+            let body = line.split('#').next().unwrap_or("").trim();
+            if body.is_empty() {
+                return false;
+            }
+            !is_valid_hosts_entry(body)
+        })
+        .count()
+}
+
+/// `IP 主机名...` 格式校验：IP 用 std 解析（v4/v6），主机名 ASCII [A-Za-z0-9._-]
+fn is_valid_hosts_entry(body: &str) -> bool {
+    let mut parts = body.split_whitespace();
+    let Some(ip) = parts.next() else {
+        return false;
+    };
+    if ip.parse::<std::net::Ipv4Addr>().is_err() && ip.parse::<std::net::Ipv6Addr>().is_err() {
+        return false;
+    }
+    let hosts: Vec<&str> = parts.collect();
+    !hosts.is_empty()
+        && hosts.iter().all(|h| {
+            !h.is_empty()
+                && h.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        })
+}
+
 pub fn merge_hosts(original: &str, rendered_block: &str) -> MergeResult {
-    let eol = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let normalized = original.replace("\r\n", "\n");
     let mut lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
     // 空文件 split 出一个 ""，清空避免输出以空行开头
@@ -142,7 +185,8 @@ pub fn merge_hosts(original: &str, rendered_block: &str) -> MergeResult {
     // 有 START 无 END → 删 START 到文件尾（同遗留策略）
     let mut insert_orig_idx: Option<usize> = None;
     let mut scan_from = 0usize;
-    while let Some(s) = (scan_from..n).find(|&k| !removed[k] && is_marker(&lines[k], MANAGED_START)) {
+    while let Some(s) = (scan_from..n).find(|&k| !removed[k] && is_marker(&lines[k], MANAGED_START))
+    {
         had_managed_block = true;
         if insert_orig_idx.is_none() {
             insert_orig_idx = Some(s);
@@ -166,7 +210,8 @@ pub fn merge_hosts(original: &str, rendered_block: &str) -> MergeResult {
     // —— 标记遗留区块（反复剥离直至无残留；无 END 时其后全部视为遗留）——
     // 位于自有区块内部的遗留标记已随区块标记删除，天然跳过（注入防御核心）
     let mut scan_from = 0usize;
-    while let Some(s) = (scan_from..n).find(|&k| !removed[k] && is_marker(&lines[k], LEGACY_START)) {
+    while let Some(s) = (scan_from..n).find(|&k| !removed[k] && is_marker(&lines[k], LEGACY_START))
+    {
         legacy_stripped = true;
         match (s + 1..n).find(|&k| !removed[k] && is_marker(&lines[k], LEGACY_END)) {
             Some(e) => {
@@ -297,12 +342,21 @@ mod tests {
             assert_eq!(&out_lines[i], orig_line, "line {i} diverged");
         }
         // Tailscale 段保留
-        assert!(r.content.contains("10.147.18.20     host.taile745e6.ts.net"));
-        assert!(r.content.contains("100.101.102.103  other.taile745e6.ts.net"));
+        assert!(
+            r.content
+                .contains("10.147.18.20     host.taile745e6.ts.net")
+        );
+        assert!(
+            r.content
+                .contains("100.101.102.103  other.taile745e6.ts.net")
+        );
         // 新区块落位
         assert!(r.content.contains(MANAGED_START));
         assert!(r.content.contains(MANAGED_END));
-        assert!(r.content.contains("(remote: https://raw.hellogithub.com/hosts)"));
+        assert!(
+            r.content
+                .contains("(remote: https://raw.hellogithub.com/hosts)")
+        );
     }
 
     #[test]
@@ -317,7 +371,9 @@ mod tests {
         assert!(r.content.starts_with("# head\n"));
         assert!(r.content.contains("\n# tail\n"));
         // 无自有标记 → 新区块追加在文件尾
-        assert!(r.content.ends_with(MANAGED_END) || r.content.ends_with(&format!("{MANAGED_END}\n")));
+        assert!(
+            r.content.ends_with(MANAGED_END) || r.content.ends_with(&format!("{MANAGED_END}\n"))
+        );
         assert!(r.content.contains("# [dev] begin (local)"));
     }
 
@@ -360,7 +416,10 @@ mod tests {
     fn t_eol_preserve() {
         let block = render_block(&[entry("dev", "127.0.0.1 dev.local")]);
         // CRLF 进 CRLF 出（每个 \n 前面都是 \r）
-        let r_crlf = merge_hosts("a\r\n# --- RUST_SWITCHHOSTS_CONTENT_START ---\r\nold\r\n# --- RUST_SWITCHHOSTS_CONTENT_END ---\r\nb", &block);
+        let r_crlf = merge_hosts(
+            "a\r\n# --- RUST_SWITCHHOSTS_CONTENT_START ---\r\nold\r\n# --- RUST_SWITCHHOSTS_CONTENT_END ---\r\nb",
+            &block,
+        );
         assert!(r_crlf.content.contains("a\r\n"));
         assert!(r_crlf.content.contains("\r\n# [dev] begin"));
         assert!(r_crlf.content.contains("\r\nb"));
@@ -370,7 +429,10 @@ mod tests {
             "CRLF 输出中不得有孤立 LF"
         );
         // LF 进 LF 出
-        let r_lf = merge_hosts("a\n# --- RUST_SWITCHHOSTS_CONTENT_START ---\nold\n# --- RUST_SWITCHHOSTS_CONTENT_END ---\nb", &block);
+        let r_lf = merge_hosts(
+            "a\n# --- RUST_SWITCHHOSTS_CONTENT_START ---\nold\n# --- RUST_SWITCHHOSTS_CONTENT_END ---\nb",
+            &block,
+        );
         assert!(r_lf.content.contains("a\n"));
         assert!(r_lf.content.contains("\n# [dev] begin"));
         assert!(!r_lf.content.contains("\r"));
@@ -383,7 +445,9 @@ mod tests {
             remote_entry("github", "https://raw.hellogithub.com/hosts", "# gh"),
             entry("dev", "127.0.0.1 dev.local"),
         ]);
-        let gh = block.find("# [github] begin (remote: https://raw.hellogithub.com/hosts)").expect("github begin");
+        let gh = block
+            .find("# [github] begin (remote: https://raw.hellogithub.com/hosts)")
+            .expect("github begin");
         let dev = block.find("# [dev] begin (local)").expect("dev begin");
         assert!(gh < dev, "entries must render in given order");
         // 「off 条目不出现」的过滤责任在 App::rendered_block（state.rs），见其专属测试
@@ -443,7 +507,10 @@ mod tests {
         ]);
         let lines: Vec<&str> = block.split('\n').collect();
         assert_eq!(lines[0], MANAGED_START);
-        assert_eq!(lines[1], "# [github] begin (remote: https://raw.hellogithub.com/hosts)");
+        assert_eq!(
+            lines[1],
+            "# [github] begin (remote: https://raw.hellogithub.com/hosts)"
+        );
         assert_eq!(lines[2], "# gh");
         assert_eq!(lines[3], "# [github] end");
         assert_eq!(lines[4], "# [dev] begin (local)");
@@ -480,10 +547,24 @@ mod tests {
         // 条目正文含四类标记行 → render 剔除该行，其余正文逐字保留
         let content = "140.82.113.25 alive.github.com\n# --- SWITCHHOSTS_CONTENT_START ---\n# --- RUST_SWITCHHOSTS_CONTENT_END ---\n# --- SWITCHHOSTS_CONTENT_END ---\n# --- RUST_SWITCHHOSTS_CONTENT_START ---\n1.2.3.4 keep.example";
         let block = render_block(&[remote_entry("github", "https://x.test/hosts", content)]);
-        assert!(!block.lines().any(|l| l.trim() == LEGACY_START), "遗留 START 不得嵌入");
-        assert!(!block.lines().any(|l| l.trim() == LEGACY_END), "遗留 END 不得嵌入");
-        assert_eq!(block.lines().filter(|l| l.trim() == MANAGED_END).count(), 1, "仅区块自身尾 END");
-        assert_eq!(block.lines().filter(|l| l.trim() == MANAGED_START).count(), 1, "仅区块自身首 START");
+        assert!(
+            !block.lines().any(|l| l.trim() == LEGACY_START),
+            "遗留 START 不得嵌入"
+        );
+        assert!(
+            !block.lines().any(|l| l.trim() == LEGACY_END),
+            "遗留 END 不得嵌入"
+        );
+        assert_eq!(
+            block.lines().filter(|l| l.trim() == MANAGED_END).count(),
+            1,
+            "仅区块自身尾 END"
+        );
+        assert_eq!(
+            block.lines().filter(|l| l.trim() == MANAGED_START).count(),
+            1,
+            "仅区块自身首 START"
+        );
         // 除注入行外正文逐字保留
         assert!(block.contains("140.82.113.25 alive.github.com"));
         assert!(block.contains("1.2.3.4 keep.example"));
@@ -492,10 +573,15 @@ mod tests {
     #[test]
     fn t_merge_rejects_marker_in_block() {
         // 纵深防御：绕过 render 直调 merge，传入含标记行的 rendered_block → 消毒
-        let poisoned = format!("{MANAGED_START}\n# [evil] begin (local)\n127.0.0.1 evil.local\n{MANAGED_END}\n{LEGACY_START}\n# [evil] end\n{MANAGED_END}");
+        let poisoned = format!(
+            "{MANAGED_START}\n# [evil] begin (local)\n127.0.0.1 evil.local\n{MANAGED_END}\n{LEGACY_START}\n# [evil] end\n{MANAGED_END}"
+        );
         let original = "prefix\n";
         let r = merge_hosts(original, &poisoned);
-        assert!(!r.content.lines().any(|l| l.trim() == LEGACY_START), "block 内的遗留 START 不得落盘");
+        assert!(
+            !r.content.lines().any(|l| l.trim() == LEGACY_START),
+            "block 内的遗留 START 不得落盘"
+        );
         assert_eq!(r.content.matches(MANAGED_START).count(), 1);
         assert!(r.content.contains("127.0.0.1 evil.local"), "正常正文保留");
         assert!(r.content.starts_with("prefix\n"));
@@ -520,7 +606,10 @@ mod tests {
         assert!(!r.content.contains(LEGACY_START));
         assert!(r.content.contains("prefix\n"));
         assert!(r.content.contains("suffix\n"));
-        assert!(r.content.contains("10.147.18.20 host.taile745e6.ts.net"), "区块下方区块外内容必须保真");
+        assert!(
+            r.content.contains("10.147.18.20 host.taile745e6.ts.net"),
+            "区块下方区块外内容必须保真"
+        );
         assert!(r.content.contains("127.0.0.1 dev.local"));
         // 幂等
         let r2 = merge_hosts(&r.content, &block);
@@ -534,7 +623,11 @@ mod tests {
         let block = render_block(&[entry("dev", "127.0.0.1 dev.local")]);
         let r = merge_hosts(original, &block);
         assert!(!r.had_managed_block);
-        assert_eq!(r.content.matches(MANAGED_END).count(), 1, "孤儿 END 清理，仅存区块内 END");
+        assert_eq!(
+            r.content.matches(MANAGED_END).count(),
+            1,
+            "孤儿 END 清理，仅存区块内 END"
+        );
         assert!(r.content.contains("a\n"));
         assert!(r.content.contains("\nb"));
         assert!(r.content.contains("127.0.0.1 dev.local"));
@@ -555,6 +648,30 @@ mod tests {
             assert!(r.content.contains(keep), "lost: {keep}");
         }
         assert!(!r.content.contains("old\r\n") && !r.content.contains("\rold"));
+    }
+
+    #[test]
+    fn t_count_suspicious_lines() {
+        // 合法行不计：v4/v6、多主机名、tab 分隔、行尾 # 注释、注释行、空行
+        let good = "127.0.0.1 localhost\n\
+            ::1 localhost\n\
+            0.0.0.0 a.example.com b.example.com\n\
+            1.2.3.4\thost.example.com\n\
+            5.6.7.8 host.example.com # 行尾注释\n\
+            # 全行注释\n\
+            \n   \n";
+        assert_eq!(count_suspicious_lines(good), 0);
+        // 可疑行计数：非法 IP / 缺主机名 / 缺 IP / 非法主机名字符 / 一行多个问题各计 1
+        let bad = "300.1.2.3 host\n\
+            1.2.3.4\n\
+            localhost only\n\
+            1.2.3.4 host!\n\
+            9.9.9.9 bad!host x.y\n";
+        assert_eq!(count_suspicious_lines(bad), 5);
+        // 混合：可疑行数只计可疑部分；整行只剩注释（# 前无内容）不算可疑
+        let mixed = "# c\n1.1.1.1 ok\nbroken line\n2.2.2.2 ok2 # trailing\n#only-comment\n";
+        assert_eq!(count_suspicious_lines(mixed), 1);
+        assert_eq!(count_suspicious_lines(""), 0);
     }
 
     #[test]

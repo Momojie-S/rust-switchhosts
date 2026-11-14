@@ -77,7 +77,16 @@
    - 首次写额外固定 `%APPDATA%\rust-switchhosts\hosts.bak-first`（存在则不再覆盖）
 4. **原子写**：临时文件写在 hosts **同目录**（`drivers\etc\` 下——同卷才能 rename），文件名带随机后缀（`hosts.rust-switchhosts-<uuid>.tmp`，防并发残留误用）→ `fs::rename` **直接替换**目标（Windows 语义为 MoveFileExW REPLACE_EXISTING，不存在「系统短暂无 hosts」窗口）。**进程内并发**由调用方（state 层）的写管线锁串行化——单实例 mutex 只防跨进程，进程内的 apply/persist 并发必须由 `App` 持有的互斥锁保证（2026-11-14 评审修正：原「单实例保证无并发写」论证不覆盖进程内）。
 5. **flushdns**：`ipconfig /flushdns`（仅当 `settings.flush_dns_after_apply`；以 CREATE_NO_WINDOW 后台执行，避免 GUI 进程闪控制台窗口；失败记录日志不阻断）
-6. 返回 `ApplyReport { ok, bytes_written, backup_path, legacy_stripped, error }`；**失败必须显式上抛**（UI 状态栏 + MCP isError），禁止静默
+6. 返回 `ApplyReport { ok, bytes_written, backup_path, legacy_stripped, invalid_lines, error }`；**失败必须显式上抛**（UI 状态栏 + MCP isError），禁止静默
+
+### 5.1 可疑行统计 `invalid_lines`（feature-pack-v0.2.md §2.8）
+
+- **定义**：合并后落盘全文中，不符合「`<IPv4|IPv6> + 1..n 个主机名`」格式的非注释、非空行数；行尾 `#` 注释剥离后校验（`1.2.3.4 host # 说明` 是合法行），整行只有注释不计
+- **语义**：**纯提示性计数**——不改行为、不阻断写盘、不修改任何内容（宽容解析原则不变）；用于帮用户发现手误（如 `300.1.2.3`、缺主机名、非法字符）
+- **透出点**：`ApplyReport.invalid_lines` → UI 状态栏「可疑行:N」+ MCP `apply_hosts` 返回 + /health `last_apply.invalid_lines`
+- 实现：`hosts.rs::count_suspicious_lines` 纯函数（单测 t_count_suspicious_lines）
+
+另：apply 成功后若 `settings.post_apply_cmd` 非空，以 `cmd /C` 后台执行（CREATE_NO_WINDOW，15s 超时），结果经 `ApplyStatus.post_cmd_error` 异步显式可见（不并入 ok、不阻断）；统计与后置命令均不改「唯一允许写系统 hosts 的路径 = apply.rs」边界。
 
 编码：读入严格按 UTF-8 解码——**解码失败时 apply 显式失败**（备份照做、hosts 不写、错误上抛），不做 lossy 兜底回写（lossy 会把非 UTF-8 字节永久替换为 U+FFFD，违反区块外逐字节保留）。hosts 文件实际以 ASCII 为主；写出 UTF-8 无 BOM。
 
@@ -108,3 +117,5 @@
 | t_legacy_inside_managed | 历史文件的自有区块内含遗留 START（旧版注入残留）→ 先整块替换再剥遗留，区块外内容不受影响 |
 | t_orphan_end_only | 文件只有孤儿 END（无 START）→ 清理后追加新区块 |
 | t_mixed_eol | 混合换行（含孤立 \r）→ 含 \r\n 即整体 CRLF，区块外内容逐行保真 |
+| t_legacy_no_end_before_managed | legacy START（无 END）在自有区块之前 → 剥到 EOF 追加新区块 |
+| t_count_suspicious_lines | 可疑行统计：合法行（v4/v6/多主机名/tab/行尾 # 注释/注释行/空行）=0；非法 IP/缺主机名/缺 IP/非法字符各计 1；混合计数 |

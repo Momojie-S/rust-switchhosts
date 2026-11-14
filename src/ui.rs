@@ -63,8 +63,20 @@ pub struct UiApp {
     elevated: bool,
     /// 最近业务错误（apply 失败/刷新失败/设置失败等），状态栏展示（评审 P2 泛化）
     last_error: Arc<StdMutex<Option<String>>>,
+    /// 非错误类通知（导出成功等），状态栏蓝色展示
+    last_info: Arc<StdMutex<Option<String>>>,
     /// toggle 失败 → muda 菜单勾选已本地翻转而 state 未变 → 强制重建托盘菜单
     tray_dirty_flag: Arc<StdMutex<bool>>,
+    /// 左侧列表过滤框（大小写不敏感子串：标题/内容/url；feature-pack-v0.2.md §2.1）
+    filter: String,
+    /// 全局热键触发标志（win.rs 线程置位，logic() swap 消费）
+    hotkey_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// 窗口可见性自持（#3655：不依赖 ViewportInfo；热键 toggle 依据）
+    window_visible: bool,
+    show_trashcan: bool,
+    /// 回收站「彻底删除」确认（持有条目 id）
+    purge_confirm: Option<String>,
+    show_export: bool,
 }
 
 #[derive(Default)]
@@ -77,11 +89,17 @@ struct AddDraft {
 }
 
 impl UiApp {
-    pub fn new(app: App) -> anyhow::Result<Self> {
+    pub fn new(app: App, hotkey_flag: Arc<std::sync::atomic::AtomicBool>) -> anyhow::Result<Self> {
         let tray = Tray::new()?;
         let id_map = tray.rebuild_menu(&app);
         let signature = app.entries_signature();
-        let selected_id = app.read_state().entries.first().map(|e| e.id.clone());
+        // 初始选中第一个**活跃**条目（config 可能带回收站数据，评审 P2-5）
+        let selected_id = app
+            .read_state()
+            .entries
+            .iter()
+            .find(|e| e.active())
+            .map(|e| e.id.clone());
         Ok(Self {
             app,
             tray,
@@ -100,7 +118,14 @@ impl UiApp {
             },
             elevated: crate::win::is_elevated(),
             last_error: Arc::new(StdMutex::new(None)),
+            last_info: Arc::new(StdMutex::new(None)),
             tray_dirty_flag: Arc::new(StdMutex::new(false)),
+            filter: String::new(),
+            hotkey_flag,
+            window_visible: true,
+            show_trashcan: false,
+            purge_confirm: None,
+            show_export: false,
         })
     }
 
@@ -112,11 +137,13 @@ impl UiApp {
     }
 
     fn current_entry(&self, id: &str) -> Option<Entry> {
+        // 只返回活跃条目（评审 P2-4：MCP 软删当前选中条目后，编辑区不得继续
+        // 渲染幽灵条目；draw_editor 拿不到 → selected_id 置空回退选择态）
         self.app
             .read_state()
             .entries
             .iter()
-            .find(|e| e.id == id)
+            .find(|e| e.id == id && e.active())
             .cloned()
     }
 
@@ -163,8 +190,13 @@ impl UiApp {
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
             let open = matches!(
                 ev,
-                TrayIconEvent::Click { button: MouseButton::Left, .. }
-                    | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
             );
             if open {
                 self.show_window(ctx);
@@ -172,9 +204,10 @@ impl UiApp {
         }
     }
 
-    fn show_window(&self, ctx: &Context) {
+    fn show_window(&mut self, ctx: &Context) {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.window_visible = true;
     }
 
     fn quit(&self) {
@@ -206,8 +239,15 @@ impl UiApp {
             self.last_signature = sig;
             *self.tray_dirty_flag.lock().expect("tray_dirty") = false;
         }
-        // 清理已删除条目的草稿
-        let ids: Vec<String> = self.app.read_state().entries.iter().map(|e| e.id.clone()).collect();
+        // 清理已消失条目的草稿（软删条目也清——编辑区不会再显示它）
+        let ids: Vec<String> = self
+            .app
+            .read_state()
+            .entries
+            .iter()
+            .filter(|e| e.active())
+            .map(|e| e.id.clone())
+            .collect();
         self.drafts.retain(|k, _| ids.iter().any(|i| i == k));
         self.remote_drafts.retain(|k, _| ids.iter().any(|i| i == k));
     }
@@ -241,14 +281,46 @@ impl UiApp {
             .default_size(240.0)
             .show(ui, |ui| {
                 ui.add_space(6.0);
-                // 克隆快照，避免在闭包里持锁
+                // 过滤框（feature-pack-v0.2.md §2.1）：大小写不敏感子串
+                // 命中 title ∨ content ∨ url 任一字段
+                let filter_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("过滤：标题/内容/url")
+                        .desired_width(ui.available_width()),
+                );
+                if filter_resp.changed() {
+                    // 选中态保护：当前选中被滤掉 → 切到过滤结果首项（§2.1）
+                    let f = self.filter.trim().to_lowercase();
+                    let still_visible = self.selected_id.as_deref().is_some_and(|sel| {
+                        self.app
+                            .read_state()
+                            .entries
+                            .iter()
+                            .any(|e| e.id == sel && e.active() && self.matches_filter(e, &f))
+                    });
+                    if !still_visible {
+                        self.selected_id = self
+                            .app
+                            .read_state()
+                            .entries
+                            .iter()
+                            .find(|e| e.active() && self.matches_filter(e, &f))
+                            .map(|e| e.id.clone());
+                    }
+                }
+                ui.separator();
+                // 克隆快照，避免在闭包里持锁；列表只显示活跃条目（回收站另开窗口）
+                let f = self.filter.trim().to_lowercase();
                 let entries: Vec<(String, String, EntryKind, bool)> = self
                     .app
                     .read_state()
                     .entries
                     .iter()
+                    .filter(|e| e.active())
+                    .filter(|e| f.is_empty() || self.matches_filter(e, &f))
                     .map(|e| (e.id.clone(), e.title.clone(), e.kind, e.on))
                     .collect();
+                let shown = entries.len();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (id, title, kind, on) in entries {
                         let selected = self.selected_id.as_deref() == Some(id.as_str());
@@ -258,7 +330,10 @@ impl UiApp {
                                 EntryKind::Local => "📄",
                             };
                             let mut checked = on;
-                            if ui.checkbox(&mut checked, format!("{icon} {title}")).changed() {
+                            if ui
+                                .checkbox(&mut checked, format!("{icon} {title}"))
+                                .changed()
+                            {
                                 self.spawn_toggle(&id, !on);
                             }
                             if ui.selectable_label(selected, title).clicked() {
@@ -267,6 +342,20 @@ impl UiApp {
                         });
                     }
                 });
+                if !f.is_empty() {
+                    let total = self
+                        .app
+                        .read_state()
+                        .entries
+                        .iter()
+                        .filter(|e| e.active())
+                        .count();
+                    if shown == 0 {
+                        ui.colored_label(Color32::GRAY, "无匹配条目");
+                    } else {
+                        ui.weak(format!("{shown}/{total} 条"));
+                    }
+                }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -280,8 +369,27 @@ impl UiApp {
                             self.show_delete_confirm = true;
                         }
                     });
+                    ui.horizontal(|ui| {
+                        let trashed = self.app.trashed_count();
+                        if ui.button(format!("回收站 ({trashed})")).clicked() {
+                            self.show_trashcan = !self.show_trashcan;
+                        }
+                        if ui.button("导出…").clicked() {
+                            self.show_export = true;
+                        }
+                    });
                 });
             });
+    }
+
+    /// 过滤匹配（§2.1）：大小写不敏感子串命中 title/content/url 任一
+    fn matches_filter(&self, e: &Entry, f: &str) -> bool {
+        if f.is_empty() {
+            return true;
+        }
+        e.title.to_lowercase().contains(f)
+            || e.content.to_lowercase().contains(f)
+            || e.url.as_deref().unwrap_or("").to_lowercase().contains(f)
     }
 
     fn draw_editor(&mut self, ui: &mut egui::Ui) {
@@ -346,7 +454,11 @@ impl UiApp {
             });
         }
         if save_clicked {
-            let content = self.drafts.get(&entry.id).map(|d| d.text.clone()).unwrap_or_default();
+            let content = self
+                .drafts
+                .get(&entry.id)
+                .map(|d| d.text.clone())
+                .unwrap_or_default();
             let app = self.app.clone();
             let err = self.last_error.clone();
             let id = entry.id.clone();
@@ -378,7 +490,9 @@ impl UiApp {
                 base_url: entry.url.clone().unwrap_or_default(),
                 base_interval: entry.refresh_interval_sec.unwrap_or(3600),
             });
-        if draft.url == draft.base_url && draft.interval == draft.base_interval && draft.dirty(entry)
+        if draft.url == draft.base_url
+            && draft.interval == draft.base_interval
+            && draft.dirty(entry)
         {
             // 用户没改过，外部已更新 → 跟随
             *draft = RemoteDraft {
@@ -419,7 +533,10 @@ impl UiApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let url_ok = draft.url.starts_with("http://") || draft.url.starts_with("https://");
-                if ui.add_enabled(dirty && url_ok, egui::Button::new("保存设置")).clicked() {
+                if ui
+                    .add_enabled(dirty && url_ok, egui::Button::new("保存设置"))
+                    .clicked()
+                {
                     save_clicked = true;
                 }
                 if ui.button("立即刷新").clicked() {
@@ -452,7 +569,8 @@ impl UiApp {
                 let (url, interval) = (d.url, d.interval);
                 self.spawn(async move {
                     if let Err(e) = app.update_remote_settings(&id, url, interval).await {
-                        *err.lock().expect("last_error") = Some(format!("更新 remote 设置失败: {e}"));
+                        *err.lock().expect("last_error") =
+                            Some(format!("更新 remote 设置失败: {e}"));
                     }
                 });
             }
@@ -462,7 +580,8 @@ impl UiApp {
             let err = self.last_error.clone();
             let id = entry.id.clone();
             self.spawn(async move {
-                if let Err(e) = crate::remote::refresh_entry_and_apply(&app, &app.client, &id).await {
+                if let Err(e) = crate::remote::refresh_entry_and_apply(&app, &app.client, &id).await
+                {
                     *err.lock().expect("last_error") = Some(format!("刷新 remote 条目失败: {e}"));
                 }
             });
@@ -480,6 +599,7 @@ impl UiApp {
                 let app = &self.app;
                 let elevated = self.elevated;
                 let last_error = self.last_error.clone();
+                let last_info = self.last_info.clone();
                 ui.horizontal(|ui| {
                     let st = app.read_state();
                     match &st.apply_status {
@@ -491,10 +611,17 @@ impl UiApp {
                                         .to_string()
                                 })
                                 .unwrap_or_default();
-                            ui.label(format!(
+                            let mut text = format!(
                                 "✓ 已应用 {time} · {}B · 遗留区块剥离:{}",
                                 a.bytes_written, a.legacy_stripped
-                            ));
+                            );
+                            if a.invalid_lines > 0 {
+                                text.push_str(&format!(" · 可疑行:{}", a.invalid_lines));
+                            }
+                            ui.label(text);
+                            if let Some(err) = &a.post_cmd_error {
+                                ui.colored_label(Color32::YELLOW, format!("后置命令 ✗ {err}"));
+                            }
                         }
                         Some(a) => {
                             ui.colored_label(
@@ -522,6 +649,10 @@ impl UiApp {
                         }
                     }
                     ui.separator();
+                    if let Some(err) = &st.hotkey_error {
+                        ui.colored_label(Color32::YELLOW, format!("热键 ✗ {err}"));
+                    }
+                    ui.separator();
                     if elevated {
                         ui.label("提权 ✓");
                     } else {
@@ -531,6 +662,10 @@ impl UiApp {
                     if let Some(err) = last_error.lock().expect("last_error").as_ref() {
                         ui.separator();
                         ui.colored_label(Color32::RED, err.clone());
+                    }
+                    if let Some(info) = last_info.lock().expect("last_info").as_ref() {
+                        ui.separator();
+                        ui.colored_label(Color32::LIGHT_BLUE, info.clone());
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("设置").clicked() {
@@ -563,7 +698,10 @@ impl UiApp {
                 .open(&mut window_open)
                 .resizable(false)
                 .show(ui, |ui| {
-                    if ui.checkbox(&mut s.mcp_enabled, "启动 MCP server（仅 127.0.0.1）").changed() {
+                    if ui
+                        .checkbox(&mut s.mcp_enabled, "启动 MCP server（仅 127.0.0.1）")
+                        .changed()
+                    {
                         changed = true;
                     }
                     ui.horizontal(|ui| {
@@ -577,12 +715,59 @@ impl UiApp {
                         ui.weak("（改动即时热重启监听）");
                     });
                     ui.separator();
-                    if ui.checkbox(&mut s.flush_dns_after_apply, "apply 后自动 flushdns").changed() {
+                    if ui
+                        .checkbox(&mut s.flush_dns_after_apply, "apply 后自动 flushdns")
+                        .changed()
+                    {
                         changed = true;
                     }
-                    if ui.checkbox(&mut s.autostart, "开机自启（schtasks）").changed() {
+                    if ui
+                        .checkbox(&mut s.autostart, "开机自启（schtasks）")
+                        .changed()
+                    {
                         changed = true;
                     }
+                    ui.separator();
+                    // 字号缩放（feature-pack-v0.2.md §2.2；state 层单点 clamp 0.8–2.0）
+                    ui.horizontal(|ui| {
+                        ui.label("界面字号:");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut s.ui_font_scale)
+                                    .speed(0.05)
+                                    .range(0.8..=2.0),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.weak("（×系统 DPI，即时生效）");
+                    });
+                    if ui
+                        .checkbox(&mut s.hotkey_enabled, "全局热键 Alt+Shift+S 唤起/隐藏窗口")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("apply 后置命令:");
+                        let mut buf = s.post_apply_cmd.clone().unwrap_or_default();
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut buf)
+                                .hint_text("如 taskkill /IM chrome.exe /F")
+                                .desired_width(260.0),
+                        );
+                        if resp.changed() {
+                            let cmd = buf.trim();
+                            s.post_apply_cmd = if cmd.is_empty() {
+                                None
+                            } else {
+                                Some(cmd.to_string())
+                            };
+                            changed = true;
+                        }
+                    });
+                    ui.weak("（apply 成功后后台执行 cmd /C；失败在状态栏显式提示）");
                     ui.separator();
                     if self.elevated {
                         ui.label("提权状态：✓ 管理员");
@@ -669,7 +854,10 @@ impl UiApp {
                                     || self.add_draft.url.starts_with("https://"))
                         }
                     };
-                    if ui.add_enabled(valid, egui::Button::new("创建（默认停用）")).clicked() {
+                    if ui
+                        .add_enabled(valid, egui::Button::new("创建（默认停用）"))
+                        .clicked()
+                    {
                         created = Some(AddDraft {
                             title: self.add_draft.title.clone(),
                             kind: self.add_draft.kind,
@@ -702,7 +890,10 @@ impl UiApp {
         }
         if !open {
             let kind = self.add_draft.kind;
-            self.add_draft = AddDraft { kind, ..Default::default() };
+            self.add_draft = AddDraft {
+                kind,
+                ..Default::default()
+            };
         }
     }
 
@@ -722,10 +913,15 @@ impl UiApp {
             .open(&mut open)
             .resizable(false)
             .show(ui, |ui| {
-                ui.label(format!("确定删除条目「{title}」？此操作不可撤销。"));
+                ui.label(format!(
+                    "确定删除条目「{title}」？\n删除后可在「回收站」恢复（彻底删除才不可恢复）。"
+                ));
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button(egui::RichText::new("删除").color(Color32::RED)).clicked() {
+                    if ui
+                        .button(egui::RichText::new("删除").color(Color32::RED))
+                        .clicked()
+                    {
                         confirmed = true;
                     }
                     if ui.button("取消").clicked() {
@@ -742,26 +938,278 @@ impl UiApp {
             let err = self.last_error.clone();
             let id2 = id.clone();
             self.spawn(async move {
-                if let Err(e) = app.delete_entry(&id2).await {
+                if let Err(e) = app.delete_entry(&id2, false).await {
                     *err.lock().expect("last_error") = Some(format!("删除条目失败: {e}"));
                 }
             });
             self.selected_id = None;
         }
     }
+
+    // ------------------------------------------------------------------
+    // 回收站 / 彻底删除确认 / 导出（feature-pack-v0.2.md §2.5/§2.6）
+    // ------------------------------------------------------------------
+
+    fn draw_trashcan_window(&mut self, ui: &mut egui::Ui) {
+        let mut open = self.show_trashcan;
+        let mut restore_id: Option<String> = None;
+        let mut ask_purge: Option<String> = None;
+        // 快照软删条目（锁内只读）
+        let trashed: Vec<(String, String, i64)> = {
+            let st = self.app.read_state();
+            st.entries
+                .iter()
+                .filter(|e| !e.active())
+                .map(|e| (e.id.clone(), e.title.clone(), e.deleted_at_ms.unwrap_or(0)))
+                .collect()
+        };
+        egui::Window::new("回收站")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(380.0)
+            .show(ui, |ui| {
+                if trashed.is_empty() {
+                    ui.label("回收站为空");
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        for (id, title, at) in &trashed {
+                            ui.horizontal(|ui| {
+                                let time = chrono::DateTime::from_timestamp_millis(*at)
+                                    .map(|t| {
+                                        t.with_timezone(&chrono::Local)
+                                            .format("%Y-%m-%d %H:%M")
+                                            .to_string()
+                                    })
+                                    .unwrap_or_default();
+                                ui.label(format!("{title}（{time} 删除）"));
+                                if ui.small_button("恢复").clicked() {
+                                    restore_id = Some(id.clone());
+                                }
+                                if ui
+                                    .small_button(
+                                        egui::RichText::new("彻底删除").color(Color32::RED),
+                                    )
+                                    .clicked()
+                                {
+                                    ask_purge = Some(id.clone());
+                                }
+                            });
+                        }
+                    });
+            });
+        self.show_trashcan = open;
+        if let Some(id) = restore_id {
+            let app = self.app.clone();
+            let err = self.last_error.clone();
+            self.spawn(async move {
+                if let Err(e) = app.restore_entry(&id).await {
+                    *err.lock().expect("last_error") = Some(format!("恢复条目失败: {e}"));
+                }
+            });
+        }
+        if ask_purge.is_some() {
+            self.purge_confirm = ask_purge;
+        }
+    }
+
+    fn draw_purge_confirm(&mut self, ui: &mut egui::Ui) {
+        let Some(id) = self.purge_confirm.clone() else {
+            return;
+        };
+        let Some(title) = self.current_entry(&id).map(|e| e.title) else {
+            self.purge_confirm = None;
+            return;
+        };
+        let mut open = true;
+        let mut confirmed = false;
+        egui::Window::new("确认彻底删除")
+            .open(&mut open)
+            .resizable(false)
+            .show(ui, |ui| {
+                ui.colored_label(
+                    Color32::RED,
+                    format!("彻底删除「{title}」？此操作不可恢复！"),
+                );
+                ui.separator();
+                if ui
+                    .button(egui::RichText::new("彻底删除").color(Color32::RED))
+                    .clicked()
+                {
+                    confirmed = true;
+                }
+            });
+        if confirmed {
+            self.purge_confirm = None;
+            let app = self.app.clone();
+            let err = self.last_error.clone();
+            self.spawn(async move {
+                if let Err(e) = app.delete_entry(&id, true).await {
+                    *err.lock().expect("last_error") = Some(format!("彻底删除失败: {e}"));
+                }
+            });
+        }
+        if !open {
+            self.purge_confirm = None;
+        }
+    }
+
+    fn draw_export_window(&mut self, ui: &mut egui::Ui) {
+        let mut open = self.show_export;
+        let mut export_kind: Option<&'static str> = None;
+        egui::Window::new("导出")
+            .open(&mut open)
+            .resizable(false)
+            .show(ui, |ui| {
+                ui.label("选择导出内容（保存对话框会弹出）：");
+                ui.separator();
+                if ui.button("条目归档 JSON（仅活跃条目，不含设置）").clicked() {
+                    export_kind = Some("json");
+                }
+                if ui.button("合并结果全文（含标记区块，.txt）").clicked() {
+                    export_kind = Some("txt");
+                }
+                ui.weak("导出文件写到对话框选定路径；软删条目不进导出。");
+            });
+        self.show_export = open;
+        if let Some(kind) = export_kind {
+            let app = self.app.clone();
+            let err = self.last_error.clone();
+            let info = self.last_info.clone();
+            self.spawn(async move {
+                match kind {
+                    "json" => {
+                        let json =
+                            match crate::store::export_entries_json(&app.read_state().entries) {
+                                Ok(j) => j,
+                                Err(e) => {
+                                    *err.lock().expect("last_error") =
+                                        Some(format!("导出序列化失败: {e:#}"));
+                                    return;
+                                }
+                            };
+                        Self::export_to_file(
+                            "rust-switchhosts-entries.json",
+                            &["json"],
+                            json.into_bytes(),
+                            info,
+                            err,
+                        )
+                        .await;
+                    }
+                    _ => {
+                        // 合并结果全文（feature-pack-v0.2.md §2.5）：merge 后的
+                        // 完整 hosts 落盘内容（含区块外内容），非仅自有区块
+                        let result = tokio::task::spawn_blocking(move || {
+                            let raw = std::fs::read_to_string(crate::store::hosts_path())
+                                .map_err(|e| format!("读取系统 hosts 失败: {e}"))?;
+                            let block = app.rendered_block();
+                            Ok::<_, String>(crate::hosts::merge_hosts(&raw, &block).content)
+                        })
+                        .await
+                        .map_err(|e| format!("导出任务失败: {e}"));
+                        match result {
+                            Err(e) => {
+                                *err.lock().expect("last_error") = Some(e);
+                            }
+                            Ok(Err(e)) => {
+                                *err.lock().expect("last_error") = Some(format!("导出失败: {e}"));
+                            }
+                            Ok(Ok(content)) => {
+                                Self::export_to_file(
+                                    "rust-switchhosts-merged-hosts.txt",
+                                    &["txt"],
+                                    content.into_bytes(),
+                                    info,
+                                    err,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// rfd 保存对话框（spawn_blocking 防卡 egui 帧，§2.5 评审）+ 原子写盘；
+    /// 结果走通知条（成功蓝字 / 失败红字）
+    async fn export_to_file(
+        default_name: &str,
+        ext: &[&str],
+        bytes: Vec<u8>,
+        info: Arc<StdMutex<Option<String>>>,
+        err: Arc<StdMutex<Option<String>>>,
+    ) {
+        let name = default_name.to_string();
+        let exts: Vec<String> = ext.iter().map(|s| format!("*.{s}")).collect();
+        let picked = tokio::task::spawn_blocking(move || {
+            let ext_refs: Vec<&str> = exts.iter().map(String::as_str).collect();
+            rfd::FileDialog::new()
+                .set_file_name(&name)
+                .add_filter("rust-switchhosts", &ext_refs)
+                .save_file()
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(path) = picked else {
+            return; // 用户取消
+        };
+        let write =
+            tokio::task::spawn_blocking(move || crate::store::write_export_bytes(&path, &bytes));
+        match write.await {
+            Ok(Ok(())) => {
+                *info.lock().expect("last_info") = Some("导出完成".to_string());
+            }
+            Ok(Err(e)) => {
+                *err.lock().expect("last_error") = Some(format!("导出失败: {e:#}"));
+            }
+            Err(e) => {
+                *err.lock().expect("last_error") = Some(format!("导出任务失败: {e}"));
+            }
+        }
+    }
 }
 
 impl eframe::App for UiApp {
-    /// 每帧调用（窗口隐藏时也会被调用）——托盘轮询、设置防抖、关窗拦截
+    /// 每帧调用（窗口隐藏时也会被调用）——托盘轮询、设置防抖、关窗拦截、
+    /// 字号缩放、热键消费
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll_tray_events(ctx);
         self.sync_tray_if_needed();
         self.flush_pending_settings();
 
+        // 字号缩放（feature-pack-v0.2.md §2.2）：zoom_factor 与 native DPI 叠乘
+        // （egui: ppp = zoom_factor × native_pixels_per_point），DPI 变化由
+        // egui-winit 自动管理、每帧比较自然纠回用户缩放
+        let scale = self.app.read_state().settings.ui_font_scale;
+        if (ctx.zoom_factor() - scale).abs() > f32::EPSILON {
+            ctx.set_zoom_factor(scale);
+        }
+
+        // 全局热键消费（feature-pack-v0.2.md §2.3）：swap 防丢按；toggle 可见性。
+        // #3655 约束：隐藏态只保证 Visible 命令有效 → 唤起只发 Visible(true)，
+        // 置前不保证（降级可接受，设计留痕）
+        if self
+            .hotkey_flag
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            if self.window_visible {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                self.window_visible = false;
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                self.window_visible = true;
+            }
+        }
+
         // 主窗口关闭 → 隐藏到托盘（退出仅走托盘「退出」，design.md §4）
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.window_visible = false;
         }
 
         // 兜底重绘：保证托盘事件被及时 poll（design.md §4）
@@ -776,5 +1224,8 @@ impl eframe::App for UiApp {
         self.draw_settings_window(ui);
         self.draw_add_window(ui);
         self.draw_delete_confirm(ui);
+        self.draw_trashcan_window(ui);
+        self.draw_purge_confirm(ui);
+        self.draw_export_window(ui);
     }
 }

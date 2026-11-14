@@ -69,7 +69,7 @@ pub fn load_or_import() -> Result<(Config, Vec<String>)> {
         let needs = config
             .entries
             .iter()
-            .filter(|e| e.kind == EntryKind::Remote && e.content.is_empty())
+            .filter(|e| e.active() && e.kind == EntryKind::Remote && e.content.is_empty())
             .map(|e| e.id.clone())
             .collect();
         return Ok((config, needs));
@@ -88,9 +88,7 @@ pub fn load_or_import() -> Result<(Config, Vec<String>)> {
         }
         Err(e) => {
             // 旧数据存在但读取失败：本次以空配置启动、不落盘，下次启动重试导入
-            warn!(
-                "SwitchHosts 导入失败（不落盘 config.json，下次启动重试）: {e:#}"
-            );
+            warn!("SwitchHosts 导入失败（不落盘 config.json，下次启动重试）: {e:#}");
             Ok((Config::default(), Vec::new()))
         }
     }
@@ -107,15 +105,38 @@ pub fn save(config: &Config) -> Result<()> {
     let dir = config_dir();
     fs::create_dir_all(&dir).with_context(|| format!("创建配置目录失败: {}", dir.display()))?;
     let path = config_path();
-    let tmp = dir.join(format!(
-        "config.json-{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let tmp = dir.join(format!("config.json-{}.tmp", uuid::Uuid::new_v4().simple()));
     let json = serde_json::to_string_pretty(config).context("配置序列化失败")?;
     fs::write(&tmp, json.as_bytes())
         .with_context(|| format!("写临时文件失败: {}", tmp.display()))?;
     fs::rename(&tmp, &path)
         .with_context(|| format!("重命名配置失败: {} -> {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 导出（feature-pack-v0.2.md §2.5）
+// ---------------------------------------------------------------------------
+
+/// 导出归档的版本号（独立于 config.version 语义，自描述格式）
+const EXPORT_VERSION: u32 = 1;
+
+/// 活跃条目归档 JSON（**不含 settings**：post_apply_cmd 是提权进程执行的任意
+/// 命令行，随任选路径落盘违背最小暴露；**不含软删条目**：导出语义 = 当前
+/// 生效数据集）。`write_to` 落盘由调用方（UI 经 rfd 选路径）负责。
+pub fn export_entries_json(entries: &[Entry]) -> Result<String> {
+    let archive = serde_json::json!({
+        "version": EXPORT_VERSION,
+        "entries": entries.iter().filter(|e| e.active()).collect::<Vec<_>>(),
+    });
+    serde_json::to_string_pretty(&archive).context("导出序列化失败")
+}
+
+/// 导出文件原子写（tmp + rename；路径来自保存对话框，UI 与测试共用）
+pub fn write_export_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    fs::write(&tmp, bytes).with_context(|| format!("写导出临时文件失败: {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("导出失败: {}", path.display()))?;
     Ok(())
 }
 
@@ -226,6 +247,7 @@ fn inner_import(sh_dir: &Path) -> Result<ImportOutcome> {
                     url: Some(url),
                     refresh_interval_sec: Some(interval),
                     last_refresh_ms: None,
+                    deleted_at_ms: None,
                 });
             }
             "local" => {
@@ -239,6 +261,7 @@ fn inner_import(sh_dir: &Path) -> Result<ImportOutcome> {
                     url: None,
                     refresh_interval_sec: None,
                     last_refresh_ms: None,
+                    deleted_at_ms: None,
                 });
             }
             "folder" => {
@@ -268,7 +291,12 @@ mod tests {
 
     /// 构造旧版 SwitchHosts 数据 fixture：remote（有缓存）/ remote（无缓存）/
     /// local / folder / 未知类型 + id=="0" 系统快照
-    fn make_fixture(root: &Path) -> (String /*remote-with-cache id*/, String /*remote-no-cache id*/) {
+    fn make_fixture(
+        root: &Path,
+    ) -> (
+        String, /*remote-with-cache id*/
+        String, /*remote-no-cache id*/
+    ) {
         let data = root.join("data");
         fs::create_dir_all(data.join("list")).unwrap();
         fs::create_dir_all(data.join("collection/hosts/data")).unwrap();
@@ -288,15 +316,26 @@ mod tests {
 
         let d = data.join("collection/hosts/data");
         // id=="0" 系统快照（必须跳过）
-        fs::write(d.join("0.json"), r#"{"id":"0","content":"0.0.0.0 snapshot","_id":"0"}"#).unwrap();
+        fs::write(
+            d.join("0.json"),
+            r#"{"id":"0","content":"0.0.0.0 snapshot","_id":"0"}"#,
+        )
+        .unwrap();
         fs::write(
             d.join("1.json"),
             r#"{"id":"uuid-remote-cache","content":"140.82.113.25 alive.github.com","_id":"1"}"#,
         )
         .unwrap();
-        fs::write(d.join("2.json"), r#"{"id":"uuid-local","content":"127.0.0.1 dev.local","_id":"2"}"#).unwrap();
+        fs::write(
+            d.join("2.json"),
+            r#"{"id":"uuid-local","content":"127.0.0.1 dev.local","_id":"2"}"#,
+        )
+        .unwrap();
         // remote-empty 无缓存文件
-        (String::from("uuid-remote-cache"), String::from("uuid-remote-empty"))
+        (
+            String::from("uuid-remote-cache"),
+            String::from("uuid-remote-empty"),
+        )
     }
 
     #[tokio::test]
@@ -349,6 +388,7 @@ mod tests {
                 url: None,
                 refresh_interval_sec: None,
                 last_refresh_ms: None,
+                deleted_at_ms: None,
             }],
             ..Default::default()
         };
@@ -371,5 +411,48 @@ mod tests {
         // 文件未被覆盖
         assert_eq!(fs::read_to_string(&path).unwrap(), "{not valid json");
         let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn t_export_entries_json_roundtrip_and_filters() {
+        // 导出只含活跃条目（软删过滤），归档 JSON 可被反序列化回来（roundtrip）
+        let e1 = Entry {
+            id: "a".into(),
+            title: "local-1".into(),
+            kind: EntryKind::Local,
+            on: true,
+            content: "1.2.3.4 a.local".into(),
+            url: None,
+            refresh_interval_sec: None,
+            last_refresh_ms: None,
+            deleted_at_ms: None,
+        };
+        let mut e2 = e1.clone();
+        e2.id = "b".into();
+        e2.kind = EntryKind::Remote;
+        e2.url = Some("http://x.test/h".into());
+        e2.deleted_at_ms = Some(1234567890);
+        let json = export_entries_json(&[e1.clone(), e2]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["version"], 1, "自描述版本号");
+        let arr = v["entries"].as_array().unwrap();
+        assert_eq!(arr.len(), 1, "软删条目不进导出");
+        assert_eq!(arr[0]["id"], "a");
+        assert!(
+            v.get("settings").is_none(),
+            "导出不含 settings（§2.5 定位）"
+        );
+        // roundtrip：entries 数组可解析回 Vec<Entry>
+        let back: Vec<Entry> = serde_json::from_value(v["entries"].clone()).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].content, e1.content);
+
+        // write_export_bytes 原子写：内容一致
+        let _g = testutil::io_lock();
+        testutil::test_root();
+        let out = config_dir().join("export-test.json");
+        write_export_bytes(&out, json.as_bytes()).unwrap();
+        assert_eq!(fs::read_to_string(&out).unwrap(), json);
+        let _ = fs::remove_file(&out);
     }
 }

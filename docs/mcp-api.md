@@ -12,7 +12,7 @@
 | `POST /mcp` | JSON-RPC 2.0 单请求（不支持 batch，2025-06-18 版规范已移除 batch）；响应 `application/json` |
 | `GET /mcp` | `405`（无 SSE 端点） |
 | `DELETE /mcp` | `405`（无状态，无 session 可关） |
-| `GET /health` | `{"ok":true,"version":"<CARGO_PKG_VERSION>","entries":<N>,"mcp_status":{"running","port","error"?},"last_apply":<ApplyReport 摘要>}` |
+| `GET /health` | `{"ok":true,"version":"<CARGO_PKG_VERSION>","entries":<活跃条目数（回收站不计，v0.2 留痕）>,"mcp_status":{"running","port","error"?},"last_apply":<ApplyReport 摘要，含 invalid_lines / post_cmd_error>}` |
 
 - 请求头里的 `Mcp-Session-Id` 一律忽略
 - server 生命周期随 settings：`mcp_enabled=false` 时完全不监听；`mcp_port` 改动即时热重启（旧 listener graceful shutdown → 新端口重启），无需重启应用
@@ -25,7 +25,7 @@
 |---|---|
 | `initialize` | `result.protocolVersion`：**版本协商**（2026-11-14 修订，对齐官方 lifecycle MUST「server MUST respond with another protocol version it supports」）：server 唯一支持 `2025-06-18`；客户端请求版本在支持列表内则回显，否则回 `2025-06-18`（客户端无法支持时会自行断开，属规范行为）；`capabilities: {"tools": {"listChanged": false}}`；`serverInfo: {"name": "rust-switchhosts", "title": "Rust SwitchHosts", "version": <CARGO_PKG_VERSION>}`；`instructions`：给调用方 LLM 的使用提示（id 生命周期、自动 apply 语义、remote 正文只读、区块外不可编辑、GUI 设置不暴露） |
 | `notifications/initialized` | `202` 空 |
-| `tools/list` | 10 个工具（§3），含 inputSchema |
+| `tools/list` | 12 个工具（§3），含 inputSchema |
 | `tools/call` | 分发执行；成功 `result.content=[{"type":"text","text":"<JSON 字符串>"}]`；业务失败 `result.isError=true`（§4） |
 | `ping` | `result: {}` |
 | 其他（resources/prompts 等） | error `-32601` |
@@ -38,6 +38,10 @@
 > 2026-11-14（第二次评审修订）：未知工具改 -32602（官方归 Protocol Errors，§4）；
 > 版本协商改为固定回 2025-06-18（不再盲目回显，官方 lifecycle MUST）；delete_entry
 > idempotentHint 修为 true；§5 留痕 rate limit 豁免理由。
+> 2026-11-14（v0.2 特性包，feature-pack-v0.2.md）：工具 10→12（+`restore_entry`、
+> +`resolve_hostnames`）；`delete_entry` 改回收站语义（默认软删可恢复，`permanent`
+> 彻底删）；`list_entries` 加 `include_deleted`；`apply_hosts` 返回加 `invalid_lines`；
+> §3.0 openWorld 表述随之修订（openWorld=true：refresh_remote + resolve_hostnames）。
 > 原则：MCP 暴露的工具 = GUI 上可操作的内容（条目增删改/开关/刷新/apply），GUI 的
 > 设置类操作（MCP 开关与端口、flushdns、开机自启）**不**进 MCP。
 
@@ -54,29 +58,36 @@
 - **`description` / `instructions` 语言**：**英文**。这两个字段是给调用方 LLM 的输入（官方定位 "hint to the model"），官方示例均英文，模型兼容面最大；UI/日志/业务错误文本仍中文不变
 - **description 内容**：说明做什么、副作用（自动 apply + 备份）、参数语义、返回 JSON 形状、错误条件——按官方「给模型的提示」定位写全
 - **`annotations`**：每工具带全部四项 hint，语义严格按官方字段：
-  - `readOnlyHint=true`：list_entries / get_entry_content / get_system_hosts（不改环境）
-  - `destructiveHint=true`：仅 delete_entry（其余写工具均为覆盖式可逆更新 → false，与官方 filesystem server 先例一致）
-  - `idempotentHint=true`：同参重复调用无额外副作用者。delete_entry 的二次删除在改环境前即被「条目不存在」拒绝（不触发 persist/apply），对环境无额外效果 → true；唯一 false 是 add_entry（重复调用新增重复条目）
-  - `openWorldHint=true`：仅 refresh_remote（访问条目 url 指向的外部世界）
+  - `readOnlyHint=true`：list_entries / get_entry_content / get_system_hosts / resolve_hostnames（不改环境）
+  - `destructiveHint=true`：仅 delete_entry（其余写工具均为覆盖式可逆更新 → false，与官方 filesystem server 先例一致；delete 因 permanent 路径存在而保留 true）
+  - `idempotentHint=true`：同参重复调用无额外副作用者。delete_entry 重复软删幂等成功（不重复 apply）→ true；唯一 false 是 add_entry（重复调用新增重复条目）
+  - `openWorldHint=true`：refresh_remote（访问条目 url 指向的外部世界）与 resolve_hostnames（系统解析器触达外部 DNS）
 - **inputSchema**：无参数工具用官方推荐形式 `{"type":"object","additionalProperties":false}`；所有属性带 `description`；`refresh_interval_sec` 声明为 `integer` + `minimum:60`（与 state 层校验一致，interval 本就是整数秒）
 - **`outputSchema`/`structuredContent` 未启用（有意为之）**：规范为可选；本 server 所有返回本就是 text 内 JSON 字符串（单一形状，错误/成功同构），引入 structuredContent 需保证全部错误路径过 schema，收益不抵复杂度；将来需要再开
 
-### 3.1 工具与元数据表
+### 3.1 工具与元数据表（v0.2：12 工具）
 
 | # | 工具 | title | annotations | 参数 | 返回（text 内 JSON） |
 |---|---|---|---|---|---|
-| 1 | `list_entries` | List hosts entries | RO / idem | 无 | `{"entries":[{"id","title","kind","on","url?","refresh_interval_sec?","content_preview","last_refresh_ms?"}]}`（content_preview 取正文前 200 字符） |
+| 1 | `list_entries` | List hosts entries | RO / idem | `include_deleted?: boolean`（缺省 false 只列活跃；true 时回收站条目带 `deleted_at_ms`） | `{"entries":[{"id","title","kind","on","url?","refresh_interval_sec?","content_preview","last_refresh_ms?","deleted_at_ms?"}]}`（content_preview 取正文前 200 字符） |
 | 2 | `set_entry_enabled` ✍ | Enable or disable a hosts entry | idem | `id: string, enabled: boolean` | `{"id","on","applied":true,"applied_at_ms"}` |
 | 3 | `get_entry_content` | Get entry content | RO / idem | `id: string` | `{"id","kind","content","url?"}`（remote 返回缓存正文，只读） |
 | 4 | `set_entry_content` ✍ | Set local entry content | idem | `id: string, content: string` | 仅 local；remote → isError 提示改用 refresh_remote；`{"id","applied":true}` |
-| 5 | `add_entry` ✍ | Add a hosts entry | —（非幂等） | `title: string, kind: "local"|"remote", content?: string, url?: string, refresh_interval_sec?: integer(≥60)` | `{"id","on":false}`；remote 必须给 url 且校验 http/https；新建条目默认 `on=false`，创建时不拉取 |
-| 6 | `delete_entry` ✍ | Delete a hosts entry | destructive / idem | `id: string` | `{"deleted":true}` |
-| 7 | `refresh_remote` ✍ | Refresh remote entries | idem / openWorld | `id?: string` | 缺省刷新全部 remote 条目；`{"refreshed":[...],"failed":[...]}`；failed 非空时 isError=true 并带详情，refreshed 条目仍生效；单次拉取 10MB / 30s 上限 |
-| 8 | `get_system_hosts` | Get system hosts file | RO / idem | 无 | `{"path":"C:\\Windows\\System32\\drivers\\etc\\hosts","content":"<全文>"}` |
-| 9 | `apply_hosts` ✍ | Force apply to system hosts | idem | 无 | 强制重渲染写入；`{"bytes_written","backup_path","legacy_stripped"}` |
-| 10 | `update_remote_settings` ✍ | Update remote entry settings | idem | `id: string, url: string, refresh_interval_sec: integer(≥60)` | 仅 remote；修改拉取地址与间隔（GUI 编辑区同款能力）；url 须 http/https、interval ≥ 60（**state 层单点校验**）；`{"id","applied":true}` |
+| 5 | `add_entry` ✍ | Add a hosts entry | —（非幂等） | `title: string, kind: "local"|"remote", content?: string, url?: string, refresh_interval_sec?: integer(≥60)` | `{"id","on":false}`；remote 必须给 url 且校验 http/https；新建条目默认 `on=false`，创建时不拉取（无 interval = 无定时刷新，创建后 30s 内自动补拉一次，之后仅 refresh_remote） |
+| 6 | `delete_entry` ✍ | Delete a hosts entry | destructive / idem | `id: string, permanent?: boolean` | **回收站语义**：缺省软删入回收站（自动 apply 移出区块，可 restore_entry 恢复，重复软删幂等）；`permanent=true` 物理删除（不可恢复，仅限已软删条目，不触发 apply）；`{"deleted":true,"permanent","recoverable"}` |
+| 7 | `restore_entry` ✍ | Restore a trashed entry | idem | `id: string` | 从回收站恢复 → 自动 apply 回填区块；`{"id","restored":true}` |
+| 8 | `resolve_hostnames` | Resolve hostnames via system DNS | RO / idem / openWorld | `hostnames: string[]（1–50，去重）` | 系统解析器（尊重 hosts 文件）并发解析、单项 5s 超时；`{"results":[{"hostname","ips":[...]}` 或 `{"hostname","error"}]}`；解析失败是数据不是调用失败 → isError=false |
+| 9 | `refresh_remote` ✍ | Refresh remote entries | idem / openWorld | `id?: string` | 缺省刷新全部 remote 条目；`{"refreshed":[...],"failed":[...]}`；failed 非空时 isError=true 并带详情，refreshed 条目仍生效；单次拉取 10MB / 30s 上限 |
+| 10 | `get_system_hosts` | Get system hosts file | RO / idem | 无 | `{"path":"C:\\Windows\\System32\\drivers\\etc\\hosts","content":"<全文>"}` |
+| 11 | `apply_hosts` ✍ | Force apply to system hosts | idem | 无 | 强制重渲染写入；`{"bytes_written","backup_path","legacy_stripped","invalid_lines"}`（invalid_lines=合并后全文可疑行数，提示性） |
+| 12 | `update_remote_settings` ✍ | Update remote entry settings | idem | `id: string, url: string, refresh_interval_sec: integer(≥60)` | 仅 remote；修改拉取地址与间隔（GUI 编辑区同款能力）；url 须 http/https、interval ≥ 60（**state 层单点校验**）；`{"id","applied":true}` |
 
 > annotations 列缩写：RO=readOnlyHint=true，idem=idempotentHint=true，destructive=destructiveHint=true，openWorld=openWorldHint=true。全部工具均携带完整四项 hint，表中只标关键项（未标字段的取值以 tools/list 返回为准）。
+>
+> **对已软删条目的守卫**（§2.6 设计）：set_entry_enabled / set_entry_content /
+> update_remote_settings / refresh_remote / get_entry_content → isError「条目已删除
+> （可 restore_entry 恢复）」；仅 delete_entry（幂等软删 / purge）与 restore_entry
+> 可作用于回收站条目。
 
 ## 4. 错误约定
 
@@ -119,12 +130,15 @@ curl -s http://127.0.0.1:17877/mcp -H 'Content-Type: application/json' -d '{"jso
 | 测试 | 场景 |
 |---|---|
 | t_initialize_echo | 协议版本回显；未给时缺省；serverInfo.title 与 instructions 存在且内容引导先 list_entries |
-| t_tools_list_schema | 10 个工具齐全；SEP-986 命名字符集；每工具 title/annotations 四项 hint/描述长度；只读、destructive、openWorld 的 hint 值逐一断言；无参工具 schema 为官方推荐形式；带参工具属性全带 description；interval 的 integer+minimum:60 |
+| t_tools_list_schema | 12 个工具齐全；SEP-986 命名字符集；每工具 title/annotations 四项 hint/描述长度；只读、destructive、openWorld 的 hint 值逐一断言；无参工具 schema 为官方推荐形式；带参工具属性全带 description；interval 的 integer+minimum:60 |
 | t_call_dispatch_and_apply_chain | 每个工具走通分发；真实文件 store（testutil 重定向），验证 MCP 返回值与 hosts 文件内容对应、备份与幂等 |
 | t_refresh_remote_via_local_http | 本地 axum 内容服务器 → 刷新 → 自动 apply 全链路（无 id 与带 id 两种参数） |
 | t_call_error_paths | entry 不存在 / remote 只读拒绝 → isError；参数缺失、参数类型错误、未知工具名 → -32602；refresh 单条目失败 → isError + failed 详情 |
 | t_refresh_all_mixed_results | 一好一坏 remote → refreshed/failed 并存、isError=true，好条目内容仍落盘 |
 | t_content_preview_truncation | content_preview 截断到 200 字符 |
+| t_trashcan_chain_via_mcp | 回收站全链：软删 → hosts 移除 → list 默认不显示 / include_deleted 带删除时间 → 已删条目操作 isError 引导恢复 → restore 回填 → purge 物理移除 → 活跃条目直接 permanent 拒绝 |
+| t_resolve_hostnames | localhost 解析（尊重 hosts）、无效域名 error（isError=false）、去重 |
+| t_resolve_hostnames_schema_limits | >50 截断到 50（服务端兜底） |
 | t_toggle_off_chain | enabled=false → 映射从 hosts 消失、空体区块保留标记 |
 | t_apply_failure_feedback | hosts 文件缺失 → MCP isError 且带 error 字段（AGENTS §4.4 端到端） |
 | t_health | GET /health schema 与取值 |

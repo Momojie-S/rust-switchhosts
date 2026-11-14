@@ -21,7 +21,8 @@ pub fn io_lock() -> MutexGuard<'static, ()> {
 pub fn test_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!("rust-switchhosts-tests-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rust-switchhosts-tests-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建测试目录失败");
         let hosts = dir.join("hosts");

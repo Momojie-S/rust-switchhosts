@@ -11,13 +11,14 @@ use crate::state::{App, EntryKind, McpStatus, Settings};
 use crate::{remote, store};
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use log::{error, info};
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
+use std::net::ToSocketAddrs;
 use std::sync::Arc;
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -32,9 +33,9 @@ pub fn router(ctx: Arc<McpCtx>) -> Router {
     Router::new()
         .route(
             "/mcp",
-            post(post_mcp).get(|| async { StatusCode::METHOD_NOT_ALLOWED }).delete(|| async {
-                StatusCode::METHOD_NOT_ALLOWED
-            }),
+            post(post_mcp)
+                .get(|| async { StatusCode::METHOD_NOT_ALLOWED })
+                .delete(|| async { StatusCode::METHOD_NOT_ALLOWED }),
         )
         .route("/health", get(health))
         .with_state(ctx)
@@ -57,13 +58,16 @@ async fn health(State(ctx): State<Arc<McpCtx>>) -> Json<Value> {
             "at_ms": a.at_ms,
             "bytes_written": a.bytes_written,
             "legacy_stripped": a.legacy_stripped,
+            "invalid_lines": a.invalid_lines,
+            "post_cmd_error": a.post_cmd_error,
             "error": a.error,
         })
     });
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
-        "entries": st.entries.len(),
+        // 活跃条目数（feature-pack-v0.2.md §3：回收站不计入口径，留痕）
+        "entries": st.entries.iter().filter(|e| e.active()).count(),
         "mcp_status": { "running": st.mcp_status.running, "port": st.mcp_status.port },
         "last_apply": last_apply,
     }))
@@ -81,7 +85,10 @@ struct RpcError {
 
 impl RpcError {
     fn new(code: i32, message: &str) -> Self {
-        Self { code, message: message.to_string() }
+        Self {
+            code,
+            message: message.to_string(),
+        }
     }
 }
 
@@ -121,10 +128,16 @@ pub async fn handle_raw(ctx: &McpCtx, text: &str) -> Response {
         return rpc_error_response(None, &RpcError::new(-32600, "Invalid Request"));
     };
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return rpc_error_response(None, &RpcError::new(-32600, "Invalid Request: jsonrpc must be \"2.0\""));
+        return rpc_error_response(
+            None,
+            &RpcError::new(-32600, "Invalid Request: jsonrpc must be \"2.0\""),
+        );
     }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return rpc_error_response(None, &RpcError::new(-32600, "Invalid Request: missing method"));
+        return rpc_error_response(
+            None,
+            &RpcError::new(-32600, "Invalid Request: missing method"),
+        );
     };
     // 通知（无 id）：不回 JSON-RPC 响应，HTTP 202（mcp-api.md §1）
     let Some(id) = obj.get("id").cloned() else {
@@ -162,7 +175,7 @@ fn handle_initialize(_params: &Value) -> Value {
     // 把 id 生命周期、自动 apply 语义、remote 只读约束提前告诉 agent，
     // 免得模型靠试错发现。英文（description/instructions 是给任意 LLM 的输入，
     // 官方示例均为英文；UI/日志仍中文不变）
-    let instructions = "Manages Windows hosts file entries (SwitchHosts-like). Workflow: call list_entries first to get entry ids (ids are stable UUIDs); then toggle/modify via the other tools. Every successful write tool automatically persists config and re-applies the managed block to the system hosts file (with rolling backup) - there is no separate 'save' step; apply_hosts only forces an extra re-render. Remote entry bodies are a read-only cache: update them via refresh_remote, never set_entry_content. All hosts lines outside this app's RUST_SWITCHHOSTS_CONTENT marker block are preserved verbatim and cannot be edited through this server. GUI settings (MCP server toggle/port, flushdns, autostart) are intentionally not exposed as tools.";
+    let instructions = "Manages Windows hosts file entries (SwitchHosts-like). Workflow: call list_entries first to get entry ids (ids are stable UUIDs); then toggle/modify via the other tools. Every successful write tool automatically persists config and re-applies the managed block to the system hosts file (with rolling backup) - there is no separate 'save' step; apply_hosts only forces an extra re-render. Remote entry bodies are a read-only cache: update them via refresh_remote, never set_entry_content. Deleting an entry moves it to the trashcan (restorable via restore_entry); only permanent=true is irreversible - use resolve_hostnames to verify mappings took effect after changes. All hosts lines outside this app's RUST_SWITCHHOSTS_CONTENT marker block are preserved verbatim and cannot be edited through this server. GUI settings (MCP server toggle/port, flushdns, autostart) are intentionally not exposed as tools.";
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false } },
@@ -192,7 +205,12 @@ async fn handle_tools_call(ctx: &McpCtx, params: &Value) -> Result<Value, RpcErr
     let arguments: Map<String, Value> = match args.arguments {
         None => Map::new(),
         Some(Value::Object(m)) => m,
-        Some(_) => return Err(RpcError::new(-32602, "Invalid params: arguments 必须是对象")),
+        Some(_) => {
+            return Err(RpcError::new(
+                -32602,
+                "Invalid params: arguments 必须是对象",
+            ));
+        }
     };
     let outcome = dispatch_tool(ctx, &args.name, arguments).await;
     Ok(match outcome {
@@ -204,7 +222,8 @@ async fn handle_tools_call(ctx: &McpCtx, params: &Value) -> Result<Value, RpcErr
 
 /// 工具结果 → MCP content 包装（mcp-api.md §2：text 内为 JSON 字符串）
 fn tool_text(v: Value, is_error: bool) -> Value {
-    let text = serde_json::to_string(&v).unwrap_or_else(|_| "{\"error\":\"序列化失败\"}".to_string());
+    let text =
+        serde_json::to_string(&v).unwrap_or_else(|_| "{\"error\":\"序列化失败\"}".to_string());
     json!({
         "content": [{ "type": "text", "text": text }],
         "isError": is_error,
@@ -239,8 +258,26 @@ fn args_as<T: for<'de> Deserialize<'de>>(arguments: Map<String, Value>) -> Resul
 }
 
 #[derive(Deserialize)]
+struct ListArgs {
+    /// true = 同时返回回收站条目（含 deleted_at_ms 字段）
+    #[serde(default)]
+    include_deleted: bool,
+}
+
+#[derive(Deserialize)]
+struct ResolveArgs {
+    /// 待解析主机名（1–50，去重）
+    hostnames: Vec<String>,
+}
+
+#[derive(Deserialize)]
 struct IdArgs {
     id: String,
+    /// delete_entry 专用：true = 彻底删除（物理移除，不可恢复）；
+    /// false（默认）= 软删入回收站（feature-pack-v0.2.md §2.6）。
+    /// 其他用 IdArgs 的工具忽略此字段（serde 默认容忍未知字段）
+    #[serde(default)]
+    permanent: bool,
 }
 #[derive(Deserialize)]
 struct EnableArgs {
@@ -282,10 +319,12 @@ async fn dispatch_tool(
 ) -> Result<Value, ToolFailure> {
     match name {
         "list_entries" => {
+            let a: ListArgs = args_as(arguments)?;
             let st = ctx.app.read_state();
             let entries: Vec<Value> = st
                 .entries
                 .iter()
+                .filter(|e| a.include_deleted || e.active())
                 .map(|e| {
                     let mut m = json!({
                         "id": e.id,
@@ -304,6 +343,9 @@ async fn dispatch_tool(
                     if let Some(ms) = e.last_refresh_ms {
                         obj.insert("last_refresh_ms".into(), json!(ms));
                     }
+                    if !e.active() {
+                        obj.insert("deleted_at_ms".into(), json!(e.deleted_at_ms));
+                    }
                     m
                 })
                 .collect();
@@ -311,11 +353,7 @@ async fn dispatch_tool(
         }
         "set_entry_enabled" => {
             let a: EnableArgs = args_as(arguments)?;
-            let report = ctx
-                .app
-                .toggle_entry(&a.id, a.enabled)
-                .await
-                .map_err(terr)?;
+            let report = ctx.app.toggle_entry(&a.id, a.enabled).await.map_err(terr)?;
             if !report.ok {
                 return Err(terr(report.error.unwrap_or_else(|| "apply 失败".into())));
             }
@@ -332,6 +370,12 @@ async fn dispatch_tool(
             let Some(e) = st.entries.iter().find(|e| e.id == a.id) else {
                 return Err(terr(format!("条目不存在: {}", a.id)));
             };
+            if !e.active() {
+                return Err(terr(format!(
+                    "条目已删除（可 restore_entry 恢复）: {}",
+                    a.id
+                )));
+            }
             let mut m = json!({ "id": e.id, "kind": e.kind, "content": e.content });
             let obj = m.as_object_mut().expect("json! object");
             if let Some(url) = &e.url {
@@ -367,11 +411,66 @@ async fn dispatch_tool(
         }
         "delete_entry" => {
             let a: IdArgs = args_as(arguments)?;
-            let report = ctx.app.delete_entry(&a.id).await.map_err(terr)?;
+            let report = ctx
+                .app
+                .delete_entry(&a.id, a.permanent)
+                .await
+                .map_err(terr)?;
             if !report.ok {
                 return Err(terr(report.error.unwrap_or_else(|| "apply 失败".into())));
             }
-            Ok(json!({ "deleted": true }))
+            Ok(json!({
+                "deleted": true,
+                "permanent": a.permanent,
+                "recoverable": !a.permanent,
+            }))
+        }
+        "restore_entry" => {
+            let a: IdArgs = args_as(arguments)?;
+            let report = ctx.app.restore_entry(&a.id).await.map_err(terr)?;
+            if !report.ok {
+                return Err(terr(report.error.unwrap_or_else(|| "apply 失败".into())));
+            }
+            Ok(json!({ "id": a.id, "restored": true }))
+        }
+        "resolve_hostnames" => {
+            let a: ResolveArgs = args_as(arguments)?;
+            // 去重 + 上限 50（schema 层 minItems/maxItems，服务端兜底截断）
+            let mut seen = std::collections::HashSet::new();
+            let hostnames: Vec<String> = a
+                .hostnames
+                .into_iter()
+                .filter(|h| seen.insert(h.clone()))
+                .take(50)
+                .collect();
+            if hostnames.is_empty() {
+                return Err(terr("hostnames 至少提供 1 个"));
+            }
+            // 并发解析（系统解析器，尊重 hosts 文件）；单项 5s 超时。
+            // 解析失败是数据不是调用失败 → 不 isError（mcp-api.md §3 工具表）
+            let tasks: Vec<_> = hostnames
+                .into_iter()
+                .map(|h| async move {
+                    let hostname = h.clone();
+                    let r = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        tokio::task::spawn_blocking(move || {
+                            (hostname.as_str(), 80u16)
+                                .to_socket_addrs()
+                                .map(|it| it.map(|a| a.ip().to_string()).collect::<Vec<String>>())
+                        }),
+                    )
+                    .await;
+                    match r {
+                        Err(_) => json!({ "hostname": h, "error": "解析超时（>5s）" }),
+                        Ok(Err(e)) => json!({ "hostname": h, "error": format!("任务失败: {e}") }),
+                        Ok(Ok(Err(e))) => json!({ "hostname": h, "error": format!("{e}") }),
+                        Ok(Ok(Ok(ips))) => json!({ "hostname": h, "ips": ips }),
+                    }
+                })
+                .collect();
+            let results = futures::future::join_all(tasks).await;
+            Ok(json!({ "results": results }))
         }
         "update_remote_settings" => {
             let a: RemoteSettingsArgs = args_as(arguments)?;
@@ -431,6 +530,7 @@ async fn dispatch_tool(
                 "bytes_written": report.bytes_written,
                 "backup_path": report.backup_path,
                 "legacy_stripped": report.legacy_stripped,
+                "invalid_lines": report.invalid_lines,
             }))
         }
         // 官方规范将 Unknown tools 归为 Protocol Errors（工具未执行，不产生
@@ -456,9 +556,14 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "list_entries",
             "List hosts entries",
-            "List all hosts entries managed by this app. Returns {\"entries\":[{\"id\",\"title\",\"kind\":\"local\"|\"remote\",\"on\",\"url?\",\"refresh_interval_sec?\",\"content_preview\",\"last_refresh_ms?\"}]} where content_preview is the first 200 characters of the entry body. Read-only; call this first - all entry-addressing tools take the returned id.",
+            "List hosts entries managed by this app. By default only active entries are returned; pass include_deleted=true to also list trashed (soft-deleted) entries, whose items carry a deleted_at_ms field and can be restored with restore_entry. Returns {\"entries\":[{\"id\",\"title\",\"kind\":\"local\"|\"remote\",\"on\",\"url?\",\"refresh_interval_sec?\",\"content_preview\",\"last_refresh_ms?\",\"deleted_at_ms?\"}]} where content_preview is the first 200 characters of the entry body. Read-only; call this first - all entry-addressing tools take the returned id.",
             annotations(true, false, true, false),
-            json!({ "type": "object", "additionalProperties": false }),
+            json!({
+                "type": "object",
+                "properties": {
+                    "include_deleted": { "type": "boolean", "description": "Also include soft-deleted (trashed) entries; default false" }
+                }
+            }),
         ),
         tool(
             "set_entry_enabled",
@@ -521,13 +626,40 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "delete_entry",
             "Delete a hosts entry",
-            "Permanently delete one entry by id and automatically re-apply the removal to the system hosts file. This cannot be undone. Returns {\"deleted\":true}. Fails with isError when the id does not exist (a second call with the same id is rejected without touching anything) or when the hosts write or config persistence fails.",
+            "Delete one entry by id and automatically re-apply the removal to the system hosts file. By default the entry is moved to the trashcan (soft-deleted, recoverable via restore_entry); passing permanent=true physically removes it instead, which cannot be undone. Repeated soft-delete of the same id succeeds idempotently without touching the hosts file. Returns {\"deleted\":true,\"permanent\",\"recoverable\"}. Fails with isError when the id does not exist, permanent=true is used on an active (not yet trashed) entry, or the hosts write or config persistence fails.",
             annotations(false, true, true, false),
             json!({
                 "type": "object",
                 "required": ["id"],
                 "properties": {
-                    "id": { "type": "string", "description": "Entry id as returned by list_entries" }
+                    "id": { "type": "string", "description": "Entry id as returned by list_entries" },
+                    "permanent": { "type": "boolean", "description": "true = physically remove (irreversible, only allowed on already-trashed entries); default false = move to trashcan" }
+                }
+            }),
+        ),
+        tool(
+            "restore_entry",
+            "Restore a trashed entry",
+            "Restore one soft-deleted (trashed) entry from the trashcan by id; the entry re-joins the rendered hosts block if it is enabled, applied automatically. Returns {\"id\",\"restored\":true}. Fails with isError when the id does not exist or the entry is not in the trashcan.",
+            annotations(false, false, true, false),
+            json!({
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                    "id": { "type": "string", "description": "Trashed entry id as returned by list_entries(include_deleted=true)" }
+                }
+            }),
+        ),
+        tool(
+            "resolve_hostnames",
+            "Resolve hostnames via system DNS",
+            "Resolve hostnames to IP addresses using the system resolver, which honors the hosts file - so this verifies that a hosts mapping actually took effect after changes. Returns {\"results\":[{\"hostname\",\"ips\":[...]}]} per hostname; unresolved hostnames carry an \"error\" field in their result (data outcome, not a call failure - isError stays false). Up to 50 unique hostnames, resolved concurrently, each with a 5s timeout. Read-only.",
+            annotations(true, false, true, true),
+            json!({
+                "type": "object",
+                "required": ["hostnames"],
+                "properties": {
+                    "hostnames": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 50, "description": "Hostnames to resolve (1-50, deduplicated); e.g. [\"dev.local\"]" }
                 }
             }),
         ),
@@ -553,7 +685,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "apply_hosts",
             "Force apply to system hosts",
-            "Force-render all enabled entries and write the managed block to the system hosts file now, with backup and (per settings) ipconfig /flushdns. Normally unnecessary because every write tool already applies automatically; use it if you suspect the system hosts file was modified outside this app, or to verify the write path. Returns {\"bytes_written\",\"backup_path\",\"legacy_stripped\"}. Fails with isError when the write fails.",
+            "Force-render all enabled entries and write the managed block to the system hosts file now, with backup and (per settings) ipconfig /flushdns. Normally unnecessary because every write tool already applies automatically; use it if you suspect the system hosts file was modified outside this app, or to verify the write path. Returns {\"bytes_written\",\"backup_path\",\"legacy_stripped\",\"invalid_lines\"} where invalid_lines counts lines in the resulting file that do not look like valid IP + hostname mappings (informational only). Fails with isError when the write fails.",
             annotations(false, false, true, false),
             json!({ "type": "object", "additionalProperties": false }),
         ),
@@ -585,7 +717,13 @@ fn annotations(read_only: bool, destructive: bool, idempotent: bool, open_world:
     })
 }
 
-fn tool(name: &str, title: &str, description: &str, annotations: Value, input_schema: Value) -> Value {
+fn tool(
+    name: &str,
+    title: &str,
+    description: &str,
+    annotations: Value,
+    input_schema: Value,
+) -> Value {
     json!({
         "name": name,
         "title": title,
@@ -624,7 +762,11 @@ impl McpServer {
             }
         });
         info!("MCP server 已启动: http://{addr}/mcp");
-        Ok(Self { port, shutdown_tx, join })
+        Ok(Self {
+            port,
+            shutdown_tx,
+            join,
+        })
     }
 
     async fn shutdown(self) {
@@ -717,6 +859,7 @@ mod tests {
             url: None,
             refresh_interval_sec: None,
             last_refresh_ms: None,
+            deleted_at_ms: None,
         }
     }
 
@@ -733,7 +876,12 @@ mod tests {
             settings: settings.clone(),
         };
         let (tx, _rx) = tokio::sync::watch::channel(settings);
-        App::new(config, tokio::runtime::Handle::current(), tx, crate::remote::new_client())
+        App::new(
+            config,
+            tokio::runtime::Handle::current(),
+            tx,
+            crate::remote::new_client(),
+        )
     }
 
     fn router_for(app: &App) -> Router {
@@ -757,7 +905,9 @@ mod tests {
             .await
             .unwrap();
         let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, value)
     }
@@ -773,7 +923,10 @@ mod tests {
     /// 从 tools/call 响应中取出业务 JSON（text 内容）与 isError
     fn tool_payload(v: &Value) -> (bool, Value) {
         let result = v.get("result").expect("tools/call must return result");
-        let is_error = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let text = result["content"][0]["text"].as_str().expect("text content");
         (is_error, serde_json::from_str(text).expect("text is JSON"))
     }
@@ -788,11 +941,19 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(v["result"]["protocolVersion"], PROTOCOL_VERSION);
         assert_eq!(v["result"]["serverInfo"]["name"], "rust-switchhosts");
-        assert_eq!(v["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            v["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
         // 官方规范：serverInfo.title（展示名）与 instructions（给模型的提示）
         assert_eq!(v["result"]["serverInfo"]["title"], "Rust SwitchHosts");
-        let instructions = v["result"]["instructions"].as_str().expect("instructions 存在");
-        assert!(instructions.contains("list_entries"), "instructions 引导先拿 id");
+        let instructions = v["result"]["instructions"]
+            .as_str()
+            .expect("instructions 存在");
+        assert!(
+            instructions.contains("list_entries"),
+            "instructions 引导先拿 id"
+        );
         assert!(instructions.contains("refresh_remote"));
         // 请求支持的版本 → 一致；未给版本 → 缺省
         let (_, v) = call(&r, r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#).await;
@@ -809,7 +970,7 @@ mod tests {
         let r = router_for(&app);
         let (_, v) = call(&r, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
         let tools = v["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 10, "mcp-api.md §3 工具清单");
+        assert_eq!(tools.len(), 12, "mcp-api.md §3 工具清单（v0.2 12 工具）");
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "list_entries",
@@ -818,6 +979,8 @@ mod tests {
             "set_entry_content",
             "add_entry",
             "delete_entry",
+            "restore_entry",
+            "resolve_hostnames",
             "refresh_remote",
             "get_system_hosts",
             "apply_hosts",
@@ -826,48 +989,98 @@ mod tests {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
 
-        // 官方规范合规性：SEP-986 命名字符集 / title+annotations 必备 / 
+        // 官方规范合规性：SEP-986 命名字符集 / title+annotations 必备 /
         // 每工具四项 hint / 描述非空
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(
-                name.chars().all(|c| c.is_ascii_alphanumeric()
-                    || c == '_' || c == '-' || c == '.')
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
                     && (1..=64).contains(&name.chars().count()),
                 "工具名 {name} 违反 SEP-986 字符集/长度"
             );
-            assert!(t["title"].is_string() && !t["title"].as_str().unwrap().is_empty(), "{name} 缺 title");
-            assert!(t["description"].as_str().unwrap_or("").len() >= 40, "{name} 描述过短");
+            assert!(
+                t["title"].is_string() && !t["title"].as_str().unwrap().is_empty(),
+                "{name} 缺 title"
+            );
+            assert!(
+                t["description"].as_str().unwrap_or("").len() >= 40,
+                "{name} 描述过短"
+            );
             let a = &t["annotations"];
-            for field in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+            for field in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
                 assert!(a[field].is_boolean(), "{name} 缺 annotations.{field}");
             }
             // inputSchema 必为 object
-            assert_eq!(t["inputSchema"]["type"], "object", "{name} inputSchema 须为 object");
+            assert_eq!(
+                t["inputSchema"]["type"], "object",
+                "{name} inputSchema 须为 object"
+            );
         }
-        // 只读三件套 readOnlyHint=true
-        for n in ["list_entries", "get_entry_content", "get_system_hosts"] {
+        // 只读三件套 readOnlyHint=true（resolve_hostnames 读取解析结果也是只读）
+        for n in [
+            "list_entries",
+            "get_entry_content",
+            "get_system_hosts",
+            "resolve_hostnames",
+        ] {
             let t = tools.iter().find(|t| t["name"] == n).unwrap();
-            assert_eq!(t["annotations"]["readOnlyHint"], json!(true), "{n} 应为只读");
+            assert_eq!(
+                t["annotations"]["readOnlyHint"],
+                json!(true),
+                "{n} 应为只读"
+            );
         }
-        // 写操作 readOnlyHint=false；删除唯一 destructiveHint=true；refresh_remote 是唯一 openWorldHint=true
+        // 写操作 readOnlyHint=false；删除唯一 destructiveHint=true；openWorld=true：refresh_remote + resolve_hostnames
         let an = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
         assert_eq!(an("delete_entry")["destructiveHint"], json!(true));
         assert_eq!(an("set_entry_enabled")["destructiveHint"], json!(false));
         assert_eq!(an("refresh_remote")["openWorldHint"], json!(true));
-        for n in ["list_entries", "set_entry_enabled", "delete_entry", "apply_hosts"] {
+        assert_eq!(
+            an("resolve_hostnames")["openWorldHint"],
+            json!(true),
+            "DNS 触达外部世界"
+        );
+        for n in [
+            "list_entries",
+            "set_entry_enabled",
+            "delete_entry",
+            "apply_hosts",
+            "get_entry_content",
+        ] {
             assert_eq!(an(n)["openWorldHint"], json!(false), "{n} 不访问外部世界");
         }
-        // idempotentHint 逐值断言：add_entry 唯一 false（重复新增）；delete 二次调用
-        // 在改环境前被拒 → true（mcp-api.md §3.0 规则）
-        for n in ["set_entry_enabled", "set_entry_content", "delete_entry", "refresh_remote", "apply_hosts", "update_remote_settings"] {
+        // idempotentHint 逐值断言：add_entry 唯一 false（重复新增）；delete 幂等（重复软删无副作用）
+        for n in [
+            "set_entry_enabled",
+            "set_entry_content",
+            "delete_entry",
+            "restore_entry",
+            "refresh_remote",
+            "apply_hosts",
+            "update_remote_settings",
+            "resolve_hostnames",
+        ] {
             assert_eq!(an(n)["idempotentHint"], json!(true), "{n} 应幂等");
         }
-        assert_eq!(an("add_entry")["idempotentHint"], json!(false), "重复 add 会新增重复条目");
+        assert_eq!(
+            an("add_entry")["idempotentHint"],
+            json!(false),
+            "重复 add 会新增重复条目"
+        );
         // 无参数工具 schema = 官方推荐形式（2026-07-28 spec：{type:object, additionalProperties:false}）
-        for n in ["list_entries", "get_system_hosts", "apply_hosts"] {
+        for n in ["get_system_hosts", "apply_hosts"] {
             let t = tools.iter().find(|t| t["name"] == n).unwrap();
-            assert_eq!(t["inputSchema"], json!({"type":"object","additionalProperties":false}), "{n} 无参 schema");
+            assert_eq!(
+                t["inputSchema"],
+                json!({"type":"object","additionalProperties":false}),
+                "{n} 无参 schema"
+            );
         }
 
         // 关键 inputSchema 校验
@@ -894,22 +1107,51 @@ mod tests {
             json!(["id"])
         );
         assert_eq!(
+            by_name("restore_entry")["inputSchema"]["required"],
+            json!(["id"])
+        );
+        assert_eq!(
             by_name("update_remote_settings")["inputSchema"]["required"],
             json!(["id", "url", "refresh_interval_sec"])
         );
+        assert_eq!(
+            by_name("resolve_hostnames")["inputSchema"]["required"],
+            json!(["hostnames"])
+        );
+        // resolve_hostnames 数组约束（feature-pack-v0.2.md §2.7）
+        let hn = by_name("resolve_hostnames")["inputSchema"]["properties"]["hostnames"].clone();
+        assert_eq!(hn["type"], "array");
+        assert_eq!(hn["minItems"], json!(1));
+        assert_eq!(hn["maxItems"], json!(50));
         // interval 在 schema 层就是 integer + minimum:60（与 state 层校验一致）
-        let interval = by_name("update_remote_settings")["inputSchema"]["properties"]["refresh_interval_sec"].clone();
+        let interval =
+            by_name("update_remote_settings")["inputSchema"]["properties"]["refresh_interval_sec"]
+                .clone();
         assert_eq!(interval["type"], "integer");
         assert_eq!(interval["minimum"], json!(60));
-        let interval = by_name("add_entry")["inputSchema"]["properties"]["refresh_interval_sec"].clone();
+        let interval =
+            by_name("add_entry")["inputSchema"]["properties"]["refresh_interval_sec"].clone();
         assert_eq!(interval["type"], "integer");
         assert_eq!(interval["minimum"], json!(60));
         // 带参工具属性都要有 description（官方示例全部带）
-        for n in ["set_entry_enabled", "get_entry_content", "set_entry_content",
-                  "add_entry", "delete_entry", "refresh_remote", "update_remote_settings"] {
+        for n in [
+            "set_entry_enabled",
+            "get_entry_content",
+            "set_entry_content",
+            "add_entry",
+            "delete_entry",
+            "restore_entry",
+            "resolve_hostnames",
+            "refresh_remote",
+            "update_remote_settings",
+            "list_entries",
+        ] {
             let props = by_name(n)["inputSchema"]["properties"].as_object().unwrap();
             for (pname, p) in props {
-                assert!(p["description"].is_string(), "{n}.{pname} 缺参数 description");
+                assert!(
+                    p["description"].is_string(),
+                    "{n}.{pname} 缺参数 description"
+                );
             }
         }
     }
@@ -931,17 +1173,28 @@ mod tests {
         let (is_err, payload) = tool_payload(&v);
         assert!(!is_err);
         assert_eq!(payload["entries"].as_array().unwrap().len(), 2);
-        assert_eq!(payload["entries"][0]["content_preview"], "127.0.0.1 dev.local");
+        assert_eq!(
+            payload["entries"][0]["content_preview"],
+            "127.0.0.1 dev.local"
+        );
 
         // set_entry_enabled → apply → 系统 hosts 收敛为自有区块
-        let (s, v) = call_tool(&r, "set_entry_enabled", json!({"id": "l1", "enabled": true})).await;
+        let (s, v) = call_tool(
+            &r,
+            "set_entry_enabled",
+            json!({"id": "l1", "enabled": true}),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK);
         let (is_err, payload) = tool_payload(&v);
         assert!(!is_err);
         assert_eq!(payload["on"], true);
         assert_eq!(payload["applied"], true);
         let hosts = testutil::read_hosts();
-        assert!(hosts.contains(crate::hosts::MANAGED_START) && hosts.contains(crate::hosts::MANAGED_END));
+        assert!(
+            hosts.contains(crate::hosts::MANAGED_START)
+                && hosts.contains(crate::hosts::MANAGED_END)
+        );
         assert!(hosts.contains("127.0.0.1 dev.local"));
         assert!(hosts.contains("127.0.0.1 keep.local"), "区块外保真");
 
@@ -953,8 +1206,12 @@ mod tests {
         assert_eq!(payload["content"], "127.0.0.1 dev.local");
 
         // set_entry_content → 自动 apply
-        let (_, v) =
-            call_tool(&r, "set_entry_content", json!({"id": "l1", "content": "127.0.0.2 dev2.local"})).await;
+        let (_, v) = call_tool(
+            &r,
+            "set_entry_content",
+            json!({"id": "l1", "content": "127.0.0.2 dev2.local"}),
+        )
+        .await;
         let (is_err, _) = tool_payload(&v);
         assert!(!is_err);
         assert!(testutil::read_hosts().contains("127.0.0.2 dev2.local"));
@@ -1039,8 +1296,10 @@ mod tests {
         // 本地内容服务器
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let axum_app =
-            axum::Router::new().route("/hosts", axum::routing::get(|| async { "140.82.113.25 alive.github.com\n" }));
+        let axum_app = axum::Router::new().route(
+            "/hosts",
+            axum::routing::get(|| async { "140.82.113.25 alive.github.com\n" }),
+        );
         tokio::spawn(async move {
             let _ = axum::serve(listener, axum_app).await;
         });
@@ -1083,7 +1342,12 @@ mod tests {
         assert!(is_err);
         assert_eq!(payload["error"], "部分条目刷新失败");
         assert_eq!(payload["failed"][0]["id"], "nope");
-        assert!(payload["failed"][0]["error"].as_str().unwrap().contains("不存在"));
+        assert!(
+            payload["failed"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("不存在")
+        );
     }
 
     #[tokio::test]
@@ -1093,8 +1357,10 @@ mod tests {
         testutil::write_hosts("127.0.0.1 localhost\n");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let axum_app =
-            axum::Router::new().route("/hosts", axum::routing::get(|| async { "140.82.113.25 alive.github.com\n" }));
+        let axum_app = axum::Router::new().route(
+            "/hosts",
+            axum::routing::get(|| async { "140.82.113.25 alive.github.com\n" }),
+        );
         tokio::spawn(async move {
             let _ = axum::serve(listener, axum_app).await;
         });
@@ -1111,7 +1377,11 @@ mod tests {
         let (is_err, payload) = tool_payload(&v);
         assert!(is_err, "failed 非空 → isError");
         assert_eq!(payload["error"], "部分条目刷新失败");
-        assert_eq!(payload["refreshed"], json!(["good"]), "好条目计入 refreshed");
+        assert_eq!(
+            payload["refreshed"],
+            json!(["good"]),
+            "好条目计入 refreshed"
+        );
         assert_eq!(payload["failed"][0]["id"], "bad");
         assert!(
             testutil::read_hosts().contains("140.82.113.25 alive.github.com"),
@@ -1120,17 +1390,184 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn t_trashcan_chain_via_mcp() {
+        // 回收站全链（feature-pack-v0.2.md §2.6）：软删 → 默认不可见 → include_deleted
+        // 可见 → 对已删条目操作被拒 → restore → purge 不可逆
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = test_app(vec![test_entry(
+            "l1",
+            "dev",
+            EntryKind::Local,
+            true,
+            "127.0.0.1 dev.local",
+        )]);
+        let r = router_for(&app);
+        call_tool(
+            &r,
+            "set_entry_enabled",
+            json!({"id": "l1", "enabled": true}),
+        )
+        .await;
+        assert!(testutil::read_hosts().contains("127.0.0.1 dev.local"));
+
+        // 默认软删：hosts 移除、recoverable=true
+        let (_, v) = call_tool(&r, "delete_entry", json!({"id": "l1"})).await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(!is_err);
+        assert_eq!(payload["recoverable"], true);
+        assert!(!testutil::read_hosts().contains("127.0.0.1 dev.local"));
+
+        // list_entries 默认不显示；include_deleted 显示带 deleted_at_ms
+        let (_, v) = call_tool(&r, "list_entries", json!({})).await;
+        let (_, payload) = tool_payload(&v);
+        assert_eq!(payload["entries"].as_array().unwrap().len(), 0);
+        let (_, v) = call_tool(&r, "list_entries", json!({"include_deleted": true})).await;
+        let (_, payload) = tool_payload(&v);
+        let entries = payload["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0]["deleted_at_ms"].is_i64(), "回收站条目带删除时间");
+
+        // 对已删条目：开关 / 读正文 → isError 引导恢复
+        let (_, v) = call_tool(
+            &r,
+            "set_entry_enabled",
+            json!({"id": "l1", "enabled": true}),
+        )
+        .await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(is_err);
+        assert!(payload["error"].as_str().unwrap().contains("restore_entry"));
+        let (_, v) = call_tool(&r, "get_entry_content", json!({"id": "l1"})).await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(is_err);
+        assert!(payload["error"].as_str().unwrap().contains("已删除"));
+
+        // restore → hosts 回填
+        let (_, v) = call_tool(&r, "restore_entry", json!({"id": "l1"})).await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(!is_err);
+        assert_eq!(payload["restored"], true);
+        assert!(testutil::read_hosts().contains("127.0.0.1 dev.local"));
+
+        // 软删 → permanent purge：条目消失、二次 delete nope → isError
+        call_tool(&r, "delete_entry", json!({"id": "l1"})).await;
+        let (_, v) = call_tool(&r, "delete_entry", json!({"id": "l1", "permanent": true})).await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(!is_err);
+        assert_eq!(payload["permanent"], true);
+        assert!(app.read_state().entries.is_empty());
+        let (_, v) = call_tool(&r, "restore_entry", json!({"id": "l1"})).await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(is_err, "purge 后恢复失败");
+        assert!(payload["error"].as_str().unwrap().contains("不存在"));
+        // 活跃条目直接 permanent → 拒绝（须先软删）
+        call_tool(
+            &r,
+            "add_entry",
+            json!({"title": "x", "kind": "local", "content": "1.1.1.1 x.local"}),
+        )
+        .await;
+        let (_, lv) = call_tool(&r, "list_entries", json!({})).await;
+        let (_, lp) = tool_payload(&lv);
+        let new_id = lp["entries"][0]["id"].as_str().unwrap().to_string();
+        let (_, v) = call_tool(&r, "delete_entry", json!({"id": new_id, "permanent": true})).await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(is_err, "活跃条目直接 purge 须拒绝");
+        assert!(payload["error"].as_str().unwrap().contains("软删"));
+    }
+
+    #[tokio::test]
+    async fn t_resolve_hostnames() {
+        // DNS 验证工具：localhost 解析成功、无效域名 error（不 isError）、去重
+        let app = test_app(vec![]);
+        let r = router_for(&app);
+        let (_, v) = call_tool(
+            &r,
+            "resolve_hostnames",
+            json!({"hostnames": ["localhost", "localhost", "does-not-exist.invalid"]}),
+        )
+        .await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(!is_err, "解析失败是数据不是调用失败");
+        let results = payload["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2, "去重后 2 项");
+        let by_host = |h: &str| results.iter().find(|x| x["hostname"] == h).unwrap().clone();
+        let localhost = by_host("localhost");
+        let ips = localhost["ips"].as_array().expect("localhost 应解析成功");
+        assert!(
+            ips.iter().any(|ip| ip == "127.0.0.1"),
+            "localhost 含 127.0.0.1（系统解析器尊重 hosts）"
+        );
+        let bad = by_host("does-not-exist.invalid");
+        assert!(bad["error"].is_string(), "无效域名带 error 字段");
+        assert!(bad["ips"].is_null());
+    }
+
+    #[tokio::test]
+    async fn t_resolve_hostnames_schema_limits() {
+        // 上限 51 个（>50 截断到 50，服务端兜底）→ 正常返回 50 条结果
+        let app = test_app(vec![]);
+        let r = router_for(&app);
+        let hosts: Vec<String> = (0..51).map(|i| format!("h{i}.invalid")).collect();
+        let (_, v) = call_tool(&r, "resolve_hostnames", json!({"hostnames": hosts})).await;
+        let (_, payload) = tool_payload(&v);
+        assert_eq!(
+            payload["results"].as_array().unwrap().len(),
+            50,
+            "超限截断到 50"
+        );
+    }
+
+    #[tokio::test]
+    async fn t_refresh_skips_deleted() {
+        // 评审 P0-1 回归：软删 remote 不进 refresh_all 的 ids 收集——
+        // 回收站里有 remote 条目时，无 id 刷新不得报「部分条目刷新失败」
+        // （url 不可达，若被刷必 failed → isError）
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut e = test_entry("r1", "trashed", EntryKind::Remote, true, "");
+        e.url = Some("http://127.0.0.1:1/x".to_string());
+        e.refresh_interval_sec = Some(3600);
+        let app = test_app(vec![e]);
+        let r = router_for(&app);
+        app.delete_entry("r1", false).await.unwrap();
+
+        let (_, v) = call_tool(&r, "refresh_remote", json!({})).await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(!is_err, "已删条目不得进入 failed（回收站内容不刷）");
+        assert_eq!(payload["refreshed"], json!([]));
+        assert_eq!(payload["failed"], json!([]));
+    }
+
+    #[tokio::test]
     async fn t_toggle_off_chain() {
         // 关条目链路（评审：enabled=false 从未验证过）
         let _g = testutil::io_lock();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let app = test_app(vec![test_entry("l1", "dev", EntryKind::Local, true, "127.0.0.1 dev.local")]);
+        let app = test_app(vec![test_entry(
+            "l1",
+            "dev",
+            EntryKind::Local,
+            true,
+            "127.0.0.1 dev.local",
+        )]);
         let r = router_for(&app);
         // 先开
-        call_tool(&r, "set_entry_enabled", json!({"id": "l1", "enabled": true})).await;
+        call_tool(
+            &r,
+            "set_entry_enabled",
+            json!({"id": "l1", "enabled": true}),
+        )
+        .await;
         assert!(testutil::read_hosts().contains("127.0.0.1 dev.local"));
         // 关 → 映射消失、空体区块保留标记
-        let (_, v) = call_tool(&r, "set_entry_enabled", json!({"id": "l1", "enabled": false})).await;
+        let (_, v) = call_tool(
+            &r,
+            "set_entry_enabled",
+            json!({"id": "l1", "enabled": false}),
+        )
+        .await;
         let (is_err, payload) = tool_payload(&v);
         assert!(!is_err);
         assert_eq!(payload["on"], false);
@@ -1148,12 +1585,28 @@ mod tests {
         let hosts_file = testutil::hosts_file();
         let backup = std::fs::read_to_string(&hosts_file).unwrap_or_default();
         std::fs::remove_file(&hosts_file).unwrap();
-        let app = test_app(vec![test_entry("l1", "dev", EntryKind::Local, true, "127.0.0.1 dev.local")]);
+        let app = test_app(vec![test_entry(
+            "l1",
+            "dev",
+            EntryKind::Local,
+            true,
+            "127.0.0.1 dev.local",
+        )]);
         let r = router_for(&app);
-        let (_, v) = call_tool(&r, "set_entry_enabled", json!({"id": "l1", "enabled": true})).await;
+        let (_, v) = call_tool(
+            &r,
+            "set_entry_enabled",
+            json!({"id": "l1", "enabled": true}),
+        )
+        .await;
         let (is_err, payload) = tool_payload(&v);
         assert!(is_err, "apply 失败必须 isError");
-        assert!(payload["error"].as_str().unwrap().contains("读取系统 hosts 失败"));
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap()
+                .contains("读取系统 hosts 失败")
+        );
         // 状态恢复
         std::fs::write(&hosts_file, backup).unwrap();
     }
@@ -1178,7 +1631,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["ok"], true);
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
@@ -1194,10 +1649,18 @@ mod tests {
         .await;
         let _ = v;
         let resp = r
-            .oneshot(Request::builder().method("GET").uri("/health").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["last_apply"]["ok"], true);
         assert!(v["last_apply"]["bytes_written"].as_u64().unwrap() > 0);
@@ -1206,7 +1669,13 @@ mod tests {
     #[tokio::test]
     async fn t_content_preview_truncation() {
         let long = "x".repeat(300) + "TAIL";
-        let app = test_app(vec![test_entry("l1", "big", EntryKind::Local, false, &long)]);
+        let app = test_app(vec![test_entry(
+            "l1",
+            "big",
+            EntryKind::Local,
+            false,
+            &long,
+        )]);
         let r = router_for(&app);
         let (_, v) = call_tool(&r, "list_entries", json!({})).await;
         let (is_err, payload) = tool_payload(&v);
@@ -1225,11 +1694,18 @@ mod tests {
         let config = Config::default();
         let (settings_tx, rx) = tokio::sync::watch::channel(config.settings.clone());
         let tx = settings_tx.clone();
-        let app = App::new(config, tokio::runtime::Handle::current(), settings_tx, crate::remote::new_client());
+        let app = App::new(
+            config,
+            tokio::runtime::Handle::current(),
+            settings_tx,
+            crate::remote::new_client(),
+        );
         crate::mcp::spawn_supervisor(app.clone(), rx);
 
         async fn probe(port: u16) -> bool {
-            tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
         }
         async fn wait_port(port: u16, want: bool) -> bool {
             for _ in 0..40 {
@@ -1242,17 +1718,32 @@ mod tests {
         }
 
         let p1 = 27001u16;
-        tx.send(Settings { mcp_enabled: true, mcp_port: p1, ..Default::default() }).unwrap();
+        tx.send(Settings {
+            mcp_enabled: true,
+            mcp_port: p1,
+            ..Default::default()
+        })
+        .unwrap();
         assert!(wait_port(p1, true).await, "开启后端口可连");
 
         // 端口热重启
         let p2 = 27002u16;
-        tx.send(Settings { mcp_enabled: true, mcp_port: p2, ..Default::default() }).unwrap();
+        tx.send(Settings {
+            mcp_enabled: true,
+            mcp_port: p2,
+            ..Default::default()
+        })
+        .unwrap();
         assert!(wait_port(p2, true).await, "新端口可连");
         assert!(wait_port(p1, false).await, "旧端口已关闭");
 
         // 关闭
-        tx.send(Settings { mcp_enabled: false, mcp_port: p2, ..Default::default() }).unwrap();
+        tx.send(Settings {
+            mcp_enabled: false,
+            mcp_port: p2,
+            ..Default::default()
+        })
+        .unwrap();
         assert!(wait_port(p2, false).await, "停用后端口关闭");
         // 状态可见
         assert!(!app.read_state().mcp_status.running);
@@ -1261,12 +1752,23 @@ mod tests {
     #[tokio::test]
     async fn t_call_error_paths() {
         let _g = testutil::io_lock();
-        let entries = vec![test_entry("r1", "remote-a", EntryKind::Remote, false, "cached")];
+        let entries = vec![test_entry(
+            "r1",
+            "remote-a",
+            EntryKind::Remote,
+            false,
+            "cached",
+        )];
         let app = test_app(entries);
         let r = router_for(&app);
 
         // entry 不存在 → isError
-        let (_, v) = call_tool(&r, "set_entry_enabled", json!({"id": "nope", "enabled": true})).await;
+        let (_, v) = call_tool(
+            &r,
+            "set_entry_enabled",
+            json!({"id": "nope", "enabled": true}),
+        )
+        .await;
         let (is_err, payload) = tool_payload(&v);
         assert!(is_err);
         assert!(payload["error"].as_str().unwrap().contains("不存在"));
@@ -1283,7 +1785,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"set_entry_enabled","arguments":{"id":"r1"}}}"#,
         )
         .await;
-        assert_eq!(v["error"]["code"], -32602, "schema 级参数错误走 JSON-RPC error");
+        assert_eq!(
+            v["error"]["code"], -32602,
+            "schema 级参数错误走 JSON-RPC error"
+        );
 
         // 参数类型错误 → -32602
         let (_, v) = call(
@@ -1301,7 +1806,10 @@ mod tests {
             "Unknown tool 必须走 JSON-RPC error"
         );
         assert!(
-            v["error"]["message"].as_str().unwrap().contains("nonexistent"),
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("nonexistent"),
             "错误信息应带工具名（可自我纠正）"
         );
 
@@ -1327,13 +1835,17 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/mcp")
-                    .body(Body::from(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#))
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                    ))
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert!(bytes.is_empty(), "202 空 body");
     }
 
@@ -1374,7 +1886,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method} /mcp → 405");
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} /mcp → 405"
+            );
         }
     }
 }

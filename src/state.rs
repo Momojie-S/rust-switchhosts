@@ -49,14 +49,41 @@ pub struct Entry {
     pub refresh_interval_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh_ms: Option<i64>,
+    /// 回收站软删时间（feature-pack-v0.2.md §2.6）；None = 活跃条目。
+    /// 软删保留在 config.json（膨胀有界），restore 清空、purge 物理移除
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at_ms: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl Entry {
+    /// 活跃（未软删）判断——遍历/列表类过滤的统一判据
+    pub fn active(&self) -> bool {
+        self.deleted_at_ms.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub mcp_enabled: bool,
     pub mcp_port: u16,
     pub flush_dns_after_apply: bool,
     pub autostart: bool,
+    /// UI 全局字号缩放（×native DPI ppp，合法域 0.8–2.0，state 层单点 clamp）
+    #[serde(default = "default_font_scale")]
+    pub ui_font_scale: f32,
+    /// 全局热键 Alt+Shift+S 唤起/隐藏主窗口（生命周期由 main.rs 的 watch 消费者管理）
+    #[serde(default = "default_true")]
+    pub hotkey_enabled: bool,
+    /// apply 成功后的后置命令（cmd /C 执行，后台不阻塞；feature-pack-v0.2.md §2.4）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_apply_cmd: Option<String>,
+}
+
+fn default_font_scale() -> f32 {
+    1.0
+}
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -66,6 +93,9 @@ impl Default for Settings {
             mcp_port: 17877,
             flush_dns_after_apply: true,
             autostart: false,
+            ui_font_scale: 1.0,
+            hotkey_enabled: true,
+            post_apply_cmd: None,
         }
     }
 }
@@ -104,7 +134,11 @@ pub struct ApplyStatus {
     pub at_ms: i64,
     pub bytes_written: u64,
     pub legacy_stripped: bool,
+    /// 合并后全文的可疑行数（feature-pack-v0.2.md §2.8，提示性不阻断）
+    pub invalid_lines: usize,
     pub error: Option<String>,
+    /// apply 后置命令的异步执行错误（命令后台跑，完成经此显式可见；成功清空）
+    pub post_cmd_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +155,8 @@ pub struct AppState {
     pub settings: Settings,
     pub apply_status: Option<ApplyStatus>,
     pub mcp_status: McpStatus,
+    /// 全局热键注册失败原因（Some = 注册失败，UI 状态栏显示；成功注册/停用清空）
+    pub hotkey_error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +209,7 @@ impl App {
                 port,
                 error: None,
             },
+            hotkey_error: None,
         };
         Self {
             state: Arc::new(RwLock::new(state)),
@@ -195,13 +232,13 @@ impl App {
 
     // -- 渲染 ---------------------------------------------------------------
 
-    /// 渲染当前 on=true 条目为自有区块文本（hosts-merge.md §2，仅渲染 on 条目）
+    /// 渲染当前活跃（未软删）且 on=true 条目为自有区块文本（hosts-merge.md §2）
     pub fn rendered_block(&self) -> String {
         let st = self.read_state();
         let entries: Vec<hosts::RenderEntry<'_>> = st
             .entries
             .iter()
-            .filter(|e| e.on)
+            .filter(|e| e.active() && e.on)
             .map(|e| hosts::RenderEntry {
                 title: &e.title,
                 origin: match e.kind {
@@ -266,21 +303,49 @@ impl App {
                 bytes_written: 0,
                 backup_path: None,
                 legacy_stripped: false,
-                    error: Some(format!("apply 任务 join 失败: {e}")),
+                invalid_lines: 0,
+                error: Some(format!("apply 任务 join 失败: {e}")),
             });
         {
             let mut st = self.write_state();
+            // post_cmd_error 保留上一轮值（post_cmd 异步执行，完成时单独更新此字段）
+            let post_cmd_error = st
+                .apply_status
+                .as_ref()
+                .and_then(|s| s.post_cmd_error.clone());
             st.apply_status = Some(ApplyStatus {
                 ok: report.ok,
                 at_ms: now_ms(),
                 bytes_written: report.bytes_written,
                 legacy_stripped: report.legacy_stripped,
+                invalid_lines: report.invalid_lines,
                 error: report.error.clone(),
+                post_cmd_error,
             });
         }
         self.waker.wake();
         if let Some(err) = &report.error {
             error!("apply 失败: {err}");
+        }
+        // apply 后置命令（feature-pack-v0.2.md §2.4）：成功才触发；后台执行不阻塞
+        // apply 返回（时序：结果经 ApplyStatus.post_cmd_error 异步可见）
+        if report.ok {
+            let post_cmd = self.read_state().settings.post_apply_cmd.clone();
+            if let Some(cmd) = post_cmd {
+                let me = self.clone();
+                self.tokio.spawn(async move {
+                    let err = crate::apply::run_post_apply_cmd(&cmd).await;
+                    if let Some(e) = &err {
+                        error!("apply 后置命令失败: {e}");
+                    }
+                    let mut st = me.write_state();
+                    if let Some(status) = st.apply_status.as_mut() {
+                        status.post_cmd_error = err;
+                    }
+                    drop(st);
+                    me.waker.wake();
+                });
+            }
         }
         report
     }
@@ -296,7 +361,10 @@ impl App {
         }
         let report = self.apply_now().await;
         if !report.ok {
-            errs.push(format!("apply 失败: {}", report.error.clone().unwrap_or_default()));
+            errs.push(format!(
+                "apply 失败: {}",
+                report.error.clone().unwrap_or_default()
+            ));
         }
         if errs.is_empty() {
             Ok(report)
@@ -307,6 +375,20 @@ impl App {
 
     // -- 条目操作（写操作成功后自动 apply，AGENTS.md §4.4）-------------------
 
+    /// 按 id 定位**活跃**条目（feature-pack-v0.2.md §2.6 守卫矩阵：按 id 操作类
+    /// 的单点校验）。已删 → 显式 Err（错误文案统一，可 restore 恢复）；
+    /// 不存在 → Err。返回写锁内可变引用，供各操作原地修改。
+    fn find_active<'a>(
+        st: &'a mut crate::state::AppState,
+        id: &str,
+    ) -> Result<&'a mut Entry, String> {
+        match st.entries.iter_mut().find(|e| e.id == id) {
+            Some(e) if e.active() => Ok(e),
+            Some(_) => Err(format!("条目已删除（可 restore_entry 恢复）: {id}")),
+            None => Err(format!("条目不存在: {id}")),
+        }
+    }
+
     /// 原子设值：在写锁内按当前状态计算新 on（flip = 取反，toggle = 显式设值）
     async fn set_entry_on_and_apply(
         &self,
@@ -315,9 +397,7 @@ impl App {
     ) -> std::result::Result<apply::ApplyReport, String> {
         {
             let mut st = self.write_state();
-            let Some(e) = st.entries.iter_mut().find(|e| e.id == id) else {
-                return Err(format!("条目不存在: {id}"));
-            };
+            let e = Self::find_active(&mut st, id)?;
             e.on = compute(e.on);
         }
         self.finish_write("config 保存失败").await
@@ -344,9 +424,7 @@ impl App {
     ) -> std::result::Result<apply::ApplyReport, String> {
         {
             let mut st = self.write_state();
-            let Some(e) = st.entries.iter_mut().find(|e| e.id == id) else {
-                return Err(format!("条目不存在: {id}"));
-            };
+            let e = Self::find_active(&mut st, id)?;
             if e.kind != EntryKind::Local {
                 return Err("remote 条目正文只读，请改用 refresh_remote".to_string());
             }
@@ -371,9 +449,7 @@ impl App {
         }
         {
             let mut st = self.write_state();
-            let Some(e) = st.entries.iter_mut().find(|e| e.id == id) else {
-                return Err(format!("条目不存在: {id}"));
-            };
+            let e = Self::find_active(&mut st, id)?;
             if e.kind != EntryKind::Remote {
                 return Err("仅 remote 条目可修改 url/刷新间隔".to_string());
             }
@@ -415,6 +491,7 @@ impl App {
             url,
             refresh_interval_sec,
             last_refresh_ms: None,
+            deleted_at_ms: None,
         };
         {
             let mut st = self.write_state();
@@ -424,16 +501,95 @@ impl App {
         Ok(entry)
     }
 
-    pub async fn delete_entry(&self, id: &str) -> std::result::Result<apply::ApplyReport, String> {
+    /// 删除条目（回收站状态机，feature-pack-v0.2.md §2.6）：
+    /// - 活跃条目 → 软删（deleted_at_ms=now）→ persist + apply（移出渲染区块）
+    /// - 已删条目再删 → 幂等成功（无变化不重复 apply；permanent=false 路径）
+    /// - permanent=true → 物理移除（仅限已软删条目；不在区块内，无需 apply）
+    pub async fn delete_entry(
+        &self,
+        id: &str,
+        permanent: bool,
+    ) -> std::result::Result<apply::ApplyReport, String> {
+        // 锁内只做判定与内存修改（杜绝持锁跨 await），副作用统一在锁外
+        enum DeleteAction {
+            SoftDelete,
+            Idempotent,
+            Purge,
+        }
+        let action = {
+            let mut st = self.write_state();
+            match st.entries.iter().find(|e| e.id == id) {
+                None => return Err(format!("条目不存在: {id}")),
+                Some(e) if e.active() => {
+                    if permanent {
+                        return Err(format!("活跃条目须先删除（软删）再彻底删除: {id}"));
+                    }
+                    if let Some(e) = st.entries.iter_mut().find(|e| e.id == id) {
+                        e.deleted_at_ms = Some(now_ms());
+                    }
+                    DeleteAction::SoftDelete
+                }
+                Some(_) => {
+                    if permanent {
+                        st.entries.retain(|e| e.id != id);
+                        DeleteAction::Purge
+                    } else {
+                        DeleteAction::Idempotent
+                    }
+                }
+            }
+        };
+        match action {
+            // 幂等软删：无变化，不重复 persist/apply
+            DeleteAction::Idempotent => Ok(apply::ApplyReport {
+                ok: true,
+                bytes_written: 0,
+                backup_path: None,
+                legacy_stripped: false,
+                invalid_lines: 0,
+                error: None,
+            }),
+            // purge 不触发 apply（不在渲染区块内）；persist 失败显式反馈
+            DeleteAction::Purge => {
+                self.persist()
+                    .await
+                    .map_err(|e| format!("config 保存失败: {e:#}"))?;
+                self.waker.wake();
+                Ok(apply::ApplyReport {
+                    ok: true,
+                    bytes_written: 0,
+                    backup_path: None,
+                    legacy_stripped: false,
+                    invalid_lines: 0,
+                    error: None,
+                })
+            }
+            DeleteAction::SoftDelete => self.finish_write("config 保存失败").await,
+        }
+    }
+
+    /// 从回收站恢复条目 → persist + apply（回归渲染区块）
+    pub async fn restore_entry(&self, id: &str) -> std::result::Result<apply::ApplyReport, String> {
         {
             let mut st = self.write_state();
-            let before = st.entries.len();
-            st.entries.retain(|e| e.id != id);
-            if st.entries.len() == before {
+            let Some(e) = st.entries.iter_mut().find(|e| e.id == id) else {
                 return Err(format!("条目不存在: {id}"));
+            };
+            if e.active() {
+                return Err(format!("条目未删除: {id}"));
             }
+            e.deleted_at_ms = None;
         }
         self.finish_write("config 保存失败").await
+    }
+
+    /// 回收站内条目数（UI 徽标用）
+    pub fn trashed_count(&self) -> usize {
+        self.read_state()
+            .entries
+            .iter()
+            .filter(|e| !e.active())
+            .count()
     }
 
     /// settings 变更（**patch 语义**：仅真正变化的字段生效，防 UI 快照回写丢更新；
@@ -463,6 +619,26 @@ impl App {
                 changed = true;
                 autostart_enabled_changed = true;
             }
+            // ui_font_scale：state 层单点 clamp（feature-pack-v0.2.md §2.2）；
+            // is_finite 守卫（评审 P2-5：NaN 可过 clamp 比较并写入，serde 序列化
+            // 为 null 后下次启动 config.json 解析失败拒启）
+            let new_scale = if new_settings.ui_font_scale.is_finite() {
+                new_settings.ui_font_scale.clamp(0.8, 2.0)
+            } else {
+                old.ui_font_scale
+            };
+            if old.ui_font_scale != new_scale {
+                st.settings.ui_font_scale = new_scale;
+                changed = true;
+            }
+            if old.hotkey_enabled != new_settings.hotkey_enabled {
+                st.settings.hotkey_enabled = new_settings.hotkey_enabled;
+                changed = true;
+            }
+            if old.post_apply_cmd != new_settings.post_apply_cmd {
+                st.settings.post_apply_cmd = new_settings.post_apply_cmd.clone();
+                changed = true;
+            }
             (changed, autostart_enabled_changed)
         };
         if !changed {
@@ -487,11 +663,12 @@ impl App {
 
     // -- 辅助 ----------------------------------------------------------------
 
-    /// 条目签名（托盘菜单重建判断用）
+    /// 条目签名（托盘菜单重建判断用；仅活跃条目——回收站变化不触发托盘重建）
     pub fn entries_signature(&self) -> String {
         let st = self.read_state();
         st.entries
             .iter()
+            .filter(|e| e.active())
             .map(|e| format!("{}|{}|{}", e.id, e.title, e.on))
             .collect::<Vec<_>>()
             .join(";")
@@ -524,7 +701,12 @@ mod tests {
         // 注意：watch 在无 receiver 时 send() 会失败且不更新值，
         // 这里 keep-alive 保证 settings_tx.send 语义与生产一致（生产由 supervisor 持有 rx）
         std::mem::forget(rx);
-        App::new(config, tokio::runtime::Handle::current(), tx, crate::remote::new_client())
+        App::new(
+            config,
+            tokio::runtime::Handle::current(),
+            tx,
+            crate::remote::new_client(),
+        )
     }
 
     fn local(id: &str, title: &str, on: bool, content: &str) -> Entry {
@@ -537,6 +719,7 @@ mod tests {
             url: None,
             refresh_interval_sec: None,
             last_refresh_ms: None,
+            deleted_at_ms: None,
         }
     }
 
@@ -561,8 +744,14 @@ mod tests {
         app.flip_entry("a").await.unwrap();
         assert!(testutil::read_hosts().contains("127.0.0.1 dev.local"));
         app.flip_entry("a").await.unwrap();
-        assert!(!testutil::read_hosts().contains("127.0.0.1 dev.local"), "关闭后映射消失");
-        assert!(testutil::read_hosts().contains(crate::hosts::MANAGED_START), "空体区块保留标记");
+        assert!(
+            !testutil::read_hosts().contains("127.0.0.1 dev.local"),
+            "关闭后映射消失"
+        );
+        assert!(
+            testutil::read_hosts().contains(crate::hosts::MANAGED_START),
+            "空体区块保留标记"
+        );
         // 不存在的条目
         assert!(app.flip_entry("nope").await.is_err());
     }
@@ -589,10 +778,19 @@ mod tests {
             "非法请求不得污染状态"
         );
         // 非法间隔 → 拒绝
-        assert!(app.update_remote_settings("r", "http://x.test/hosts".to_string(), 30).await.is_err());
+        assert!(
+            app.update_remote_settings("r", "http://x.test/hosts".to_string(), 30)
+                .await
+                .is_err()
+        );
         // 合法 → 生效
-        app.update_remote_settings("r", "https://y.test/h".to_string(), 120).await.unwrap();
-        assert_eq!(app.read_state().entries[0].url.as_deref(), Some("https://y.test/h"));
+        app.update_remote_settings("r", "https://y.test/h".to_string(), 120)
+            .await
+            .unwrap();
+        assert_eq!(
+            app.read_state().entries[0].url.as_deref(),
+            Some("https://y.test/h")
+        );
     }
 
     #[tokio::test]
@@ -607,6 +805,7 @@ mod tests {
             mcp_port: 18500,
             flush_dns_after_apply: false,
             autostart: false,
+            ..Default::default()
         };
         app.update_settings(snapshot).await.unwrap();
         let s = app.read_state().settings.clone();
@@ -614,5 +813,111 @@ mod tests {
         assert!(s.mcp_enabled, "未变字段保持");
         assert!(!s.flush_dns_after_apply, "未变字段保持");
         assert_eq!(app.settings_tx.borrow().mcp_port, 18500, "watch 收到新值");
+    }
+
+    #[tokio::test]
+    async fn t_soft_delete_state_machine() {
+        // 回收站状态机全链（feature-pack-v0.2.md §2.6）
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("a", "dev", false, "127.0.0.1 dev.local")]);
+        app.flip_entry("a").await.unwrap(); // off→on，确认渲染进区块
+        assert!(testutil::read_hosts().contains("127.0.0.1 dev.local"));
+
+        // 软删 → hosts 移除、条目保留、trashed_count=1、signature 不含它
+        app.delete_entry("a", false).await.unwrap();
+        assert!(
+            !testutil::read_hosts().contains("127.0.0.1 dev.local"),
+            "软删后移出区块"
+        );
+        assert_eq!(app.read_state().entries.len(), 1, "软删保留条目");
+        assert!(app.read_state().entries[0].deleted_at_ms.is_some());
+        assert_eq!(app.trashed_count(), 1);
+        assert!(app.entries_signature().is_empty(), "签名只算活跃条目");
+
+        // 重复软删 → 幂等成功
+        app.delete_entry("a", false).await.unwrap();
+
+        // restore → 回归渲染区块
+        app.restore_entry("a").await.unwrap();
+        assert!(
+            testutil::read_hosts().contains("127.0.0.1 dev.local"),
+            "恢复后回填"
+        );
+        assert_eq!(app.trashed_count(), 0);
+        assert!(!app.entries_signature().is_empty());
+
+        // 活跃条目直接 purge → Err；restore 活跃条目 → Err
+        assert!(app.delete_entry("a", true).await.is_err());
+        assert!(app.restore_entry("a").await.is_err());
+
+        // 软删 → purge → 物理移除、不触碰 hosts
+        app.delete_entry("a", false).await.unwrap();
+        let before = testutil::read_hosts();
+        app.delete_entry("a", true).await.unwrap();
+        assert!(app.read_state().entries.is_empty(), "purge 物理移除");
+        assert_eq!(
+            testutil::read_hosts(),
+            before,
+            "purge 不改 hosts（不在区块内）"
+        );
+        // 不存在的条目
+        assert!(app.delete_entry("nope", false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn t_find_active_guards_deleted_entry() {
+        // 按 id 操作类守卫：对已删条目一律显式 Err（feature-pack-v0.2.md §2.6 守卫矩阵）
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut e = local("a", "dev", false, "127.0.0.1 a.local");
+        e.kind = EntryKind::Remote;
+        e.url = Some("http://x.test/h".to_string());
+        let app = app_with(vec![e]);
+        app.delete_entry("a", false).await.unwrap();
+
+        for (name, r) in [
+            (
+                "toggle",
+                app.toggle_entry("a", true).await.map(|_| ()).unwrap_err(),
+            ),
+            ("flip", app.flip_entry("a").await.map(|_| ()).unwrap_err()),
+            (
+                "set_content",
+                app.set_entry_content("a", "x".into())
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+            (
+                "update_remote_settings",
+                app.update_remote_settings("a", "http://y.test".into(), 60)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err(),
+            ),
+        ] {
+            assert!(r.contains("已删除"), "{name} 须拒绝已删条目: {r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn t_settings_new_fields_patch() {
+        let app = app_with(vec![]);
+        // clamp 单点：越界 scale 收敛到 0.8–2.0
+        let s = Settings {
+            ui_font_scale: 9.9,
+            post_apply_cmd: Some("echo hi".into()),
+            hotkey_enabled: false,
+            ..Default::default()
+        };
+        app.update_settings(s).await.unwrap();
+        let got = app.read_state().settings.clone();
+        assert_eq!(got.ui_font_scale, 2.0, "越界 scale clamp 到上限");
+        assert!(!got.hotkey_enabled);
+        assert_eq!(got.post_apply_cmd.as_deref(), Some("echo hi"));
+        // 未变化 → 不持久化副作用（patch 语义对新字段同样生效）
+        let before = got.clone();
+        app.update_settings(before).await.unwrap();
     }
 }

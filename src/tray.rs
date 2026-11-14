@@ -52,7 +52,7 @@ impl Tray {
         let st = app.read_state();
         let mut id_map = std::collections::HashMap::new();
         let mut items = Vec::new();
-        for e in &st.entries {
+        for e in st.entries.iter().filter(|e| e.active()) {
             let menu_id = MenuId::new(format!("entry:{}", e.id));
             let label = match e.kind {
                 crate::state::EntryKind::Remote => format!("🌐 {}", e.title),
@@ -101,14 +101,29 @@ fn build_menu(entry_items: &[CheckMenuItem]) -> Menu {
         menu.append(&PredefinedMenuItem::separator())
             .expect("append separator failed");
     }
-    menu.append(&MenuItem::with_id(CMD_REFRESH_ALL, "刷新全部", true, None::<Accelerator>))
-        .expect("append refresh failed");
-    menu.append(&MenuItem::with_id(CMD_OPEN, "打开窗口", true, None::<Accelerator>))
-        .expect("append open failed");
+    menu.append(&MenuItem::with_id(
+        CMD_REFRESH_ALL,
+        "刷新全部",
+        true,
+        None::<Accelerator>,
+    ))
+    .expect("append refresh failed");
+    menu.append(&MenuItem::with_id(
+        CMD_OPEN,
+        "打开窗口",
+        true,
+        None::<Accelerator>,
+    ))
+    .expect("append open failed");
     menu.append(&PredefinedMenuItem::separator())
         .expect("append separator failed");
-    menu.append(&MenuItem::with_id(CMD_QUIT, "退出", true, None::<Accelerator>))
-        .expect("append quit failed");
+    menu.append(&MenuItem::with_id(
+        CMD_QUIT,
+        "退出",
+        true,
+        None::<Accelerator>,
+    ))
+    .expect("append quit failed");
     menu
 }
 
@@ -160,7 +175,10 @@ mod tests {
         assert_eq!(icon.len(), 32 * 32 * 4);
         // 中心是白色 H 的一部分（横笔区域）
         let center = (16 * 32 + 16) * 4;
-        assert_eq!((icon[center], icon[center + 1], icon[center + 2]), (255, 255, 255));
+        assert_eq!(
+            (icon[center], icon[center + 1], icon[center + 2]),
+            (255, 255, 255)
+        );
         assert_eq!(icon[center + 3], 255);
         // 四角是透明（圆外）
         assert_eq!(icon[3], 0);

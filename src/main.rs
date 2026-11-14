@@ -9,9 +9,9 @@ mod mcp;
 mod remote;
 mod state;
 mod store;
-mod tray;
 #[cfg(test)]
 mod testutil;
+mod tray;
 mod ui;
 mod win;
 
@@ -54,7 +54,7 @@ fn run() -> Result<()> {
     let app = App::new(config, handle, settings_tx, client);
 
     // MCP supervisor（settings 驱动启停与端口热重启；内部自行 spawn）
-    mcp::spawn_supervisor(app.clone(), settings_rx);
+    mcp::spawn_supervisor(app.clone(), settings_rx.clone());
 
     // remote 定时刷新循环
     app.tokio.spawn(remote::spawn_refresh_loop(app.clone()));
@@ -95,6 +95,61 @@ fn run() -> Result<()> {
         });
     }
 
+    // 全局热键（feature-pack-v0.2.md §2.3）：初始注册 + watch 消费开关变化。
+    // 注册失败写 hotkey_error（状态栏可见），不中断启动
+    let hotkey_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hotkey_state =
+        std::sync::Arc::new(std::sync::Mutex::new(Option::<win::HotkeyHandle>::None));
+    {
+        let flag = hotkey_flag.clone();
+        let hotkey_state = hotkey_state.clone();
+        let app2 = app.clone();
+        let mut rx = settings_rx.clone();
+        let h = app2.tokio.clone();
+        h.spawn(async move {
+            // 初始按 settings 注册
+            let mut current_enabled = {
+                let st = app2.read_state();
+                st.settings.hotkey_enabled
+            };
+            if current_enabled {
+                match win::spawn_hotkey_thread(app2.waker.clone(), flag.clone()) {
+                    Ok(h) => *hotkey_state.lock().unwrap() = Some(h),
+                    Err(e) => {
+                        app2.write_state().hotkey_error = Some(e);
+                        app2.waker.wake();
+                    }
+                }
+            }
+            // watch 变化 → 停止/重启
+            while rx.changed().await.is_ok() {
+                let enabled = rx.borrow().hotkey_enabled;
+                if enabled == current_enabled {
+                    continue;
+                }
+                current_enabled = enabled;
+                let existing = hotkey_state.lock().unwrap().take();
+                if let Some(h) = existing {
+                    h.stop();
+                }
+                if enabled {
+                    match win::spawn_hotkey_thread(app2.waker.clone(), flag.clone()) {
+                        Ok(h) => {
+                            app2.write_state().hotkey_error = None;
+                            *hotkey_state.lock().unwrap() = Some(h);
+                        }
+                        Err(e) => {
+                            app2.write_state().hotkey_error = Some(e);
+                        }
+                    }
+                } else {
+                    app2.write_state().hotkey_error = None;
+                }
+                app2.waker.wake();
+            }
+        });
+    }
+
     // eframe 主窗口 + 托盘（Tray 在 AppCreator 内、主线程创建）
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -103,12 +158,13 @@ fn run() -> Result<()> {
         ..Default::default()
     };
     let app_for_ui = app.clone();
+    let flag_for_ui = hotkey_flag.clone();
     eframe::run_native(
         "rust-switchhosts",
         native,
         Box::new(move |cc| {
             app_for_ui.waker.set(cc.egui_ctx.clone());
-            match ui::UiApp::new(app_for_ui) {
+            match ui::UiApp::new(app_for_ui, flag_for_ui) {
                 Ok(u) => Ok(Box::new(u) as Box<dyn eframe::App>),
                 Err(e) => Err(format!("初始化托盘/界面失败: {e:#}").into()),
             }
@@ -144,21 +200,19 @@ impl Write for LogSink {
 fn init_logger() {
     let log_dir = store::logs_dir();
     let log_file = log_dir.join("rust-switchhosts.log");
-    let file = std::fs::create_dir_all(&log_dir)
-        .ok()
-        .and_then(|_| {
-            // 简单轮转：超过 2MB → 移为 .old，开新文件
-            if let Ok(meta) = std::fs::metadata(&log_file) {
-                if meta.len() > 2 * 1024 * 1024 {
-                    let _ = std::fs::rename(&log_file, log_dir.join("rust-switchhosts.log.old"));
-                }
+    let file = std::fs::create_dir_all(&log_dir).ok().and_then(|_| {
+        // 简单轮转：超过 2MB → 移为 .old，开新文件
+        if let Ok(meta) = std::fs::metadata(&log_file) {
+            if meta.len() > 2 * 1024 * 1024 {
+                let _ = std::fs::rename(&log_file, log_dir.join("rust-switchhosts.log.old"));
             }
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_file)
-                .ok()
-        });
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_file)
+            .ok()
+    });
 
     let mut builder = env_logger::Builder::new();
     builder.format(|buf, record| {

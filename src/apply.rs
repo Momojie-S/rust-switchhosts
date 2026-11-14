@@ -2,8 +2,8 @@
 //! hosts-merge.md §5）。阻塞式函数，调用方负责放到 spawn_blocking，
 //! 并由 state 层的 io_gate 保证进程内串行。
 
-use crate::store;
 use crate::hosts;
+use crate::store;
 use anyhow::{Context, Result};
 use log::{info, warn};
 use std::fs;
@@ -20,6 +20,8 @@ pub struct ApplyReport {
     pub bytes_written: u64,
     pub backup_path: Option<String>,
     pub legacy_stripped: bool,
+    /// 合并后全文的可疑行数（feature-pack-v0.2.md §2.8，提示性统计不阻断）
+    pub invalid_lines: usize,
     pub error: Option<String>,
 }
 
@@ -30,6 +32,7 @@ impl ApplyReport {
             bytes_written: 0,
             backup_path: None,
             legacy_stripped: false,
+            invalid_lines: 0,
             error: Some(err),
         }
     }
@@ -57,8 +60,15 @@ fn apply_inner(rendered_block: &str, flush_dns: bool) -> Result<ApplyReport> {
         )
     })?;
 
-    // 2. 渲染 + 合并（纯函数）
+    // 2. 渲染 + 合并（纯函数）；顺带统计合并后全文可疑行数（提示性）
     let merged = hosts::merge_hosts(&original, rendered_block);
+    let invalid_lines = hosts::count_suspicious_lines(&merged.content);
+    if invalid_lines > 0 {
+        warn!(
+            "apply 全文含 {} 行可疑条目（详见 UI 状态栏/MCP 报告）",
+            invalid_lines
+        );
+    }
 
     // 3. 备份（写盘前必做；备份失败必须阻断写 hosts）：滚动 hosts.bak；首次额外固定 hosts.bak-first
     let backup_dir = store::config_dir();
@@ -87,7 +97,8 @@ fn apply_inner(rendered_block: &str, flush_dns: bool) -> Result<ApplyReport> {
         .with_context(|| format!("写临时文件失败: {}", tmp.display()))?;
     if let Err(e) = fs::rename(&tmp, &hosts_path) {
         let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("rename 到系统 hosts 失败: {}", hosts_path.display()));
+        return Err(e)
+            .with_context(|| format!("rename 到系统 hosts 失败: {}", hosts_path.display()));
     }
 
     // 5. flushdns：失败记录日志不阻断（hosts-merge.md §5.5）
@@ -96,14 +107,17 @@ fn apply_inner(rendered_block: &str, flush_dns: bool) -> Result<ApplyReport> {
     }
 
     info!(
-        "apply 完成：{} 字节，legacy_stripped={}",
+        "apply 完成：{} 字节，legacy_stripped={}，invalid_lines={}",
         merged.content.len(),
-        merged.legacy_stripped    );
+        merged.legacy_stripped,
+        invalid_lines
+    );
     Ok(ApplyReport {
         ok: true,
         bytes_written: merged.content.len() as u64,
         backup_path: Some(bak.display().to_string()),
         legacy_stripped: merged.legacy_stripped,
+        invalid_lines,
         error: None,
     })
 }
@@ -127,6 +141,66 @@ pub fn flush_dns_now() {
         Err(e) => {
             warn!("flushdns 执行失败: {e}");
         }
+    }
+}
+
+/// apply 后置命令（feature-pack-v0.2.md §2.4）：`cmd /C <cmd>` 后台执行。
+/// 调用方（state.apply_now）在 tokio 任务里 await 本函数，完成经
+/// `ApplyStatus.post_cmd_error` 显式可见；15s 超时防挂起命令拖住后台任务。
+/// 返回 None = 成功；Some = 失败原因。
+pub async fn run_post_apply_cmd(cmd: &str) -> Option<String> {
+    run_post_apply_cmd_with_timeout(cmd, std::time::Duration::from_secs(15)).await
+}
+
+/// 超时秒数参数化（生产 15s；测试用短超时覆盖超时分支）。
+/// **超时路径 kill 子进程并 wait 收尾**（评审 P1-2：不残留提权 cmd 进程）。
+/// 全部进程操作在单个 spawn_blocking 内完成（spawn + try_wait 轮询 + kill），
+/// 外层 timeout 仅作 blocking 任务意外卡死的兜底。
+pub async fn run_post_apply_cmd_with_timeout(
+    cmd: &str,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    let cmd = cmd.trim().to_string();
+    if cmd.is_empty() {
+        return None;
+    }
+    let r = tokio::time::timeout(
+        timeout * 2,
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new("cmd")
+                .arg("/C")
+                .arg(&cmd)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
+            let start = std::time::Instant::now();
+            loop {
+                match child.try_wait()? {
+                    Some(status) => {
+                        return Ok(if status.success() {
+                            info!("apply 后置命令完成");
+                            None
+                        } else {
+                            Some(format!("post_cmd 非零退出（码 {:?}）", status.code()))
+                        });
+                    }
+                    None if start.elapsed() >= timeout => {
+                        let _ = child.kill();
+                        let _ = child.wait(); // 收尾防僵尸
+                        return Ok(Some("post_cmd 超时（进程已终止）".to_string()));
+                    }
+                    None => std::thread::sleep(std::time::Duration::from_millis(100)),
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<Option<String>, std::io::Error>(None)
+        }),
+    )
+    .await;
+    match r {
+        Err(_) => Some("post_cmd 超时（blocking 任务意外卡死）".to_string()),
+        Ok(Err(e)) => Some(format!("post_cmd 任务失败: {e}")),
+        Ok(Ok(Err(e))) => Some(format!("post_cmd 执行失败: {e}")),
+        Ok(Ok(Ok(outcome))) => outcome,
     }
 }
 
@@ -155,8 +229,15 @@ mod tests {
         testutil::write_hosts("Y");
         let r2 = apply_system_hosts(&block, false);
         assert!(r2.ok);
-        assert_eq!(std::fs::read_to_string(&first).unwrap(), "SENTINEL", "bak-first 不得被覆盖");
-        assert_eq!(std::fs::read_to_string(store::config_dir().join("hosts.bak")).unwrap(), "Y");
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            "SENTINEL",
+            "bak-first 不得被覆盖"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store::config_dir().join("hosts.bak")).unwrap(),
+            "Y"
+        );
     }
 
     #[tokio::test]
@@ -188,8 +269,34 @@ mod tests {
         assert!(r.error.as_deref().unwrap().contains("UTF-8"));
         // 原字节未被覆盖
         let after = std::fs::read(&hosts_file).unwrap();
-        assert_eq!(after, vec![0x47, 0x42, 0xC4, 0xE3, 0x0A], "hosts 不得被 lossy 回写");
+        assert_eq!(
+            after,
+            vec![0x47, 0x42, 0xC4, 0xE3, 0x0A],
+            "hosts 不得被 lossy 回写"
+        );
         // 恢复合法内容，避免污染并行测试
         testutil::write_hosts("127.0.0.1 localhost\n");
+    }
+
+    #[tokio::test]
+    async fn t_post_apply_cmd_paths() {
+        // 后置命令全路径（评审 P1-3）
+        // 1. 空/纯空白命令 → None（幂等，不执行）
+        assert_eq!(run_post_apply_cmd("   ").await, None);
+        // 2. 成功路径（退出码 0）
+        assert_eq!(run_post_apply_cmd("exit /b 0").await, None);
+        // 3. 非零退出 → 错误含退出码
+        let err = run_post_apply_cmd("exit /b 7").await;
+        assert!(err.unwrap().contains("7"));
+        // 4. 超时分支：2s 超时 + ping 挂 6s → 进程被 kill（评审 P1-2：不残留）
+        let err = run_post_apply_cmd_with_timeout(
+            "ping -n 6 127.0.0.1 > nul",
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert!(err.unwrap().contains("超时"));
+        // 5. 无效命令名 → cmd 报错非零退出（error 路径不 panic）
+        let err = run_post_apply_cmd("definitely-not-a-real-command-xyz").await;
+        assert!(err.is_some());
     }
 }
