@@ -22,14 +22,19 @@
 **明确不做**（留痕）：
 - Mica/Acrylic 材质：eframe 无内置（issue #3050 多年未落地），window-vibrancy hack 在
   RDP/拖动场景性能与兼容风险高——视觉基座只用不透明纯色
-- 自绘无边框圆角窗口：失去原生 resize/阴影/Aero Snap，收益低；Win11 DWM 对系统标题栏
-  窗口自动给 8px 圆角，白拿
+- ~~自绘无边框圆角窗口~~：**2026-11-15 v0.5 用户拍板「要无边框」，本条翻案**——自绘
+  标题栏定稿见 §8.3（失去 Aero Snap 的取舍用户已接受）；Win11 对无边框窗口不自动
+  给圆角，直角接受
 - Catppuccin 紫调底色：开发者同人审美强，底色放全窗「主题感」过重；仅编辑器语法高亮
   未来可选（本轮不做）
-- 层级不靠阴影：深色下阴影几乎不可见，面板层级 = 色块差 + 1px 描边；**浮窗（设置/回收站
-  等egui::Window）的 window_shadow/popup_shadow 保留 egui 默认**（仅消除验收歧义，非设计手段）
+- 层级不靠阴影：深色下阴影几乎不可见，面板层级 = 色块差 + 1px 描边；**浮窗（设置/
+  弹窗等）的 window_shadow/popup_shadow 保留 egui 默认**（仅消除验收歧义，非设计手段）
 
 ## 2. 设计 Token（实现验收标准）
+
+> **v0.5 注（ui-style §8 覆盖）**：accent 系列与选中样式以 §8.2 为准——accent dark
+> `#0078D4`/light `#005FB8`、选中 = 淡 accent 底 + 左缘 3px 条（非本表 selected.bg/2px 条）；
+> 本表其余 token 仍有效。
 
 ### 2.1 深色主题（默认）
 
@@ -53,6 +58,7 @@
 | `success` | `#3fb950` | apply 成功、MCP running、条目 on（Primer dark） |
 | `warning` | `#d29922` | 未保存修改、invalid_lines>0；同时落 `visuals.warn_fg_color` |
 | `danger` | `#f85149` | 错误、删除按钮；同时落 `visuals.error_fg_color` |
+| `danger.press` | `#c42b1c` | 标题栏 ✕ hover（Win11 close 红，v0.5 §8.3；深浅同值） |
 | `faint.bg` | `#1a1c1f` | `visuals.faint_bg_color`（Grid striped） |
 | `code.bg` | `#1a1c1f` | `visuals.code_bg_color` |
 
@@ -77,6 +83,7 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
 | `text.primary/secondary/muted` | `#24292f` / `#57606a` / `#6e7781` |
 | `accent / accent.fg` | `#0969da` / `#ffffff` |
 | `success/warning/danger` | `#1a7f37` / `#9a6700` / `#cf222e`（Primer light） |
+| `danger.press` | `#c42b1c` | 标题栏 ✕ hover（Win11 close 红，v0.5 §8.3；深浅同值） |
 | `faint.bg / code.bg` | `#f0f1f3` / `#f0f1f3` |
 
 ### 2.3 几何与字阶
@@ -91,6 +98,11 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
   `extreme_bg_color`，不另行定制（留痕）
 
 ## 3. 字体
+
+> **v0.5 注（§8.1 覆盖）**：正文/标题字体改系统 Segoe UI（Inter 降兜底，Heading 族 =
+> 命名族 `ui-bold`：segoeuib.ttf → 文件缺失回落 Inter-SemiBold，family 名不变）；
+> 安装机制本节仍有效；MDL2 图标装链顺序见 §8.1（本节「再 egui_material_icons::initialize」
+> 步骤作废）。
 
 - **打包 Inter**（OFL 许可）：`assets/fonts/Inter-Regular.ttf` + `Inter-SemiBold.ttf`
   （约 +300KB/字重），**仅作 `include_bytes!` 源，不参与运行时文件读取**（单 exe 硬约束）
@@ -107,6 +119,9 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
   （`ctx.set_zoom_factor` 乘法机制不变，图标字形矢量栅格化不发糊）
 
 ## 4. 图标
+
+> **v0.5 注（§8.1 覆盖）**：图标改系统 segmdl2.ttf（MDL2 码位表见 §8.1）；egui_material_icons
+> 依赖移除；本节降级方案（文字按钮）由 §8.1 继承。
 
 - 引入 **egui_material_icons 0.9**（crates.io 核实 `egui ^0.37`；Material Symbols 单色
   线性图标字体；**原字体 1.8MB，启用 crate 的 compressed feature 惰性解压内嵌**——
@@ -161,3 +176,303 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
 - 风险验证：RDP/wgpu 下新配色可读性（手动）；`system` 模式跟随 Win11 深浅色（手动）；
   Inter 与雅黑混排基线对齐（FontTweak y_offset 微调，实机目测）；图标在
   `ui_font_scale` 缩放下矢量渲染预期无风险（实机复核）
+
+## 7. 版式重构（v0.4，2026-11-14，对标原生 SwitchHosts）
+
+> **⚠ 2026-11-15（v0.5）已被 §8 取代**：本节的 rail 图标栏、整行实心胶囊选中、
+> 「保存/放弃」按钮等描述仅留痕，实现以 §8 定稿为准。
+
+### 7.1 三栏骨架（替换 §6 的左右双栏）
+
+```
+┌────┬───────────────┬──────────────────────────────┐
+│rail│ 条目列          │ 编辑区                        │
+│56px│ ~280px         │ 中央面板                       │
+│    │ [系统 hosts]    │ 工具行: [icon 标题] ··· [动作]  │
+│ ☰  │ ────────       │ ┌─┬────────────────────┐     │
+│ 🗑  │ [🔍 过滤框]     │ │行号│ 高亮正文（只读视图时）│   │
+│    │ [icon 标题 开关] │ │  │                    │     │
+│    │ [icon 标题 开关] │ └─┴────────────────────┘     │
+│ ⚙  │                │ N 行 · X B                    │
+└────┴───────────────┴──────────────────────────────┘
+│ 窗口底部状态栏（MCP/apply/热键/提权/错误，保留）       │
+```
+
+- **图标栏 rail**（`SidePanel::exact(56px)`，无边框）：顶部条目视图图标（accent 淡底
+  胶囊 = 当前视图指示）+ 回收站（带 tooltip 计数）；底部（bottom_up）设置齿轮。图标
+  40×40 命中区、hover faint_bg
+- **条目列**：顶部「系统 hosts」行（monitor 图标，无开关，点击 → 只读高亮视图）；
+  过滤框（圆角、内嵌搜索图标）；条目行 = `[类型图标][标题]···[拨动开关]`
+- **编辑区**：顶部工具行（类型图标 + 标题 heading；右侧 dirty 提示/保存/刷新）；
+  中央内容；底部小字「N 行 · X B」（对齐原生 SwitchHosts 的 9 lines · 212 B）
+- 窗口底部应用状态栏保留（AGENTS §4.4 显式反馈面），视觉压缩为小字
+
+### 7.2 新控件（theme.rs）
+
+- **`toggle_switch(ui, on) -> Response`**：38×22 圆角胶囊，白色圆钮，
+  `ctx.animate_value_with_time` 0.12s 滑动动画；on = `success`（对齐原生 iOS 绿）、
+  off = `border_focus` 灰；点击翻转，widget_info 标注 on/off。**替换全部列表 checkbox**
+  ——开关语义走 `spawn_flip`（v0.3 已统一）
+- **条目行选中态**：整行 `Frame` 实心 `accent` 圆角胶囊（对齐原生 SwitchHosts 的大
+  色块选中，弃 v0.3 的「淡底 + 左缘条」），选中行文字/图标 = `accent_fg`
+- **`hosts_line_job(line, palette) -> LayoutJob`**（纯函数，可单测）：hosts 行语法高亮
+  ——`#` 开头整行为注释色（`syntax.comment`）；非注释行首 token 为 IP → `syntax.ip`，
+  其余主机名 `text_primary`；`RUST_SWITCHHOSTS_CONTENT` 标记行 → accent 加粗
+- **token 增量**（§2.1/2.2 补两行）：`syntax.comment`（dark `#6a9955` / light
+  `#3c8051`）、`syntax.ip`（dark `#61afef` / light `#0969da`）
+- **只读高亮代码视图** `draw_hosts_code_view`：ScrollArea 每行 `[行号(等宽右对齐,
+  text_muted)][高亮 job]`——用于 remote 缓存正文与「系统 hosts」视图；**可编辑的
+  local 编辑器保持 TextEdit 朴素渲染**（egui TextEdit 无行号/高亮能力，不做逐行
+  TextEdit 的伪编辑器 hack，留痕）
+- 「系统 hosts」视图数据：UiApp 缓存 `Option<String>`，首次点击经 spawn_blocking 读
+  `store::hosts_path()`，工具行提供刷新按钮
+
+### 7.3 交互映射（不变项显式留痕）
+
+- 行点击 = 选中；开关点击 = flip（与托盘/MCP 同语义）；过滤框、回收站、导出、设置、
+  热键、字号缩放、主题三选均不变，只换落位（回收站/设置进 rail，导出进条目列顶部
+  工具行）
+- 验证：实机截图与 `sh_dark.png` 对照迭代（间距/圆角/色感）；hotkey 单测环境冲突
+  惯例不变（跑测试前杀实例）
+
+## 8. Fluent 2 定稿（v0.5，2026-11-15，用户逐项拍板）
+
+> 用户反馈 v0.4「看不出是什么风格」。定稿：**Fluent 2 / Windows 11 原生设计语言**，
+> 目标一眼可辨「Win11 原生应用」。本节覆盖 **§1–§7** 中与之冲突的部分（§7 整节作废；
+> §1「明确不做」中的无边框条目已翻案）。设计评审通过后实现。
+
+### 8.1 基础
+
+- **字体**：运行时加载系统 `C:\Windows\Fonts\segoeui.ttf`（正文）+ `segoeuib.ttf`
+  （标题 Bold，命名字体族 `ui-bold`）；文件缺失 → 回落打包 Inter（family 名不变）。
+  中文由 eframe `system_fonts`（fontique）按 script+系统 locale 兜底（结果字体不
+  契约化为「雅黑」，机制成立即可）
+- **图标**：运行时加载系统 `segmdl2.ttf`（Segoe MDL2 Assets，E700+ 码位）。
+  **装链顺序钉死（评审 P2 实测）**：MDL2 以 `FontPriority::Lowest` 追加到 Proportional
+  链尾——egui 内置兜底字体（Ubuntu-Light/Hack/emoji 等）与 Inter 在 E700–E7FF 区间
+  均 0 字形（本机 cmap 实测），MDL2 仍是 E7xx 第一命中；**Inter 含 E145（Material
+  码位，v0.4 e145 事故根因实锤）但在 E700–E8FF 区间无字形**（实测），故 v0.5 全码位表安全。
+  **图标字符一律以 Proportional 族渲染**（`ui-bold` 命名族不含 MDL2，标题族出现
+  图标字符会走系统 discover 重演污染路径）。`egui_material_icons` 依赖**移除**
+  （评审：保留「兜底依赖」与 unused-dependency 告警机制矛盾）；segmdl2.ttf 缺失 →
+  图标位退化为纯文字按钮（§4 降级方案继承），tofu 不可接受
+- 已验证本机 SegUIVar.ttf / segmdl2.ttf 存在；SegFluent-Icons.ttf 不存在（24H2 部分
+  SKU 不带），用 MDL2 等价码位。码位表集中在 `theme.rs` 常量模块，仅保留有消费位的
+  条目（E713 齿轮 / E710 新增 / E74D 删除 / E72C 刷新 / E721 搜索 / E896 下载 /
+  E8B5 导入 / E774 globe / E7C3 页 / E7F4 显示器 / E70F 编辑铅笔 / E711 关闭 /
+  E706 亮度☀ / **E708 月亮🌙**——码位依据 [Microsoft Learn MDL2 字形表](https://learn.microsoft.com/en-us/windows/apps/design/iconography/segoe-ui-symbol-font)
+  + 本机 cmap 实测；2026-11-15 复核纠错：E971 是 ChevronUpMed 上箭头，月亮 = E708 QuietHours）
+- **accent**：深色 `#0078D4` / **浅色 `#005FB8`**（Win11 系统强调蓝，用户选蓝）；hover/淡底派生。
+  「读注册表跟随系统主题色」列为后续增强
+- 窗口默认 **1080×720**
+
+### 8.2 控件规格
+
+- **ToggleSwitch**：40×20 胶囊、圆钮 12px、on=accent、off=灰、0.12s 滑动动画
+  （替换 v0.4 的 38×22 绿）
+- **列表选中（Win11 ListView 规范）**：淡 accent 底（accent 35% alpha 叠加）+
+  **左缘 3px accent 竖条**；hover = faint_bg；弃 §7 的整行实心胶囊
+- **预设下拉（ComboBox）**：刷新间隔与界面字号用预设选项而非自由输入（用户拍板
+  「不要自己填」）；条目已有非预设值（旧数据/MCP 设置）→ 下拉顶部显示
+  「自定义 N 秒 / N%」并保持选中——不静默改数据，换选即替换
+- **分段选择器**：新建条目的类型选择、设置弹窗的主题三选（local|remote /
+  深色|浅色|跟随系统），同款组件复用
+- 圆角：控件 4px / 浮层（弹窗）8px；`hyperlink_color`=accent
+
+### 8.3 无边框自绘标题栏（用户拍板「要无边框」）
+
+```
+▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
+ rust-switchhosts          [☀] [─] [□] [✕]
+───────────── 拖拽/双击最大化 ─────────────
+▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
+```
+
+- `ViewportBuilder::with_decorations(false)`，自绘 36px 标题栏：左侧标题文字、
+  右侧 **[☀/🌙 主题快切][─ 最小化][□ 最大化][✕ 关闭]**（46×36 命中区，close hover
+  = `#c42b1c`，新增 token `danger.press`），中部拖拽区（`ViewportCommand::StartDrag`），
+  双击切换最大化；✕ = 隐藏到托盘（与关窗拦截一致）
+- **主题快切（用户拍板「主界面直接切换」）**：☀/🌙 图标随当前主题（MDL2 E706/E708），
+  单击深↔浅瞬时切换并持久化；当前为「跟随系统」时首击按实际显示主题取反（转显式
+  选择）；设置弹窗三选保留，两入口改同一 `settings.theme`
+- **egui 0.37 API 备忘（可行性评审核实）**：命令名为 `Minimized(bool)`（无 Minimize）、
+  `Maximized(bool)`（无 toggle 变体——读 `viewport().maximized` 取反后发）、
+  `BeginResize(ResizeDirection)`（8 方向）；自绘 ✕ 发 `ViewportCommand::Close` 与
+  原生 Alt+F4 走同一 `close_requested` 拦截路径，ui.rs 现有拦截原样生效；
+  `StartDrag`/`BeginResize` 须在 `drag_started_by(Primary)`/`drag_started()` 的**当帧**
+  发出（官方 caveat：须在左键按下后立刻调用），不得在 `dragged()` 里每帧发
+- **resize（评审纠错：官方 custom_window_frame 范例 0.37.0 无 resize 代码）**：
+  自实现 8 区域命中——窗口边缘/四角各一条不可见 `ui.interact(rect, …, Sense::click_and_drag())`
+  手柄，`drag_started()` 时发 `ViewportCommand::BeginResize(ResizeDirection::*)`
+  （须 `with_resizable(true)`，默认即 true）；**最大化态例外**：手柄禁用、拖拽标题栏
+  = 还原（先 `Maximized(false)`），仿原生 Win11 行为（官方范例未实现还原，自实现）
+- **最小化唤回（评审发现的断链）**：`ViewportCommand::Focus` 对最小化窗口无效
+  （winit Windows `focus_window()` 跳过最小化窗口）——托盘唤回前须查
+  `viewport().minimized == Some(true)` 则先发 `Minimized(false)` 再 `Focus`
+- **实机踩坑留痕（2026-11-15 定位）**：① 按钮「不渲染」乌龙——150% DPI 机器上，
+  DPI-unaware 的 PowerShell 捕获进程里 `GetWindowRect`/`PrintWindow` 坐标被虚拟化
+  （1620×1080 真窗口报 1080×720，位图只含真实 surface 左上 2/3），右侧标题栏按钮
+  一直在正常渲染；截图脚本必须先 `SetProcessDPIAware()`。② 根 Ui（`App::ui` 直收的
+  Ui）上直接 `painter()` 画的东西垫在所有 Panel 背景之下（不可见）；叠加层一律走
+  `Area` overlay（与 §8.4「根 Ui allocate 破坏 Panel」同源：根 Ui 只配 Panel 布局，
+  别拿来做直接绘制）。③ 标题栏按钮定位：Panel 闭包内 `ui.painter()`/`allocate_rect`
+  用绝对屏幕坐标可靠（`ui.max_rect()` 即标题栏条带），布局式 `new_child` 有
+  §8.4 两条老坑，caption 按钮统一 `caption_button_at` 绝对坐标实现
+- **已知取舍（用户接受）**：失去系统 resize 边缘与 Aero Snap
+- Win11 对无边框窗口无自动圆角：直角接受；提权（requireAdministrator）× 自拖拽
+  （winit 走 PostMessage WM_NCLBUTTONDOWN，不受 UIPI 限制）无已知冲突——实机验收
+  保留（§8.8）
+
+### 8.4 主界面布局（取消 rail，用户拍板「设置卡片放列表底部」）
+
+```
+┌─ 自绘标题栏 ──────────────────────── [☀][─][□][✕] ┐
+│ 左列 300px            │ 编辑区                     │
+│ ┌──────────────────┐ │ [icon][标题] ··· [动作区]   │
+│ │ 🖥 系统 hosts 卡片 │ │ ┌─────────────────────┐  │
+│ └──────────────────┘ │ │行号│ local 可编辑正文  │  │
+│ [+ 新增] [导入] [导出] │ │行号│ remote 只读高亮   │  │
+│ [🔍 过滤框]           │ │行号│ 系统 hosts 只读   │  │
+│ ▍条目行 [✏][🗑][开关]  │ └─────────────────────┘  │
+│  条目行 [✏][🗑][开关]  │ N 行 · X B（footer）      │
+│  …（滚动）            │                           │
+│ ┌──────────────────┐ │                           │
+│ │ ⚙ 设置卡片        │ │                           │
+│ └──────────────────┘ │                           │
+├─ 状态栏（保留） ──────────────────────────────────┤
+```
+
+- **rail 整列取消**；左列 `SidePanel::exact(300)` 一列到底；**过滤框仅作用于条目行**
+  （系统 hosts / 设置两卡片常驻不受过滤）
+- **系统 hosts 卡片**（顶部常驻）：淡底卡片，icon tile + 标题「系统 hosts」+
+  副标题「查看当前真实生效的 hosts（只读）」；点击 → 编辑区只读视图；与条目行视觉
+  区分（不再混排）
+- **设置卡片**（底部常驻）：同款卡片样式，icon tile + 「设置」；点击 → 设置弹窗
+- **条目行**：`[类型图标][标题] ··· [✏][🗑][拨动开关]`；行点击=选中（Win11 选中态）；
+  ✏ = 配置弹窗；🗑 = 删除确认（见 8.5）；开关点击 = flip；**无右键菜单**
+- 编辑区标题行动作区：remote = 刷新图标按钮；local = 自动生效状态徽章（见 8.5）；
+  系统 hosts = 刷新按钮
+- **行号列（仅 local 可编辑视图，评审钉死的防错位硬约束）**：单
+  `ScrollArea::both()` 内 `horizontal` 并排 [行号列][`TextEdit
+  .wrap_mode(TextWrapMode::Extend)`]——垂直滚动天然同步；行号列 `item_spacing.y=0`
+  且顶部补偿 TextEdit frame `inner_margin.y`；接受横向滚动时行号滚出视野。
+  **remote/系统 hosts 只读视图维持逐行 Label 方案（无 TextEdit 无错位面），
+  不要套用此方案**
+- 编辑区 footer「N 行 · X B」保留（§7 引入，实机验收 OK）
+
+### 8.5 交互定稿
+
+- **删除（用户拍板「行内图标按钮，不用右键」）**：🗑 点击 → 确认弹窗「删除条目？
+  删除后不可恢复」[取消/删除] → 物理删除（persist + apply 移出区块）；persist/apply
+  失败 → 红字留在确认弹窗 + 状态栏详情（AGENTS §4.4，不静默）。误删兜底 =
+  hosts.bak 滚动备份与导出归档
+- **✏ 配置弹窗（新增/编辑共用组件）**：0.37 自带 **`egui::Modal`**（居中 + 自带背景
+  压暗 + `should_close()` 统一处理点外部/Esc/✕；勿手写 Window+遮罩旧方案），宽
+  ~400px，底部右对齐 [取消][保存（primary accent）]：
+  - 编辑模式：标题（必填 trim）+ 类型只读徽章（创建后不可改）+ URL（remote）+
+    刷新间隔预设下拉（remote）+ 上次刷新只读（无缓存显示「从未」）
+  - 新建模式：类型**可选**（分段选择器 📄 local | 🌐 remote）；remote URL 必填
+    （http/https 校验）；**新建条目默认 `on=true`**（GUI 人机确认回路与 agent 不同，
+    新建即生效才配得上「正文自动生效、引导一步到位」；**MCP `add_entry` 保持
+    `on=false` 不变**——两条入口在 state 层 `add_entry` 增加 `on` 参数区分）；
+    保存后新条目追加列表尾部**并自动选中**（正文直接去编辑区写，自动生效接管）
+  - 校验：弹窗内即时红字（字段下方），state 层 `update_entry`/`add_entry` 为最终
+    校验权威（双保险）；保存失败红字留在弹窗内不静默
+- **刷新间隔 = 预设下拉**（§8.2 ComboBox 规则）：关闭（无自动刷新，新建默认）/
+  5 分钟 / 10 分钟 / 30 分钟 / 1 小时 / 6 小时 / 12 小时 / 每天 / 每周
+- **local 正文自动生效（用户拍板「不要自己点保存」）**：TextEdit 输入停顿 ~800ms
+  自动 persist + apply（+flushdns 视设置）；**无保存/放弃按钮**；标题行状态徽章
+  「… 编辑中 / ✓ 已生效 / ✗ apply 失败（详情状态栏）」。强制落盘触发集（评审补全）：
+  **切换条目前、隐藏到托盘（✕/热键隐藏）、托盘「退出」前**——退出序 = 编辑稿同步
+  写进 state → `persist_sync` → gate 内同步 apply → exit（不留「config 新、hosts
+  旧一拍」窗口）；✏/🗑 弹窗打开的瞬间也立即 flush pending 防抖（并发确定性）。
+  **apply 串行 + 最新内容胜出（评审 P2）**：`rendered_block()` 快照挪进 io_gate
+  **之内**重取，杜绝两次 debounce flush 的旧 block 后写覆盖新 block；UI 徽章跟随
+  最后一次结果。已知代价（用户接受）：连续编辑中 hosts 以停顿后的中间状态短暂生效
+- **导入（工具行「导入」，双格式自动识别）**：rfd 打开对话框 → 读文件字节 →
+  **文件 >10MB 直接报错不进预览**（对齐 remote 拉取与条目正文上限）；非合法 UTF-8
+  → 显式报错（与系统 hosts 严格 UTF-8 立场一致），UTF-8 BOM 剥离后解析；识别规则：
+  JSON 语法成立 → **必须**是 `{"version":1,"entries":[…]}` 归档结构 → **归档导入**
+  （逐条校验：kind ∈ local|remote（缺省 local）、remote url http(s)、interval ≥60、
+  title 空补「未命名」、携带 deleted_at_ms 视为非法（防 serde 兼容读入后复活，评审 P3）、单条非法**剔除**并在预览标注「N 条不合法已剔除」——与
+  state 层校验同规则；id 与现有或批内冲突 → 重生成 UUID，追加合并不覆盖；
+  `on` 字段按归档原值保留）；JSON 成立但非归档结构（version≠1 / entries 非数组/
+  任意其他 JSON）→ **显式报错不导入**（防把 JSON 垃圾静默塞进正文）；仅非 JSON
+  内容 → **hosts 文本导入**（整个文件 = 1 条 local 条目，标题取文件名、预览窗可改，
+  `on=true`）→ **预览确认弹窗**（格式、条数、标题列表、冲突说明、**「N 条将立即
+  生效」提示**）→ 确认后批量 append + **单次** apply → 状态栏反馈。安全底线：只动
+  entries 不动 settings（v0.2 §2.5 注入面不变）；hosts 文本进 local 条目正文，
+  合并层标记行剥离防御照常；MCP 不暴露（交互动作）
+- **update_entry 改 URL 的连带语义**：url 变更 → 清空 `last_refresh_ms`（复用
+  30s 内补拉既有语义拉新地址，期间旧缓存正文保留渲染）；GUI 弹窗红字旁提示
+  「URL 已变更，保存后自动拉取新地址」
+- **导出**：保留 v0.2 两种格式（归档 JSON / 合并全文），rfd 保存对话框
+- **系统 hosts 视图**：只读高亮 + 刷新按钮（§7 机制保留）
+
+### 8.6 设置弹窗（用户拍板「左列底部设置卡片」后重设计）
+
+- 形式：居中模态窗（同 8.5 规格），宽 ~480px，**无保存按钮**——每项改动即时保存
+  即时生效（沿用 settings patch 语义）；✕/Esc/点外部关闭
+- **Win11 设置页风格**：分组卡片（8px 圆角淡底 + 组标题小字）；每行 = 左标签
+  （+副标题）右控件，行高 32px
+- 分组与控件：
+
+| 组 | 行 | 控件 |
+|---|---|---|
+| 外观 | 界面配色 | 分段选择器 深色/浅色/跟随系统（热切换） |
+| 外观 | 界面字号 | 预设下拉 80/100/125/150/175/200%（非预设显示「自定义 N%」） |
+| hosts 写入 | 写入后自动刷新 DNS | 开关 |
+| hosts 写入 | apply 后置命令 | 文本输入（唯一保留的自由输入，命令本义） |
+| MCP server（组标题右侧常驻状态徽章 `:17877 运行中`/已停止） | 启动 MCP server | 开关（变更热重启） |
+| MCP server | 端口 | 数字输入（变更热重启） |
+| 系统 | 开机自启 | 开关（schtasks 同步，失败红字提示） |
+| 系统 | 全局热键 Alt+Shift+S | 开关（注册失败 → 状态栏显式） |
+| 系统 | 权限 | 只读状态行：管理员 ✓ / 未提权（写 hosts 将失败） |
+
+- 错误反馈原则不变：端口冲突/自启失败/热键失败进状态栏；弹窗内只放结果性状态
+  （MCP 徽章、权限行）
+
+### 8.7 回收站移除（用户拍板「不要回收站」）
+
+- **彻底移除软删机制**：删除 = 确认后物理删除；`Entry.deleted_at_ms` 退役
+  （仅保留 serde 兼容**读取**；序列化恒跳过）；`find_active` 守卫、`restore_entry`、
+  `trashed_count`、回收站窗口与 rail 入口全部移除
+- **迁移语义写死（评审：防「复活进 hosts」误读）**：`store::load_or_import` 对
+  带 `deleted_at_ms` 时间戳的残留条目 = **从 entries 数组物理移除**（retain，
+  绝不是清空字段——清空 = 复活进区块，违背用户已拍板的删除意图），日志记录移除
+  条数与标题，**清理后立即回写 config.json**（下次启动不再重复清理）；
+  **必过迁移单测**：旧 config 含软删条目 → 加载后 entries 不含它、rendered_block
+  不含其映射、序列化输出无该条目、日志有记录
+- MCP 12→11：移除 `restore_entry`；`delete_entry` 移除 `permanent` 参数（恒物理删、
+  不可恢复，idempotent=false）；`update_remote_settings` 扩展为
+  `update_entry(id, title?, url?, refresh_interval_sec?)` 部分更新（title 通吃两种
+  kind，url/interval 仅 remote，state 层单点校验）；`list_entries` 移除
+  `include_deleted`；规范见 mcp-api.md §3.1
+- 误删兜底：每次 apply 前的滚动备份 `hosts.bak` 仍在；条目级恢复走导出归档
+
+### 8.8 验收清单（实现后逐项过）
+
+> 截图验收工具约束（2026-11-15 教训）：本机 150% DPI，捕获脚本必须
+> `SetProcessDPIAware()`（参考 `%TEMP%\sh-ui\capture4.ps1`）——否则 DPI 虚拟化把
+> 真实 surface 裁成左上 2/3，右侧/底部元素被误判「未渲染」。
+
+- [ ] Segoe/MDL2 渲染无 tofu（深浅两主题目测）；Inter 兜底路径可用（改名系统字体临时
+      验证）；segmdl2.ttf 改名 → 图标位退化文字按钮
+- [ ] 标题栏：拖拽 / 双击最大化 / ☀ 深浅快切（跟随系统模式首击转显式选择）/ 最小化
+      最大化关闭 / 边缘 8 区域 resize（最大化态拖拽=还原、手柄禁用）；✕ 后托盘可唤回；
+      **[─] 最小化后托盘唤回**（Minimized(false) 链路）；提权 UAC 进程下拖拽/resize
+      实机验证
+- [ ] 列表：系统 hosts 卡片、设置卡片、条目行 [✏][🗑][开关]、Win11 选中态（淡底+左缘
+      3px 条）；过滤框不影响两卡片
+- [ ] ✏ 弹窗：编辑（标题/URL/间隔预设/上次刷新只读）保存生效；新建（类型可选、
+      默认 on）后自动选中且立即进区块；改 URL 后 30s 内补拉新地址
+- [ ] 🗑 确认 → 物理消失；hosts 区块同步移除；apply 失败红字显式
+- [ ] local 自动生效：停顿后 hosts 变化 + ✓ 徽章；切换条目/隐藏托盘/托盘退出均不丢字；
+      apply 失败 ✗ 徽章 + 状态栏详情（`--no-default-features` 未提权下验证）；
+      行号列与正文首/末行在任意滚动位置对齐（切换字号/主题后复验）
+- [ ] 导入：hosts 文本 → 单条目（立即生效提示）；归档 JSON → 追加（含 id 冲突重生
+      成、非法条目剔除标注）；非归档 JSON / >10MB / 非 UTF-8 显式报错；settings
+      未被动
+- [ ] 刷新预设下拉：换选生效；旧非预设值显示「自定义 N 秒」
+- [ ] 设置弹窗：分组即时生效（主题/字号/MCP 端口热重启/自启/热键）
+- [ ] MCP：tools/list 11 工具；delete_entry 硬删；update_entry 部分更新

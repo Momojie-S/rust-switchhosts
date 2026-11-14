@@ -67,6 +67,7 @@
   ppp = zoom_factor × native_pixels_per_point 且 egui-winit 只管 native 部分、不重置
   zoom_factor——故实现为 `logic()` 里比较 `ctx.zoom_factor()` 与 settings 值、不等才
   set，与设计的乘法机制等价且更贴合 0.37 API；DPI 变化自动叠加，用户缩放互不覆盖
+- **v0.5 注（ui-style §8.6 覆盖）**：字号已从 drag 滑条改预设下拉（80–200%，自定义 N% 兜底）；本节提交机制（防抖即时提交）仍有效。
 - 设置窗口 drag 值滑条；提交沿用现有机制：**500ms 防抖即时提交 + 关窗立即提交**（ui.rs 现状如此，非「关窗才提交」）
 - 实现注意：比较用 f32 精确相等即可（同值来源）；跨显示器 DPI 变化无需额外事件，每帧比较天然自适应
 
@@ -99,14 +100,25 @@
 
 ### 2.5 特性 5：导出（store + UI）
 
+> **2026-11-15（v0.5）修订**：「不做导入」已翻案——用户质疑「有导出为什么没有导入」，
+> 定稿**双格式导入**（纯 hosts 文本 → 单条 local 条目；本工具归档 JSON → 追加合并、
+> 预览确认 + id 冲突重生成 UUID + **只动 entries 不动 settings**，原注入面底线不变），
+> 见 ui-style.md §8.5；入口已从「左侧列表底部」移至左列工具行。其余导出语义不变。
+
 - 入口：左侧列表底部「导出…」按钮 → 弹窗选择类型 → `rfd` 系统保存对话框（**最新稳定线**，不锁死版本，design.md §6 原则；阻塞式 `FileDialog::save_file()` 必须放 `spawn_blocking`，避免卡 egui 帧与托盘事件）
 - **定位（2026-11-14 评审修订，选最贴合「hosts data」语义的方案 a）**：导出仅条目数据（entries），**不含 settings**——`post_apply_cmd` 是提权进程执行的任意命令行、mcp_port/条目正文（内网域名）同样敏感，随任选路径落盘违背最小暴露；导出 = 活跃条目数据归档（**不含软删条目**，导出语义 = 当前生效数据集）
 - 两种导出：
-  1. **本工具配置归档 JSON**：`{"version":1,"entries":[…]}`（与 config.json 的 entries 同构；自描述格式，本项目可用；**不做对应导入**——全量导入意味着 settings 可被单文件整体替换，是新的注入面，本轮明确不做并留痕；条目级迁入走 add_entry/MCP）
+  1. **本工具配置归档 JSON**：`{"version":1,"entries":[…]}`（与 config.json 的 entries 同构；自描述格式，本项目可用；~~不做对应导入~~ → v0.5 实现追加合并导入，settings 永不出现在交换格式里）
   2. **合并结果全文**（当前 `merge_hosts` 输出，含标记区块，`.txt`）——即 #403 预览需求的落点
 - MCP 不暴露导出（文件对话框是交互动作）
 
 ### 2.6 特性 6：回收站（软删除，模型级）
+
+> **⚠ 2026-11-15（v0.5）整体作废**：用户拍板「不要回收站」，软删机制彻底移除——
+> 删除 = 确认后物理删除；`deleted_at_ms` 退役（仅 serde 兼容读取 + 加载清理）；
+> MCP 12→11（restore_entry 移除、delete_entry 回归硬删、update_remote_settings→
+> update_entry 部分更新、list_entries 移除 include_deleted）。以下原文仅留痕，
+> 实现与测试以下列修订后的 mcp-api.md §3.1 / ui-style.md §8.5 为准。
 
 - `Entry` 增加 `deleted_at_ms: Option<i64>`（serde default → 旧 config.json 无此字段直接兼容）
 - 状态机：
@@ -146,7 +158,7 @@
 ## 3. 兼容与迁移
 
 - `Settings` 新字段（ui_font_scale/hotkey_enabled/post_apply_cmd）全部 `#[serde(default)]`，旧 config.json 直接加载
-- `Entry.deleted_at_ms` 同上；老数据无此字段 = 未删除
+- `Entry.deleted_at_ms` 同上；老数据无此字段 = 未删除（v0.5：字段退役，加载时清理残留软删条目）
 - MCP 工具从 10 → 12：`restore_entry`、`resolve_hostnames` 新增；`delete_entry`/`list_entries` 新参数全可选——旧调用方语义兼容（delete 从「硬删」变「软删」是行为变化：更安全、可恢复，不破坏既有调用；tools/list 刷新后 12 工具可见）
 - `/health` 的 `entries` 计数口径改为**活跃条目数**（留痕）
 - config `version` 保持 1（字段只增不改语义）

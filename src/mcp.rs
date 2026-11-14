@@ -66,8 +66,8 @@ async fn health(State(ctx): State<Arc<McpCtx>>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
-        // 活跃条目数（feature-pack-v0.2.md §3：回收站不计入口径，留痕）
-        "entries": st.entries.iter().filter(|e| e.active()).count(),
+        // 条目数（v0.5 起无软删概念，即全部条目）
+        "entries": st.entries.len(),
         "mcp_status": { "running": st.mcp_status.running, "port": st.mcp_status.port },
         "last_apply": last_apply,
     }))
@@ -175,7 +175,7 @@ fn handle_initialize(_params: &Value) -> Value {
     // 把 id 生命周期、自动 apply 语义、remote 只读约束提前告诉 agent，
     // 免得模型靠试错发现。英文（description/instructions 是给任意 LLM 的输入，
     // 官方示例均为英文；UI/日志仍中文不变）
-    let instructions = "Manages Windows hosts file entries (SwitchHosts-like). Workflow: call list_entries first to get entry ids (ids are stable UUIDs); then toggle/modify via the other tools. Every successful write tool automatically persists config and re-applies the managed block to the system hosts file (with rolling backup) - there is no separate 'save' step; apply_hosts only forces an extra re-render. Remote entry bodies are a read-only cache: update them via refresh_remote, never set_entry_content. Deleting an entry moves it to the trashcan (restorable via restore_entry); only permanent=true is irreversible - use resolve_hostnames to verify mappings took effect after changes. All hosts lines outside this app's RUST_SWITCHHOSTS_CONTENT marker block are preserved verbatim and cannot be edited through this server. GUI settings (MCP server toggle/port, flushdns, autostart) are intentionally not exposed as tools.";
+    let instructions = "Manages Windows hosts file entries (SwitchHosts-like). Workflow: call list_entries first to get entry ids (ids are stable UUIDs); then toggle/modify via the other tools. Every successful write tool automatically persists config and re-applies the managed block to the system hosts file (with rolling backup) - there is no separate 'save' step; apply_hosts only forces an extra re-render. Remote entry bodies are a read-only cache: update them via refresh_remote, never set_entry_content. delete_entry physically removes an entry and cannot be undone (rolling hosts backups exist as a safety net) - use resolve_hostnames to verify mappings took effect after changes. All hosts lines outside this app's RUST_SWITCHHOSTS_CONTENT marker block are preserved verbatim and cannot be edited through this server. GUI settings (MCP server toggle/port, flushdns, autostart) are intentionally not exposed as tools.";
     json!({
         "protocolVersion": version,
         "capabilities": { "tools": { "listChanged": false } },
@@ -258,13 +258,6 @@ fn args_as<T: for<'de> Deserialize<'de>>(arguments: Map<String, Value>) -> Resul
 }
 
 #[derive(Deserialize)]
-struct ListArgs {
-    /// true = 同时返回回收站条目（含 deleted_at_ms 字段）
-    #[serde(default)]
-    include_deleted: bool,
-}
-
-#[derive(Deserialize)]
 struct ResolveArgs {
     /// 待解析主机名（1–50，去重）
     hostnames: Vec<String>,
@@ -273,11 +266,6 @@ struct ResolveArgs {
 #[derive(Deserialize)]
 struct IdArgs {
     id: String,
-    /// delete_entry 专用：true = 彻底删除（物理移除，不可恢复）；
-    /// false（默认）= 软删入回收站（feature-pack-v0.2.md §2.6）。
-    /// 其他用 IdArgs 的工具忽略此字段（serde 默认容忍未知字段）
-    #[serde(default)]
-    permanent: bool,
 }
 #[derive(Deserialize)]
 struct EnableArgs {
@@ -301,10 +289,14 @@ struct AddArgs {
     refresh_interval_sec: Option<u64>,
 }
 #[derive(Deserialize)]
-struct RemoteSettingsArgs {
+struct UpdateArgs {
     id: String,
-    url: String,
-    refresh_interval_sec: u64,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    refresh_interval_sec: Option<u64>,
 }
 #[derive(Deserialize)]
 struct RefreshArgs {
@@ -319,12 +311,12 @@ async fn dispatch_tool(
 ) -> Result<Value, ToolFailure> {
     match name {
         "list_entries" => {
-            let a: ListArgs = args_as(arguments)?;
+            // v0.5：无参数（include_deleted 随回收站移除，mcp-api.md §3.1 #1）
+            let _ = arguments;
             let st = ctx.app.read_state();
             let entries: Vec<Value> = st
                 .entries
                 .iter()
-                .filter(|e| a.include_deleted || e.active())
                 .map(|e| {
                     let mut m = json!({
                         "id": e.id,
@@ -342,9 +334,6 @@ async fn dispatch_tool(
                     }
                     if let Some(ms) = e.last_refresh_ms {
                         obj.insert("last_refresh_ms".into(), json!(ms));
-                    }
-                    if !e.active() {
-                        obj.insert("deleted_at_ms".into(), json!(e.deleted_at_ms));
                     }
                     m
                 })
@@ -370,12 +359,6 @@ async fn dispatch_tool(
             let Some(e) = st.entries.iter().find(|e| e.id == a.id) else {
                 return Err(terr(format!("条目不存在: {}", a.id)));
             };
-            if !e.active() {
-                return Err(terr(format!(
-                    "条目已删除（可 restore_entry 恢复）: {}",
-                    a.id
-                )));
-            }
             let mut m = json!({ "id": e.id, "kind": e.kind, "content": e.content });
             let obj = m.as_object_mut().expect("json! object");
             if let Some(url) = &e.url {
@@ -404,34 +387,25 @@ async fn dispatch_tool(
             };
             let entry = ctx
                 .app
-                .add_entry(a.title, kind, a.content, a.url, a.refresh_interval_sec)
+                .add_entry(
+                    a.title,
+                    kind,
+                    a.content,
+                    a.url,
+                    a.refresh_interval_sec,
+                    false,
+                )
                 .await
                 .map_err(terr)?;
             Ok(json!({ "id": entry.id, "on": entry.on }))
         }
         "delete_entry" => {
             let a: IdArgs = args_as(arguments)?;
-            let report = ctx
-                .app
-                .delete_entry(&a.id, a.permanent)
-                .await
-                .map_err(terr)?;
+            let report = ctx.app.delete_entry(&a.id).await.map_err(terr)?;
             if !report.ok {
                 return Err(terr(report.error.unwrap_or_else(|| "apply 失败".into())));
             }
-            Ok(json!({
-                "deleted": true,
-                "permanent": a.permanent,
-                "recoverable": !a.permanent,
-            }))
-        }
-        "restore_entry" => {
-            let a: IdArgs = args_as(arguments)?;
-            let report = ctx.app.restore_entry(&a.id).await.map_err(terr)?;
-            if !report.ok {
-                return Err(terr(report.error.unwrap_or_else(|| "apply 失败".into())));
-            }
-            Ok(json!({ "id": a.id, "restored": true }))
+            Ok(json!({ "deleted": true }))
         }
         "resolve_hostnames" => {
             let a: ResolveArgs = args_as(arguments)?;
@@ -472,11 +446,11 @@ async fn dispatch_tool(
             let results = futures::future::join_all(tasks).await;
             Ok(json!({ "results": results }))
         }
-        "update_remote_settings" => {
-            let a: RemoteSettingsArgs = args_as(arguments)?;
+        "update_entry" => {
+            let a: UpdateArgs = args_as(arguments)?;
             let report = ctx
                 .app
-                .update_remote_settings(&a.id, a.url, a.refresh_interval_sec)
+                .update_entry(&a.id, a.title, a.url, a.refresh_interval_sec)
                 .await
                 .map_err(terr)?;
             if !report.ok {
@@ -556,14 +530,9 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "list_entries",
             "List hosts entries",
-            "List hosts entries managed by this app. By default only active entries are returned; pass include_deleted=true to also list trashed (soft-deleted) entries, whose items carry a deleted_at_ms field and can be restored with restore_entry. Returns {\"entries\":[{\"id\",\"title\",\"kind\":\"local\"|\"remote\",\"on\",\"url?\",\"refresh_interval_sec?\",\"content_preview\",\"last_refresh_ms?\",\"deleted_at_ms?\"}]} where content_preview is the first 200 characters of the entry body. Read-only; call this first - all entry-addressing tools take the returned id.",
+            "List all hosts entries managed by this app. Returns {\"entries\":[{\"id\",\"title\",\"kind\":\"local\"|\"remote\",\"on\",\"url?\",\"refresh_interval_sec?\",\"content_preview\",\"last_refresh_ms?\"}]} where content_preview is the first 200 characters of the entry body. Read-only; call this first - all entry-addressing tools take the returned id.",
             annotations(true, false, true, false),
-            json!({
-                "type": "object",
-                "properties": {
-                    "include_deleted": { "type": "boolean", "description": "Also include soft-deleted (trashed) entries; default false" }
-                }
-            }),
+            json!({ "type": "object", "additionalProperties": false }),
         ),
         tool(
             "set_entry_enabled",
@@ -626,27 +595,13 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "delete_entry",
             "Delete a hosts entry",
-            "Delete one entry by id and automatically re-apply the removal to the system hosts file. By default the entry is moved to the trashcan (soft-deleted, recoverable via restore_entry); passing permanent=true physically removes it instead, which cannot be undone. Repeated soft-delete of the same id succeeds idempotently without touching the hosts file. Returns {\"deleted\":true,\"permanent\",\"recoverable\"}. Fails with isError when the id does not exist, permanent=true is used on an active (not yet trashed) entry, or the hosts write or config persistence fails.",
-            annotations(false, true, true, false),
+            "Physically delete one entry by id and automatically re-apply the removal to the system hosts file. The deletion is irreversible (no trashcan; rolling hosts backups exist as a safety net). Repeating the call on the same id fails because the entry no longer exists. Returns {\"deleted\":true}. Fails with isError when the id does not exist or the hosts write or config persistence fails.",
+            annotations(false, true, false, false),
             json!({
                 "type": "object",
                 "required": ["id"],
                 "properties": {
-                    "id": { "type": "string", "description": "Entry id as returned by list_entries" },
-                    "permanent": { "type": "boolean", "description": "true = physically remove (irreversible, only allowed on already-trashed entries); default false = move to trashcan" }
-                }
-            }),
-        ),
-        tool(
-            "restore_entry",
-            "Restore a trashed entry",
-            "Restore one soft-deleted (trashed) entry from the trashcan by id; the entry re-joins the rendered hosts block if it is enabled, applied automatically. Returns {\"id\",\"restored\":true}. Fails with isError when the id does not exist or the entry is not in the trashcan.",
-            annotations(false, false, true, false),
-            json!({
-                "type": "object",
-                "required": ["id"],
-                "properties": {
-                    "id": { "type": "string", "description": "Trashed entry id as returned by list_entries(include_deleted=true)" }
+                    "id": { "type": "string", "description": "Entry id as returned by list_entries" }
                 }
             }),
         ),
@@ -690,17 +645,18 @@ fn tool_definitions() -> Vec<Value> {
             json!({ "type": "object", "additionalProperties": false }),
         ),
         tool(
-            "update_remote_settings",
-            "Update remote entry settings",
-            "Change the fetch url and refresh_interval_sec of a remote entry (same controls as the GUI editor). url must start with http:// or https:// and interval must be >=60 seconds. Persists config and re-applies as usual (hosts content itself is unchanged until the next refresh_remote). Returns {\"id\",\"applied\":true}. Fails with isError on invalid url/interval, non-remote id, missing id, or config persistence failure.",
+            "update_entry",
+            "Update entry settings",
+            "Partial update of one entry's settings: only the provided fields change. title works for both local and remote entries. url and refresh_interval_sec apply to remote entries only (passing them for a local entry is an error); url must start with http:// or https:// and interval must be >=60 seconds; changing the url clears last_refresh_ms so the new address is re-fetched shortly. MCP cannot clear an interval back to \"no schedule\" (no null channel; use the GUI preset \"off\" for that). Persists config and re-applies as usual (hosts content itself is unchanged until the next refresh for remote entries). Returns {\"id\",\"applied\":true}. Fails with isError on empty/blank title, invalid url/interval, non-remote id for url/interval, missing id, or config persistence failure.",
             annotations(false, false, true, false),
             json!({
                 "type": "object",
-                "required": ["id", "url", "refresh_interval_sec"],
+                "required": ["id"],
                 "properties": {
-                    "id": { "type": "string", "description": "Remote entry id as returned by list_entries" },
-                    "url": { "type": "string", "description": "New fetch url, must start with http:// or https://" },
-                    "refresh_interval_sec": { "type": "integer", "minimum": 60, "description": "New refresh interval in seconds, >=60" }
+                    "id": { "type": "string", "description": "Entry id as returned by list_entries" },
+                    "title": { "type": "string", "description": "New display name, non-empty (applies to both local and remote entries)" },
+                    "url": { "type": "string", "description": "New fetch url for remote entries, must start with http:// or https://" },
+                    "refresh_interval_sec": { "type": "integer", "minimum": 60, "description": "New refresh interval in seconds for remote entries, >=60" }
                 }
             }),
         ),
@@ -974,7 +930,7 @@ mod tests {
         let r = router_for(&app);
         let (_, v) = call(&r, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await;
         let tools = v["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 12, "mcp-api.md §3 工具清单（v0.2 12 工具）");
+        assert_eq!(tools.len(), 11, "mcp-api.md §3 工具清单（v0.5 11 工具）");
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
         for expected in [
             "list_entries",
@@ -983,15 +939,15 @@ mod tests {
             "set_entry_content",
             "add_entry",
             "delete_entry",
-            "restore_entry",
             "resolve_hostnames",
             "refresh_remote",
             "get_system_hosts",
             "apply_hosts",
-            "update_remote_settings",
+            "update_entry",
         ] {
             assert!(names.contains(&expected), "missing tool {expected}");
         }
+        assert!(!names.contains(&"restore_entry"), "v0.5 移除 restore_entry");
 
         // 官方规范合规性：SEP-986 命名字符集 / title+annotations 必备 /
         // 每工具四项 hint / 描述非空
@@ -1059,26 +1015,26 @@ mod tests {
         ] {
             assert_eq!(an(n)["openWorldHint"], json!(false), "{n} 不访问外部世界");
         }
-        // idempotentHint 逐值断言：add_entry 唯一 false（重复新增）；delete 幂等（重复软删无副作用）
+        // idempotentHint 逐值断言：delete_entry=false（重复删除报不存在）、add_entry=false（重复新增）
         for n in [
             "set_entry_enabled",
             "set_entry_content",
-            "delete_entry",
-            "restore_entry",
             "refresh_remote",
             "apply_hosts",
-            "update_remote_settings",
+            "update_entry",
             "resolve_hostnames",
         ] {
             assert_eq!(an(n)["idempotentHint"], json!(true), "{n} 应幂等");
         }
-        assert_eq!(
-            an("add_entry")["idempotentHint"],
-            json!(false),
-            "重复 add 会新增重复条目"
-        );
+        for n in ["add_entry", "delete_entry"] {
+            assert_eq!(
+                an(n)["idempotentHint"],
+                json!(false),
+                "{n} 非幂等（重复调用有错误或副作用）"
+            );
+        }
         // 无参数工具 schema = 官方推荐形式（2026-07-28 spec：{type:object, additionalProperties:false}）
-        for n in ["get_system_hosts", "apply_hosts"] {
+        for n in ["list_entries", "get_system_hosts", "apply_hosts"] {
             let t = tools.iter().find(|t| t["name"] == n).unwrap();
             assert_eq!(
                 t["inputSchema"],
@@ -1110,13 +1066,16 @@ mod tests {
             by_name("delete_entry")["inputSchema"]["required"],
             json!(["id"])
         );
-        assert_eq!(
-            by_name("restore_entry")["inputSchema"]["required"],
-            json!(["id"])
+        // v0.5：delete_entry 无 permanent 参数（物理删除，mcp-api.md §3.1 #6）
+        assert!(
+            by_name("delete_entry")["inputSchema"]["properties"]
+                .get("permanent")
+                .is_none(),
+            "delete_entry 不再接受 permanent"
         );
         assert_eq!(
-            by_name("update_remote_settings")["inputSchema"]["required"],
-            json!(["id", "url", "refresh_interval_sec"])
+            by_name("update_entry")["inputSchema"]["required"],
+            json!(["id"])
         );
         assert_eq!(
             by_name("resolve_hostnames")["inputSchema"]["required"],
@@ -1129,8 +1088,7 @@ mod tests {
         assert_eq!(hn["maxItems"], json!(50));
         // interval 在 schema 层就是 integer + minimum:60（与 state 层校验一致）
         let interval =
-            by_name("update_remote_settings")["inputSchema"]["properties"]["refresh_interval_sec"]
-                .clone();
+            by_name("update_entry")["inputSchema"]["properties"]["refresh_interval_sec"].clone();
         assert_eq!(interval["type"], "integer");
         assert_eq!(interval["minimum"], json!(60));
         let interval =
@@ -1144,11 +1102,9 @@ mod tests {
             "set_entry_content",
             "add_entry",
             "delete_entry",
-            "restore_entry",
             "resolve_hostnames",
             "refresh_remote",
-            "update_remote_settings",
-            "list_entries",
+            "update_entry",
         ] {
             let props = by_name(n)["inputSchema"]["properties"].as_object().unwrap();
             for (pname, p) in props {
@@ -1220,20 +1176,20 @@ mod tests {
         assert!(!is_err);
         assert!(testutil::read_hosts().contains("127.0.0.2 dev2.local"));
 
-        // update_remote_settings（合法）
+        // update_entry（部分更新：url+interval；合法）
         let (_, v) = call_tool(
             &r,
-            "update_remote_settings",
+            "update_entry",
             json!({"id": "r1", "url": "http://example.test/hosts", "refresh_interval_sec": 600}),
         )
         .await;
         let (is_err, _) = tool_payload(&v);
         assert!(!is_err);
 
-        // update_remote_settings（非法 url / 间隔）→ isError（state 层单点校验）
+        // update_entry（非法 url / 间隔）→ isError（state 层单点校验）
         let (_, v) = call_tool(
             &r,
-            "update_remote_settings",
+            "update_entry",
             json!({"id": "r1", "url": "ftp://bad", "refresh_interval_sec": 600}),
         )
         .await;
@@ -1242,13 +1198,28 @@ mod tests {
         assert!(payload["error"].as_str().unwrap().contains("http"));
         let (_, v) = call_tool(
             &r,
-            "update_remote_settings",
+            "update_entry",
             json!({"id": "r1", "url": "http://ok.test/h", "refresh_interval_sec": 30}),
         )
         .await;
         let (is_err, payload) = tool_payload(&v);
         assert!(is_err, "间隔 <60 必须 isError");
         assert!(payload["error"].as_str().unwrap().contains("60"));
+
+        // update_entry（title 部分更新：local 条目也生效；url 字段对 local → isError）
+        let (_, v) = call_tool(&r, "update_entry", json!({"id": "l1", "title": "renamed"})).await;
+        let (is_err, _) = tool_payload(&v);
+        assert!(!is_err, "title 部分更新合法");
+        assert!(testutil::read_hosts().contains("[renamed]"), "标题进区块头");
+        let (_, v) = call_tool(
+            &r,
+            "update_entry",
+            json!({"id": "l1", "url": "http://x.test/h"}),
+        )
+        .await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(is_err, "local 条目传 url 必须 isError");
+        assert!(payload["error"].as_str().unwrap().contains("remote"));
 
         // add_entry（remote 合法）
         let (_, v) = call_tool(
@@ -1394,9 +1365,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t_trashcan_chain_via_mcp() {
-        // 回收站全链（feature-pack-v0.2.md §2.6）：软删 → 默认不可见 → include_deleted
-        // 可见 → 对已删条目操作被拒 → restore → purge 不可逆
+    async fn t_delete_hard_delete_via_mcp() {
+        // 物理删除全链（v0.5 ui-style.md §8.7）：删除 → hosts 移除 → 列表消失 →
+        // 重复删除「条目不存在」→ 无 permanent 参数（schema 断言在 t_tools_list_schema）
         let _g = testutil::io_lock();
         testutil::write_hosts("127.0.0.1 localhost\n");
         let app = test_app(vec![test_entry(
@@ -1415,70 +1386,28 @@ mod tests {
         .await;
         assert!(testutil::read_hosts().contains("127.0.0.1 dev.local"));
 
-        // 默认软删：hosts 移除、recoverable=true
+        // 删除：hosts 移除、返回 {"deleted":true}
         let (_, v) = call_tool(&r, "delete_entry", json!({"id": "l1"})).await;
         let (is_err, payload) = tool_payload(&v);
         assert!(!is_err);
-        assert_eq!(payload["recoverable"], true);
+        assert_eq!(payload["deleted"], true);
         assert!(!testutil::read_hosts().contains("127.0.0.1 dev.local"));
 
-        // list_entries 默认不显示；include_deleted 显示带 deleted_at_ms
+        // list_entries 不再出现
         let (_, v) = call_tool(&r, "list_entries", json!({})).await;
         let (_, payload) = tool_payload(&v);
         assert_eq!(payload["entries"].as_array().unwrap().len(), 0);
-        let (_, v) = call_tool(&r, "list_entries", json!({"include_deleted": true})).await;
-        let (_, payload) = tool_payload(&v);
-        let entries = payload["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 1);
-        assert!(entries[0]["deleted_at_ms"].is_i64(), "回收站条目带删除时间");
+        assert!(app.read_state().entries.is_empty(), "物理删除");
 
-        // 对已删条目：开关 / 读正文 → isError 引导恢复
-        let (_, v) = call_tool(
-            &r,
-            "set_entry_enabled",
-            json!({"id": "l1", "enabled": true}),
-        )
-        .await;
+        // 重复删除 → 「条目不存在」
+        let (_, v) = call_tool(&r, "delete_entry", json!({"id": "l1"})).await;
         let (is_err, payload) = tool_payload(&v);
-        assert!(is_err);
-        assert!(payload["error"].as_str().unwrap().contains("restore_entry"));
-        let (_, v) = call_tool(&r, "get_entry_content", json!({"id": "l1"})).await;
-        let (is_err, payload) = tool_payload(&v);
-        assert!(is_err);
-        assert!(payload["error"].as_str().unwrap().contains("已删除"));
-
-        // restore → hosts 回填
-        let (_, v) = call_tool(&r, "restore_entry", json!({"id": "l1"})).await;
-        let (is_err, payload) = tool_payload(&v);
-        assert!(!is_err);
-        assert_eq!(payload["restored"], true);
-        assert!(testutil::read_hosts().contains("127.0.0.1 dev.local"));
-
-        // 软删 → permanent purge：条目消失、二次 delete nope → isError
-        call_tool(&r, "delete_entry", json!({"id": "l1"})).await;
-        let (_, v) = call_tool(&r, "delete_entry", json!({"id": "l1", "permanent": true})).await;
-        let (is_err, payload) = tool_payload(&v);
-        assert!(!is_err);
-        assert_eq!(payload["permanent"], true);
-        assert!(app.read_state().entries.is_empty());
-        let (_, v) = call_tool(&r, "restore_entry", json!({"id": "l1"})).await;
-        let (is_err, payload) = tool_payload(&v);
-        assert!(is_err, "purge 后恢复失败");
+        assert!(is_err, "重复删除必须 isError");
         assert!(payload["error"].as_str().unwrap().contains("不存在"));
-        // 活跃条目直接 permanent → 拒绝（须先软删）
-        call_tool(
-            &r,
-            "add_entry",
-            json!({"title": "x", "kind": "local", "content": "1.1.1.1 x.local"}),
-        )
-        .await;
-        let (_, lv) = call_tool(&r, "list_entries", json!({})).await;
-        let (_, lp) = tool_payload(&lv);
-        let new_id = lp["entries"][0]["id"].as_str().unwrap().to_string();
-        let (_, v) = call_tool(&r, "delete_entry", json!({"id": new_id, "permanent": true})).await;
-        let (is_err, payload) = tool_payload(&v);
-        assert!(is_err, "活跃条目直接 purge 须拒绝");
-        assert!(payload["error"].as_str().unwrap().contains("软删"));
+
+        // 误删兜底留痕：hosts.bak 滚动备份仍存在（apply 前备份语义）
+        let backup = testutil::test_root().join("hosts.bak");
+        assert!(backup.exists(), "删除触发的 apply 产生了 hosts.bak");
     }
 
     #[tokio::test]
@@ -1524,22 +1453,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t_refresh_skips_deleted() {
-        // 评审 P0-1 回归：软删 remote 不进 refresh_all 的 ids 收集——
-        // 回收站里有 remote 条目时，无 id 刷新不得报「部分条目刷新失败」
-        // （url 不可达，若被刷必 failed → isError）
+    async fn t_refresh_all_no_remote_entries() {
+        // 无 remote 条目时无 id 刷新 → 空 refreshed/failed、非 isError
+        // （v0.5 前「软删条目跳过刷新」回归测试随回收站移除作废——现在
+        // refresh_all 就是全量 remote，无条目即空结果）
         let _g = testutil::io_lock();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut e = test_entry("r1", "trashed", EntryKind::Remote, true, "");
-        e.url = Some("http://127.0.0.1:1/x".to_string());
-        e.refresh_interval_sec = Some(3600);
-        let app = test_app(vec![e]);
+        let app = test_app(vec![test_entry(
+            "l1",
+            "local-only",
+            EntryKind::Local,
+            true,
+            "127.0.0.1 l1.local",
+        )]);
         let r = router_for(&app);
-        app.delete_entry("r1", false).await.unwrap();
 
         let (_, v) = call_tool(&r, "refresh_remote", json!({})).await;
         let (is_err, payload) = tool_payload(&v);
-        assert!(!is_err, "已删条目不得进入 failed（回收站内容不刷）");
+        assert!(!is_err);
         assert_eq!(payload["refreshed"], json!([]));
         assert_eq!(payload["failed"], json!([]));
     }

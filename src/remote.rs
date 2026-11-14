@@ -61,9 +61,6 @@ pub async fn refresh_one(app: &App, client: &reqwest::Client, id: &str) -> Resul
         let Some(e) = st.entries.iter().find(|e| e.id == id) else {
             return Err(format!("条目不存在: {id}"));
         };
-        if !e.active() {
-            return Err(format!("条目已删除（可 restore_entry 恢复）: {id}"));
-        }
         if e.kind != EntryKind::Remote {
             return Err(format!("条目 {id} 不是 remote 类型"));
         }
@@ -120,7 +117,7 @@ pub async fn refresh_all(
         st.entries
             .iter()
             // 回收站条目不刷（feature-pack-v0.2.md §2.6 遍历过滤矩阵）
-            .filter(|e| e.active() && e.kind == EntryKind::Remote)
+            .filter(|e| e.kind == EntryKind::Remote)
             .map(|e| e.id.clone())
             .collect()
     };
@@ -165,7 +162,7 @@ async fn tick_once(app: &App, client: &reqwest::Client) -> anyhow::Result<()> {
         st.entries
             .iter()
             // 回收站条目不刷（否则已删 remote 每 30s 一条 warn 刷屏）
-            .filter(|e| e.active() && e.kind == EntryKind::Remote)
+            .filter(|e| e.kind == EntryKind::Remote)
             .filter(|e| is_due(e.last_refresh_ms, e.refresh_interval_sec, now))
             .map(|e| e.id.clone())
             .collect()

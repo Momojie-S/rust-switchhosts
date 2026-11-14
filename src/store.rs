@@ -60,16 +60,29 @@ pub fn load_or_import() -> Result<(Config, Vec<String>)> {
     if path.exists() {
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("读取配置失败: {}", path.display()))?;
-        let config: Config = serde_json::from_str(&raw).with_context(|| {
+        let mut config: Config = serde_json::from_str(&raw).with_context(|| {
             format!(
                 "config.json 解析失败（不自动覆盖，请手工修复或删除该文件后重启以重新导入）: {}",
                 path.display()
             )
         })?;
+        // v0.5 回收站移除迁移（ui-style.md §8.7）：带 deleted_at_ms 时间戳的软删
+        // 残留条目**物理移除**（绝不是清空字段——清空 = 复活进区块），日志留痕，
+        // 清理后立即回写 config.json（下次启动不再重复清理）
+        let before = config.entries.len();
+        config.entries.retain(|e| e.deleted_at_ms.is_none());
+        let removed = before - config.entries.len();
+        if removed > 0 {
+            warn!(
+                "回收站迁移：清理 {} 条软删残留条目（v0.5 移除回收站，已物理移除并回写）",
+                removed
+            );
+            save(&config)?;
+        }
         let needs = config
             .entries
             .iter()
-            .filter(|e| e.active() && e.kind == EntryKind::Remote && e.content.is_empty())
+            .filter(|e| e.kind == EntryKind::Remote && e.content.is_empty())
             .map(|e| e.id.clone())
             .collect();
         return Ok((config, needs));
@@ -121,13 +134,13 @@ pub fn save(config: &Config) -> Result<()> {
 /// 导出归档的版本号（独立于 config.version 语义，自描述格式）
 const EXPORT_VERSION: u32 = 1;
 
-/// 活跃条目归档 JSON（**不含 settings**：post_apply_cmd 是提权进程执行的任意
-/// 命令行，随任选路径落盘违背最小暴露；**不含软删条目**：导出语义 = 当前
-/// 生效数据集）。`write_to` 落盘由调用方（UI 经 rfd 选路径）负责。
+/// 条目归档 JSON（**不含 settings**：post_apply_cmd 是提权进程执行的任意
+/// 命令行，随任选路径落盘违背最小暴露）。v0.5 起无软删概念，即全部条目。
+/// `write_to` 落盘由调用方（UI 经 rfd 选路径）负责。
 pub fn export_entries_json(entries: &[Entry]) -> Result<String> {
     let archive = serde_json::json!({
         "version": EXPORT_VERSION,
-        "entries": entries.iter().filter(|e| e.active()).collect::<Vec<_>>(),
+        "entries": entries,
     });
     serde_json::to_string_pretty(&archive).context("导出序列化失败")
 }
@@ -138,6 +151,214 @@ pub fn write_export_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     fs::write(&tmp, bytes).with_context(|| format!("写导出临时文件失败: {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("导出失败: {}", path.display()))?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 导入解析（v0.5 ui-style.md §8.5：双格式自动识别 + 追加合并）
+// ---------------------------------------------------------------------------
+
+/// 导入解析结果（预览确认弹窗的数据源；确认后 `App::import_entries` 落盘）
+#[derive(Debug)]
+pub struct ImportParse {
+    /// 条目正文长度上限（对齐 remote 拉取与单条正文上限，feature-pack-v0.2.md §2.6）
+    pub entries: Vec<Entry>,
+    /// 归档导入中被剔除的非法条目数（预览标注「N 条不合法已剔除」）
+    pub invalid_count: usize,
+    /// 预览窗警示说明（剔除/冲突重生成/立即生效提示）
+    pub warnings: Vec<String>,
+}
+
+/// 单条正文长度上限（10MB，与 remote 拉取一致）
+const IMPORT_MAX_CONTENT_BYTES: usize = 10_000_000;
+
+/// 双格式导入解析（**纯解析校验，不落盘不 apply**——预览确认由 UI 负责）：
+/// - 合法 UTF-8（BOM 剥离）输入；JSON 语法成立时**必须**是
+///   `{"version":1,"entries":[…]}` 归档结构 → 逐条校验追加（id 与 existing_ids
+///   或批内冲突 → 重生成 UUID，不覆盖现有；携带 `deleted_at_ms` 视为非法剔除；
+///   kind 缺省 local；remote 须 http(s) url；interval ≥60；title 空补「未命名」；
+///   单条正文 ≤10MB；非法条目剔除计数，不整批拒绝）
+/// - JSON 成立但非归档结构 → 显式 Err（防 JSON 垃圾静默进正文）
+/// - 非 JSON → hosts 文本导入：整个文件 = 1 条 local 条目（标题取 `fallback_title`，
+///   on=true，用户已在预览显式确认）
+pub fn parse_import(
+    raw: &str,
+    fallback_title: &str,
+    existing_ids: &[String],
+) -> Result<ImportParse, String> {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return parse_archive_import(raw, existing_ids);
+    }
+    // hosts 文本导入
+    if raw.trim().is_empty() {
+        return Err("文件为空".to_string());
+    }
+    Ok(ImportParse {
+        entries: vec![Entry {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: fallback_title.to_string(),
+            kind: EntryKind::Local,
+            on: true,
+            content: raw.to_string(),
+            url: None,
+            refresh_interval_sec: None,
+            last_refresh_ms: None,
+            deleted_at_ms: None,
+        }],
+        invalid_count: 0,
+        warnings: vec![
+            "识别为 hosts 文本：将作为 1 条启用的 local 条目导入（立即生效）".to_string(),
+        ],
+    })
+}
+
+/// 归档 JSON 解析：`{"version":1,"entries":[…]}`，逐条校验追加
+fn parse_archive_import(raw: &str, existing_ids: &[String]) -> Result<ImportParse, String> {
+    let v: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| format!("JSON 解析失败: {e}（如为 hosts 文本请检查是否被 JSON 语法误判）"))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "不是本工具的归档结构（顶层须为对象）".to_string())?;
+    let version = obj.get("version").and_then(|x| x.as_u64());
+    if version != Some(1) {
+        return Err(format!(
+            "不是本工具的归档结构（version={}，须为 1）——非归档 JSON 不导入",
+            version
+                .map(|x| x.to_string())
+                .unwrap_or_else(|| "缺失".into())
+        ));
+    }
+    let Some(arr) = obj.get("entries").and_then(|x| x.as_array()) else {
+        return Err("不是本工具的归档结构（entries 须为数组）".to_string());
+    };
+
+    let mut entries = Vec::new();
+    let mut invalid_count = 0usize;
+    let mut conflicts = 0usize;
+    let mut seen_ids: std::collections::HashSet<String> = existing_ids.iter().cloned().collect();
+    for (i, item) in arr.iter().enumerate() {
+        match parse_archive_entry(item, &mut seen_ids) {
+            Ok(Some(e)) => {
+                if e.id != item.get("id").and_then(|x| x.as_str()).unwrap_or("") {
+                    conflicts += 1;
+                }
+                entries.push(e);
+            }
+            Ok(None) => invalid_count += 1,
+            Err(e) => {
+                log::debug!("导入条目 #{i} 校验失败: {e}");
+                invalid_count += 1;
+            }
+        }
+    }
+    if entries.is_empty() && invalid_count > 0 {
+        return Err(format!(
+            "全部 {invalid_count} 条条目均不合法，未导入任何条目"
+        ));
+    }
+    let mut warnings = Vec::new();
+    if invalid_count > 0 {
+        warnings.push(format!("{invalid_count} 条不合法已剔除"));
+    }
+    if conflicts > 0 {
+        warnings.push(format!(
+            "{conflicts} 条 id 与现有条目冲突，已重新生成（不覆盖现有）"
+        ));
+    }
+    let active = entries.iter().filter(|e| e.on).count();
+    if active > 0 {
+        warnings.push(format!("{active} 条将立即生效"));
+    }
+    Ok(ImportParse {
+        entries,
+        invalid_count,
+        warnings,
+    })
+}
+
+/// 归档单条校验映射：Ok(None) = 非法剔除；Ok(Some) = 合法（id 冲突时已重生成）
+fn parse_archive_entry(
+    item: &serde_json::Value,
+    seen_ids: &mut std::collections::HashSet<String>,
+) -> std::result::Result<Option<Entry>, String> {
+    let Some(o) = item.as_object() else {
+        return Err("条目不是对象".to_string());
+    };
+    // 携带软删时间戳 = 回收站残留（v0.2 导出永不产生），剔除防复活
+    if o.get("deleted_at_ms").and_then(|x| x.as_i64()).is_some() {
+        return Err("条目携带 deleted_at_ms（回收站残留）".to_string());
+    }
+    let title = o
+        .get("title")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let title = if title.is_empty() {
+        "未命名".to_string()
+    } else {
+        title
+    };
+    let kind = match o.get("kind").and_then(|x| x.as_str()) {
+        None | Some("local") => EntryKind::Local,
+        Some("remote") => EntryKind::Remote,
+        Some(other) => return Err(format!("未知 kind: {other}")),
+    };
+    let content = o.get("content").and_then(|x| x.as_str()).unwrap_or("");
+    if content.len() > IMPORT_MAX_CONTENT_BYTES {
+        return Err(format!("正文超限（{} 字节）", content.len()));
+    }
+    let mut url = None;
+    let mut refresh_interval_sec = None;
+    if kind == EntryKind::Remote {
+        let u = o.get("url").and_then(|x| x.as_str()).unwrap_or("");
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            return Err(format!("remote 条目 url 非法: {u}"));
+        }
+        url = Some(u.to_string());
+        match o.get("refresh_interval_sec") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) => {
+                let sec = v.as_u64().ok_or("refresh_interval_sec 非法")?;
+                if sec < 60 {
+                    return Err(format!("refresh_interval_sec {sec} < 60"));
+                }
+                refresh_interval_sec = Some(sec);
+            }
+        }
+    } else if o.get("url").and_then(|x| x.as_str()).is_some() {
+        return Err("local 条目不得携带 url".to_string());
+    }
+    let id = match o.get("id").and_then(|x| x.as_str()) {
+        Some(id) if !id.is_empty() && !seen_ids.contains(id) => {
+            seen_ids.insert(id.to_string());
+            id.to_string()
+        }
+        // 缺失/空/与现有或批内冲突 → 重生成 UUID（追加合并不覆盖）
+        other => {
+            let _ = other;
+            let new_id = loop {
+                let cand = uuid::Uuid::new_v4().to_string();
+                if !seen_ids.contains(&cand) {
+                    seen_ids.insert(cand.clone());
+                    break cand;
+                }
+            };
+            new_id
+        }
+    };
+    Ok(Some(Entry {
+        id,
+        title,
+        kind,
+        on: o.get("on").and_then(|x| x.as_bool()).unwrap_or(false),
+        content: content.to_string(),
+        url,
+        refresh_interval_sec,
+        last_refresh_ms: None,
+        deleted_at_ms: None,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -414,9 +635,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t_export_entries_json_roundtrip_and_filters() {
-        // 导出只含活跃条目（软删过滤），归档 JSON 可被反序列化回来（roundtrip）
-        let e1 = Entry {
+    async fn t_migration_cleans_soft_deleted_entries() {
+        // v0.5 回收站移除迁移（ui-style.md §8.7 必过单测，四断言）：
+        // 旧 config 含软删残留 → 物理移除 + 回写 + 不复活
+        let _g = testutil::io_lock();
+        testutil::test_root();
+        let path = config_path();
+        let _ = fs::remove_file(&path);
+        // 手工构造旧版 config：1 活跃 + 1 软删（带 deleted_at_ms）
+        fs::write(
+            &path,
+            r#"{
+              "version": 1,
+              "entries": [
+                {"id":"alive","title":"alive","kind":"local","on":true,"content":"1.2.3.4 alive.local"},
+                {"id":"trashed","title":"trashed","kind":"local","on":true,"content":"1.2.3.4 trashed.local","deleted_at_ms":1234567890}
+              ],
+              "settings": {"mcp_enabled":true,"mcp_port":17877,"flush_dns_after_apply":true,"autostart":false}
+            }"#,
+        )
+        .unwrap();
+        let (config, needs) = load_or_import().unwrap();
+        // 断言 1：entries 不含软删条目
+        assert_eq!(config.entries.len(), 1);
+        assert_eq!(config.entries[0].id, "alive");
+        assert!(needs.is_empty());
+        // 断言 2：rendered_block 不含其映射（活跃条目做对照）
+        let block = crate::hosts::render_block(&[crate::hosts::RenderEntry {
+            title: &config.entries[0].title,
+            origin: crate::hosts::Origin::Local,
+            content: &config.entries[0].content,
+        }]);
+        assert!(block.contains("alive.local"));
+        assert!(!block.contains("trashed.local"));
+        // 断言 3：回写后的序列化输出无该条目、无 deleted_at_ms 字段
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("trashed"), "回写后无软删条目");
+        assert!(!saved.contains("deleted_at_ms"), "字段退役不再序列化");
+        // 断言 4（回写幂等）：二次加载不再清理（无日志可断言处，用行为等价断言）
+        let (config2, _) = load_or_import().unwrap();
+        assert_eq!(config2.entries.len(), 1, "二次加载稳定");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn t_export_entries_json_roundtrip() {
+        // 导出全部条目（v0.5 无软删概念），归档 JSON 可被反序列化回来（roundtrip）
+        let mut e1 = Entry {
             id: "a".into(),
             title: "local-1".into(),
             kind: EntryKind::Local,
@@ -427,25 +692,34 @@ mod tests {
             last_refresh_ms: None,
             deleted_at_ms: None,
         };
-        let mut e2 = e1.clone();
-        e2.id = "b".into();
-        e2.kind = EntryKind::Remote;
-        e2.url = Some("http://x.test/h".into());
-        e2.deleted_at_ms = Some(1234567890);
+        let e2 = Entry {
+            id: "b".into(),
+            title: "remote-1".into(),
+            kind: EntryKind::Remote,
+            on: false,
+            content: String::new(),
+            url: Some("http://x.test/h".into()),
+            refresh_interval_sec: Some(3600),
+            last_refresh_ms: None,
+            deleted_at_ms: None,
+        };
+        e1.last_refresh_ms = Some(999);
         let json = export_entries_json(&[e1.clone(), e2]).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["version"], 1, "自描述版本号");
         let arr = v["entries"].as_array().unwrap();
-        assert_eq!(arr.len(), 1, "软删条目不进导出");
-        assert_eq!(arr[0]["id"], "a");
+        assert_eq!(arr.len(), 2);
         assert!(
             v.get("settings").is_none(),
             "导出不含 settings（§2.5 定位）"
         );
-        // roundtrip：entries 数组可解析回 Vec<Entry>
+        // roundtrip：entries 数组可解析回 Vec<Entry>，字段不丢
         let back: Vec<Entry> = serde_json::from_value(v["entries"].clone()).unwrap();
-        assert_eq!(back.len(), 1);
+        assert_eq!(back.len(), 2);
         assert_eq!(back[0].content, e1.content);
+        assert_eq!(back[0].last_refresh_ms, Some(999));
+        assert_eq!(back[1].url.as_deref(), Some("http://x.test/h"));
+        assert_eq!(back[1].refresh_interval_sec, Some(3600));
 
         // write_export_bytes 原子写：内容一致
         let _g = testutil::io_lock();
@@ -454,5 +728,91 @@ mod tests {
         write_export_bytes(&out, json.as_bytes()).unwrap();
         assert_eq!(fs::read_to_string(&out).unwrap(), json);
         let _ = fs::remove_file(&out);
+    }
+
+    // -- 导入解析（ui-style.md §8.5 双格式）-----------------------------------
+
+    #[test]
+    fn t_parse_import_hosts_text() {
+        let raw = "127.0.0.1 a.local\n# comment\n10.0.0.1 b.local\n";
+        let p = parse_import(raw, "github520", &[]).unwrap();
+        assert_eq!(p.entries.len(), 1);
+        let e = &p.entries[0];
+        assert_eq!(e.kind, EntryKind::Local);
+        assert!(e.on, "hosts 文本导入默认启用");
+        assert_eq!(e.title, "github520");
+        assert_eq!(e.content, raw);
+        assert!(p.warnings.iter().any(|w| w.contains("立即生效")));
+        // BOM 剥离
+        let p2 = parse_import("\u{feff}127.0.0.1 c.local", "t", &[]).unwrap();
+        assert!(!p2.entries[0].content.contains('\u{feff}'));
+        // 空文件 → Err
+        assert!(parse_import("   \n", "t", &[]).is_err());
+    }
+
+    #[test]
+    fn t_parse_import_archive() {
+        let raw = r#"{"version":1,"entries":[
+            {"id":"a1","title":"dev","kind":"local","on":true,"content":"1.2.3.4 dev"},
+            {"id":"a2","title":"r","kind":"remote","on":false,"content":"","url":"https://x.test/h","refresh_interval_sec":1800},
+            {"id":"","title":"noid","kind":"local","on":false,"content":""},
+            {"id":"dup1","title":"dup","kind":"local","on":false,"content":""},
+            {"id":"bad-url","title":"bad","kind":"remote","on":false,"content":"","url":"ftp://x"},
+            {"id":"bad-int","title":"bad2","kind":"remote","on":false,"content":"","url":"https://x.test/h","refresh_interval_sec":30},
+            {"title":" nokind","on":true,"content":"5.6.7.8 k"}
+        ]}"#;
+        // existing 含 a1（冲突重生成）与 dup1
+        let p = parse_import(raw, "t", &["a1".to_string(), "dup1".to_string()]).unwrap();
+        assert_eq!(
+            p.entries.len(),
+            5,
+            "4 合法 + 1 缺 kind 兜底 local；2 非法剔除"
+        );
+        assert_eq!(p.invalid_count, 2, "bad-url 与 bad-int 剔除");
+        // a1 与 existing 冲突 → 重生成；a2 不冲突 → 保留原 id
+        assert_ne!(p.entries[0].id, "a1", "冲突 id 重生成");
+        let a2 = p.entries.iter().find(|e| e.title == "r").unwrap();
+        assert_eq!(a2.id, "a2", "非冲突 id 原样保留");
+        let noid = p.entries.iter().find(|e| e.title == "noid").unwrap();
+        assert_ne!(noid.id, "", "缺 id → 重生成");
+        let dup = p.entries.iter().find(|e| e.title == "dup").unwrap();
+        assert_ne!(dup.id, "dup1", "冲突 id → 重生成，不覆盖现有");
+        let nokind = p.entries.iter().find(|e| e.title == "nokind").unwrap();
+        assert_eq!(nokind.kind, EntryKind::Local, "kind 缺省 local");
+        assert!(nokind.on, "on 原值保留");
+        assert!(p.warnings.iter().any(|w| w.contains("不合法已剔除")));
+        assert!(p.warnings.iter().any(|w| w.contains("冲突")));
+        // 全部非法 → Err
+        assert!(
+            parse_import(
+                r#"{"version":1,"entries":[{"id":"x","kind":"remote","url":"ftp://y"}]}"#,
+                "t",
+                &[]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn t_parse_import_rejects_non_archive_json_and_trash_residue() {
+        // JSON 成立但非归档结构 → 显式报错（不静默当 hosts 文本）
+        for bad in [
+            r#"{"version":2,"entries":[]}"#,
+            r#"{"entries":[]}"#,
+            r#"[{"id":"x"}]"#,
+            r#"{"foo":"bar"}"#,
+        ] {
+            let err = parse_import(bad, "t", &[]).unwrap_err();
+            assert!(err.contains("归档结构"), "非归档 JSON 报错: {err}");
+        }
+        // 归档内携带 deleted_at_ms（回收站残留）→ 剔除防复活
+        let raw = r#"{"version":1,"entries":[
+            {"id":"ok","title":"ok","kind":"local","on":false,"content":""},
+            {"id":"t1","title":"t","kind":"local","on":true,"content":"1.2.3.4 t","deleted_at_ms":999}
+        ]}"#;
+        let p = parse_import(raw, "t", &[]).unwrap();
+        assert_eq!(p.entries.len(), 1);
+        assert_eq!(p.entries[0].id, "ok");
+        assert_eq!(p.invalid_count, 1);
     }
 }

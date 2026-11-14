@@ -155,7 +155,8 @@ fn run() -> Result<()> {
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("rust-switchhosts")
-            .with_inner_size([920.0, 620.0]),
+            .with_inner_size([1080.0, 720.0]) // ui-style.md §8.1
+            .with_decorations(false), // 自绘无边框标题栏（ui-style.md §8.3，用户拍板）
         ..Default::default()
     };
     let app_for_ui = app.clone();

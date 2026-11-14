@@ -30,7 +30,7 @@ eframe = { version = "0.37", default-features = false, features = [
 egui = "0.37"
 # Material Symbols 单色图标字体（ui-style.md §4）：egui ^0.37 已核实。
 # compressed：字体惰性解压内嵌（原字体 1.8MB，评审 P1-2——AGENTS §4.7 轻量原则）
-egui_material_icons = { version = "0.9", features = ["compressed"] }
+
 tray-icon = "0.26"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 axum = "0.8"

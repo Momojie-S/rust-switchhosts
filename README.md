@@ -4,13 +4,12 @@ SwitchHosts 的 Rust 重写版：hosts 条目管理（egui 主窗口 + 系统托
 
 ## 功能
 
-- **条目管理**：local 条目（手写 hosts 片段）/ remote 条目（URL 拉取 + 定时刷新），开关切换、增删改、立即刷新；**搜索过滤**（标题/内容/url 子串匹配）
-- **回收站**：删除默认软删可恢复，彻底删除才不可逆（GUI 与 MCP 一致）
+- **条目管理**：local 条目（手写 hosts 片段）/ remote 条目（URL 拉取 + 定时刷新），行内开关 + ✏ 配置弹窗（刷新间隔预设下拉）+ 🗑 删除（确认后物理删除，不可恢复）；local 正文**自动生效**（输入停顿即 apply，无需保存）；**搜索过滤**（标题/内容/url 子串匹配）
 - **系统 hosts 写入**：只替换/追加 `RUST_SWITCHHOSTS_CONTENT` 标记区块，区块外内容逐字保留；自动迁移剥离旧 SwitchHosts 遗留区块；apply 报告统计可疑行（提示性）
 - **安全写入**：每次写盘前滚动备份 `hosts.bak` + 首次固定 `hosts.bak-first`；临时文件 + rename 原子替换；`ipconfig /flushdns` 可在设置中关闭；可选 apply 后置命令（如重启其他服务）
 - **系统托盘**：条目快捷开关、刷新全部、打开窗口、退出；关窗驻留托盘；**全局热键 Alt+Shift+S** 唤起/隐藏主窗口
-- **界面**：现代深色主题为默认（Linear/Raycast 式分层 + 蓝 accent + Material 图标 + Inter 字体），浅色/跟随系统三选热切换；字号缩放（0.8–2.0，×系统 DPI）；导出条目归档 JSON / 合并结果全文
-- **MCP server**：HTTP JSON-RPC（Streamable HTTP 无状态模式），默认 `127.0.0.1:17877`，可在设置中启停与改端口（热重启）；12 个工具（含 `restore_entry`、`resolve_hostnames` DNS 验证）
+- **界面**：**Fluent 2 / Windows 11 原生设计语言**（Segoe UI + MDL2 图标 + `#0078D4` 强调蓝 + 无边框自绘标题栏），深色默认，浅色/跟随系统三选热切换；字号预设 80–200%（自定义 N% 兜底，×系统 DPI）；导入/导出（条目归档 JSON 追加合并 / 合并结果全文）
+- **MCP server**：HTTP JSON-RPC（Streamable HTTP 无状态模式），默认 `127.0.0.1:17877`，可在设置中启停与改端口（热重启）；11 个工具（含 `resolve_hostnames` DNS 验证）
 - **开机自启**：schtasks 实现，设置中开关
 
 ## 构建
@@ -49,20 +48,19 @@ curl -s http://127.0.0.1:17877/mcp -H 'Content-Type: application/json' ^
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-### 工具清单（12 个，与 GUI 可操作内容对应）
+### 工具清单（11 个，与 GUI 可操作内容对应）
 
 | 工具 | 说明 |
 |---|---|
-| `list_entries` | 列出条目（含开关状态与内容预览；`include_deleted` 可看回收站） |
+| `list_entries` | 列出条目（含开关状态与内容预览） |
 | `get_entry_content` | 读取条目正文（remote 返回缓存，只读） |
 | `set_entry_enabled` | 启用/停用条目（自动 apply） |
 | `set_entry_content` | 修改 local 条目正文（自动 apply） |
 | `add_entry` | 新增条目（默认停用；remote 校验 http/https） |
-| `delete_entry` | 删除条目（默认软删入回收站可恢复；`permanent` 彻底删除） |
-| `restore_entry` | 从回收站恢复条目（自动 apply 回填） |
+| `delete_entry` | 删除条目（物理删除，不可恢复） |
 | `resolve_hostnames` | 系统解析器解析域名（尊重 hosts 文件）——agent 验证映射是否生效 |
 | `refresh_remote` | 刷新 remote 条目（缺省全部；内容变化才 apply） |
-| `update_remote_settings` | 修改 remote 条目的 URL 与刷新间隔（interval ≥ 60） |
+| `update_entry` | 部分更新条目（title 通吃；url/间隔仅 remote，interval ≥ 60） |
 | `apply_hosts` | 强制重渲染写系统 hosts（返回含可疑行统计） |
 | `get_system_hosts` | 读取系统 hosts 全文（只读） |
 

@@ -49,17 +49,11 @@ pub struct Entry {
     pub refresh_interval_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh_ms: Option<i64>,
-    /// 回收站软删时间（feature-pack-v0.2.md §2.6）；None = 活跃条目。
-    /// 软删保留在 config.json（膨胀有界），restore 清空、purge 物理移除
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 已废弃（v0.5 移除回收站，ui-style.md §8.7）：仅保留 serde 兼容**读取**用于旧
+    /// config 迁移——带时间戳的软删残留条目在 `store::load_or_import` 加载时物理移除；
+    /// 运行期恒 None，序列化恒跳过（`skip_serializing`）
+    #[serde(default, skip_serializing)]
     pub deleted_at_ms: Option<i64>,
-}
-
-impl Entry {
-    /// 活跃（未软删）判断——遍历/列表类过滤的统一判据
-    pub fn active(&self) -> bool {
-        self.deleted_at_ms.is_none()
-    }
 }
 
 /// UI 主题偏好（ui-style.md §5）。深色为默认——旧 config.json 无此字段时走
@@ -247,13 +241,13 @@ impl App {
 
     // -- 渲染 ---------------------------------------------------------------
 
-    /// 渲染当前活跃（未软删）且 on=true 条目为自有区块文本（hosts-merge.md §2）
+    /// 渲染当前 on=true 条目为自有区块文本（hosts-merge.md §2）
     pub fn rendered_block(&self) -> String {
         let st = self.read_state();
         let entries: Vec<hosts::RenderEntry<'_>> = st
             .entries
             .iter()
-            .filter(|e| e.active() && e.on)
+            .filter(|e| e.on)
             .map(|e| hosts::RenderEntry {
                 title: &e.title,
                 origin: match e.kind {
@@ -292,10 +286,45 @@ impl App {
             .map_err(|e| anyhow::anyhow!("persist join 失败: {e}"))?
     }
 
-    /// 退出路径用的同步落盘（UI 线程直调，文件很小；同样经 io_gate）
-    pub fn persist_sync(&self) -> Result<()> {
-        let _g = self.io_gate.lock().unwrap_or_else(|p| p.into_inner());
-        store::save(&self.snapshot_config())
+    /// 退出路径的同步 flush（ui-style.md §8.5 退出序）：编辑稿由调用方先写进
+    /// state（`set_entry_content_sync`），此处 persist_sync → gate 内同步 apply，
+    /// 不留「config 新、hosts 旧一拍」窗口。`rendered_block()` 在 gate 内重取
+    /// （自动生效「最新内容胜出」语义，评审 P2-4）。
+    /// 返回 (persist 结果, apply 错误)；调用方显式记录，不静默。
+    pub fn flush_and_apply_sync(&self) -> (Result<()>, Option<String>) {
+        let flush = self.read_state().settings.flush_dns_after_apply;
+        let gate = self.io_gate.clone();
+        let _g = gate.lock().unwrap_or_else(|p| p.into_inner());
+        let persist_r = store::save(&self.snapshot_config());
+        // gate 内重取渲染（而非锁外快照），杜绝旧 block 覆盖新 block
+        let block = self.rendered_block();
+        let report = apply::apply_system_hosts(&block, flush);
+        let mut st = self.write_state();
+        let post_cmd_error = st
+            .apply_status
+            .as_ref()
+            .and_then(|s| s.post_cmd_error.clone());
+        st.apply_status = Some(ApplyStatus {
+            ok: report.ok,
+            at_ms: now_ms(),
+            bytes_written: report.bytes_written,
+            legacy_stripped: report.legacy_stripped,
+            invalid_lines: report.invalid_lines,
+            error: report.error.clone(),
+            post_cmd_error,
+        });
+        (persist_r, report.error)
+    }
+
+    /// local 编辑稿同步写进 state（退出路径专用；不走异步 apply，由
+    /// [`Self::flush_and_apply_sync`] 统一落盘）
+    pub fn set_entry_content_sync(&self, id: &str, content: String) {
+        let mut st = self.write_state();
+        if let Some(e) = st.entries.iter_mut().find(|e| e.id == id) {
+            if e.kind == EntryKind::Local {
+                e.content = content;
+            }
+        }
     }
 
     // -- apply ---------------------------------------------------------------
@@ -390,18 +419,16 @@ impl App {
 
     // -- 条目操作（写操作成功后自动 apply，AGENTS.md §4.4）-------------------
 
-    /// 按 id 定位**活跃**条目（feature-pack-v0.2.md §2.6 守卫矩阵：按 id 操作类
-    /// 的单点校验）。已删 → 显式 Err（错误文案统一，可 restore 恢复）；
-    /// 不存在 → Err。返回写锁内可变引用，供各操作原地修改。
-    fn find_active<'a>(
+    /// 按 id 定位条目（单点校验）。不存在 → 显式 Err。
+    /// 返回写锁内可变引用，供各操作原地修改。
+    fn find_entry<'a>(
         st: &'a mut crate::state::AppState,
         id: &str,
     ) -> Result<&'a mut Entry, String> {
-        match st.entries.iter_mut().find(|e| e.id == id) {
-            Some(e) if e.active() => Ok(e),
-            Some(_) => Err(format!("条目已删除（可 restore_entry 恢复）: {id}")),
-            None => Err(format!("条目不存在: {id}")),
-        }
+        st.entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| format!("条目不存在: {id}"))
     }
 
     /// 原子设值：在写锁内按当前状态计算新 on（flip = 取反，toggle = 显式设值）
@@ -412,7 +439,7 @@ impl App {
     ) -> std::result::Result<apply::ApplyReport, String> {
         {
             let mut st = self.write_state();
-            let e = Self::find_active(&mut st, id)?;
+            let e = Self::find_entry(&mut st, id)?;
             e.on = compute(e.on);
         }
         self.finish_write("config 保存失败").await
@@ -439,7 +466,7 @@ impl App {
     ) -> std::result::Result<apply::ApplyReport, String> {
         {
             let mut st = self.write_state();
-            let e = Self::find_active(&mut st, id)?;
+            let e = Self::find_entry(&mut st, id)?;
             if e.kind != EntryKind::Local {
                 return Err("remote 条目正文只读，请改用 refresh_remote".to_string());
             }
@@ -448,32 +475,59 @@ impl App {
         self.finish_write("config 保存失败").await
     }
 
-    /// remote 条目的 url / 刷新间隔修改（GUI 与 MCP update_remote_settings 共用；
-    /// url 须 http/https、interval ≥ 60——state 层单点校验，2026-11-14 评审）
-    pub async fn update_remote_settings(
+    /// 部分更新条目配置（GUI ✏ 配置弹窗与 MCP `update_entry` 共用；**仅传的字段
+    /// 生效**）：title 通吃两种 kind；url/refresh_interval_sec 仅 remote。
+    /// url 须 http/https、interval ≥ 60、title 空拒绝——state 层单点校验。
+    /// url 变更 → 清空 `last_refresh_ms`（复用 30s 内补拉语义拉新地址，
+    /// ui-style.md §8.5 / mcp-api.md §3.1 #11）
+    pub async fn update_entry(
         &self,
         id: &str,
-        url: String,
-        refresh_interval_sec: u64,
+        title: Option<String>,
+        url: Option<String>,
+        refresh_interval_sec: Option<u64>,
     ) -> std::result::Result<apply::ApplyReport, String> {
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err("url 须以 http:// 或 https:// 开头".to_string());
+        if let Some(t) = &title {
+            if t.trim().is_empty() {
+                return Err("标题不能为空".to_string());
+            }
         }
-        if refresh_interval_sec < 60 {
-            return Err("刷新间隔不得小于 60 秒".to_string());
+        if let Some(u) = &url {
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                return Err("url 须以 http:// 或 https:// 开头".to_string());
+            }
+        }
+        if let Some(sec) = refresh_interval_sec {
+            if sec < 60 {
+                return Err("刷新间隔不得小于 60 秒".to_string());
+            }
         }
         {
             let mut st = self.write_state();
-            let e = Self::find_active(&mut st, id)?;
-            if e.kind != EntryKind::Remote {
+            let e = Self::find_entry(&mut st, id)?;
+            if (url.is_some() || refresh_interval_sec.is_some()) && e.kind != EntryKind::Remote {
                 return Err("仅 remote 条目可修改 url/刷新间隔".to_string());
             }
-            e.url = Some(url);
-            e.refresh_interval_sec = Some(refresh_interval_sec);
+            if let Some(t) = title {
+                e.title = t.trim().to_string();
+            }
+            if let Some(u) = url {
+                if e.url.as_deref() != Some(u.as_str()) {
+                    e.last_refresh_ms = None; // 地址变更 → 让 30s 补拉拉新地址
+                }
+                e.url = Some(u);
+            }
+            if let Some(sec) = refresh_interval_sec {
+                e.refresh_interval_sec = Some(sec);
+            }
         }
         self.finish_write("config 保存失败").await
     }
 
+    /// 新增条目。`on` 由调用方定：GUI ✏ 弹窗传 true（新建即生效，配合正文自动生效
+    /// 一步到位，ui-style.md §8.5）；MCP `add_entry` 传 false（mcp-api.md §3.1 #5
+    /// 契约不变）。
+    #[allow(clippy::too_many_arguments)]
     pub async fn add_entry(
         &self,
         title: String,
@@ -481,6 +535,7 @@ impl App {
         content: Option<String>,
         url: Option<String>,
         refresh_interval_sec: Option<u64>,
+        on: bool,
     ) -> std::result::Result<Entry, String> {
         let title = title.trim().to_string();
         if title.is_empty() {
@@ -501,7 +556,7 @@ impl App {
             id: uuid::Uuid::new_v4().to_string(),
             title,
             kind,
-            on: false, // 新建条目默认 off（mcp-api.md §3 add_entry）
+            on,
             content: content.unwrap_or_default(),
             url,
             refresh_interval_sec,
@@ -516,95 +571,34 @@ impl App {
         Ok(entry)
     }
 
-    /// 删除条目（回收站状态机，feature-pack-v0.2.md §2.6）：
-    /// - 活跃条目 → 软删（deleted_at_ms=now）→ persist + apply（移出渲染区块）
-    /// - 已删条目再删 → 幂等成功（无变化不重复 apply；permanent=false 路径）
-    /// - permanent=true → 物理移除（仅限已软删条目；不在区块内，无需 apply）
-    pub async fn delete_entry(
+    /// 导入条目批量追加（ui-style.md §8.5）：预览确认后调用，batch append +
+    /// **单次** persist+apply。条目已由 `store::parse_import` 校验与去冲突。
+    pub async fn import_entries(
         &self,
-        id: &str,
-        permanent: bool,
+        entries: Vec<Entry>,
     ) -> std::result::Result<apply::ApplyReport, String> {
-        // 锁内只做判定与内存修改（杜绝持锁跨 await），副作用统一在锁外
-        enum DeleteAction {
-            SoftDelete,
-            Idempotent,
-            Purge,
+        if entries.is_empty() {
+            return Err("没有可导入的条目".to_string());
         }
-        let action = {
-            let mut st = self.write_state();
-            match st.entries.iter().find(|e| e.id == id) {
-                None => return Err(format!("条目不存在: {id}")),
-                Some(e) if e.active() => {
-                    if permanent {
-                        return Err(format!("活跃条目须先删除（软删）再彻底删除: {id}"));
-                    }
-                    if let Some(e) = st.entries.iter_mut().find(|e| e.id == id) {
-                        e.deleted_at_ms = Some(now_ms());
-                    }
-                    DeleteAction::SoftDelete
-                }
-                Some(_) => {
-                    if permanent {
-                        st.entries.retain(|e| e.id != id);
-                        DeleteAction::Purge
-                    } else {
-                        DeleteAction::Idempotent
-                    }
-                }
-            }
-        };
-        match action {
-            // 幂等软删：无变化，不重复 persist/apply
-            DeleteAction::Idempotent => Ok(apply::ApplyReport {
-                ok: true,
-                bytes_written: 0,
-                backup_path: None,
-                legacy_stripped: false,
-                invalid_lines: 0,
-                error: None,
-            }),
-            // purge 不触发 apply（不在渲染区块内）；persist 失败显式反馈
-            DeleteAction::Purge => {
-                self.persist()
-                    .await
-                    .map_err(|e| format!("config 保存失败: {e:#}"))?;
-                self.waker.wake();
-                Ok(apply::ApplyReport {
-                    ok: true,
-                    bytes_written: 0,
-                    backup_path: None,
-                    legacy_stripped: false,
-                    invalid_lines: 0,
-                    error: None,
-                })
-            }
-            DeleteAction::SoftDelete => self.finish_write("config 保存失败").await,
-        }
-    }
-
-    /// 从回收站恢复条目 → persist + apply（回归渲染区块）
-    pub async fn restore_entry(&self, id: &str) -> std::result::Result<apply::ApplyReport, String> {
         {
             let mut st = self.write_state();
-            let Some(e) = st.entries.iter_mut().find(|e| e.id == id) else {
-                return Err(format!("条目不存在: {id}"));
-            };
-            if e.active() {
-                return Err(format!("条目未删除: {id}"));
-            }
-            e.deleted_at_ms = None;
+            st.entries.extend(entries.iter().cloned());
         }
         self.finish_write("config 保存失败").await
     }
 
-    /// 回收站内条目数（UI 徽标用）
-    pub fn trashed_count(&self) -> usize {
-        self.read_state()
-            .entries
-            .iter()
-            .filter(|e| !e.active())
-            .count()
+    /// 删除条目：**物理删除，不可恢复**（v0.5 移除回收站，ui-style.md §8.7）。
+    /// persist + apply（从渲染区块移出）。重复删除 → 「条目不存在」错误。
+    pub async fn delete_entry(&self, id: &str) -> std::result::Result<apply::ApplyReport, String> {
+        {
+            let mut st = self.write_state();
+            let before = st.entries.len();
+            st.entries.retain(|e| e.id != id);
+            if st.entries.len() == before {
+                return Err(format!("条目不存在: {id}"));
+            }
+        }
+        self.finish_write("config 保存失败").await
     }
 
     /// settings 变更（**patch 语义**：仅真正变化的字段生效，防 UI 快照回写丢更新；
@@ -683,12 +677,11 @@ impl App {
 
     // -- 辅助 ----------------------------------------------------------------
 
-    /// 条目签名（托盘菜单重建判断用；仅活跃条目——回收站变化不触发托盘重建）
+    /// 条目签名（托盘菜单重建判断用）
     pub fn entries_signature(&self) -> String {
         let st = self.read_state();
         st.entries
             .iter()
-            .filter(|e| e.active())
             .map(|e| format!("{}|{}|{}", e.id, e.title, e.on))
             .collect::<Vec<_>>()
             .join(";")
@@ -777,18 +770,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t_update_remote_settings_validates_url_and_interval() {
+    async fn t_update_entry_partial() {
         let _g = testutil::io_lock();
         testutil::write_hosts("127.0.0.1 localhost\n");
         let mut e = local("r", "remote", false, "");
         e.kind = EntryKind::Remote;
         e.url = Some("http://x.test/hosts".to_string());
         e.refresh_interval_sec = Some(3600);
+        e.last_refresh_ms = Some(1234);
         let app = app_with(vec![e]);
 
         // 非法 url → 拒绝且不改状态
         let err = app
-            .update_remote_settings("r", "ftp://x".to_string(), 600)
+            .update_entry("r", None, Some("ftp://x".into()), None)
             .await
             .unwrap_err();
         assert!(err.contains("http"));
@@ -797,19 +791,96 @@ mod tests {
             Some("http://x.test/hosts"),
             "非法请求不得污染状态"
         );
-        // 非法间隔 → 拒绝
+        // 非法间隔 / 空标题 → 拒绝
+        assert!(app.update_entry("r", None, None, Some(30)).await.is_err());
         assert!(
-            app.update_remote_settings("r", "http://x.test/hosts".to_string(), 30)
+            app.update_entry("r", Some("   ".into()), None, None)
                 .await
                 .is_err()
         );
-        // 合法 → 生效
-        app.update_remote_settings("r", "https://y.test/h".to_string(), 120)
+        // 部分更新：只传 title → url/interval/last_refresh 不动（title 通吃 kind）
+        app.update_entry("r", Some("renamed".into()), None, None)
             .await
             .unwrap();
+        let st = app.read_state();
+        assert_eq!(st.entries[0].title, "renamed");
+        assert_eq!(st.entries[0].url.as_deref(), Some("http://x.test/hosts"));
+        assert_eq!(st.entries[0].last_refresh_ms, Some(1234));
+        drop(st);
+        // url 变更 → last_refresh_ms 清空（30s 补拉新地址语义）
+        app.update_entry("r", None, Some("https://y.test/h".into()), None)
+            .await
+            .unwrap();
+        let st = app.read_state();
+        assert_eq!(st.entries[0].url.as_deref(), Some("https://y.test/h"));
         assert_eq!(
-            app.read_state().entries[0].url.as_deref(),
-            Some("https://y.test/h")
+            st.entries[0].last_refresh_ms, None,
+            "url 变更清 last_refresh_ms"
+        );
+        drop(st);
+        // url 未变（同值）→ last_refresh_ms 保留
+        app.update_entry("r", None, None, Some(120)).await.unwrap();
+        let e0 = &app.read_state().entries[0];
+        assert_eq!(e0.refresh_interval_sec, Some(120));
+    }
+
+    #[tokio::test]
+    async fn t_update_entry_local_rejects_url_fields() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("l", "dev", false, "127.0.0.1 a")]);
+        // local 条目传 url/interval → 拒绝
+        assert!(
+            app.update_entry("l", None, Some("http://x.test".into()), None)
+                .await
+                .unwrap_err()
+                .contains("remote")
+        );
+        // 不存在的条目
+        assert!(
+            app.update_entry("nope", Some("t".into()), None, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn t_add_entry_on_semantics() {
+        // add_entry 的 on 由调用方定：GUI 传 true（新建即生效）、MCP 传 false（契约）
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![]);
+        let on_entry = app
+            .add_entry(
+                "gui".into(),
+                EntryKind::Local,
+                Some("127.0.0.1 gui.local".into()),
+                None,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(on_entry.on);
+        assert!(
+            testutil::read_hosts().contains("127.0.0.1 gui.local"),
+            "on=true 新建即渲染进区块"
+        );
+        let off_entry = app
+            .add_entry(
+                "mcp".into(),
+                EntryKind::Local,
+                Some("127.0.0.1 mcp.local".into()),
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!off_entry.on);
+        assert!(
+            !testutil::read_hosts().contains("127.0.0.1 mcp.local"),
+            "on=false 不渲染（MCP add_entry 契约不变）"
         );
     }
 
@@ -836,89 +907,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn t_soft_delete_state_machine() {
-        // 回收站状态机全链（feature-pack-v0.2.md §2.6）
+    async fn t_delete_hard_delete() {
+        // 物理删除全链（v0.5 移除回收站，ui-style.md §8.7）
         let _g = testutil::io_lock();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let app = app_with(vec![local("a", "dev", false, "127.0.0.1 dev.local")]);
-        app.flip_entry("a").await.unwrap(); // off→on，确认渲染进区块
+        let app = app_with(vec![local("a", "dev", true, "127.0.0.1 dev.local")]);
+        app.apply_now().await; // 初始渲染（on=true 条目进区块）
         assert!(testutil::read_hosts().contains("127.0.0.1 dev.local"));
 
-        // 软删 → hosts 移除、条目保留、trashed_count=1、signature 不含它
-        app.delete_entry("a", false).await.unwrap();
+        // 删除 → hosts 区块移除、条目消失、签名不含它
+        app.delete_entry("a").await.unwrap();
         assert!(
             !testutil::read_hosts().contains("127.0.0.1 dev.local"),
-            "软删后移出区块"
+            "删除后移出区块"
         );
-        assert_eq!(app.read_state().entries.len(), 1, "软删保留条目");
-        assert!(app.read_state().entries[0].deleted_at_ms.is_some());
-        assert_eq!(app.trashed_count(), 1);
-        assert!(app.entries_signature().is_empty(), "签名只算活跃条目");
+        assert!(app.read_state().entries.is_empty(), "物理删除");
+        assert!(app.entries_signature().is_empty());
 
-        // 重复软删 → 幂等成功
-        app.delete_entry("a", false).await.unwrap();
+        // 重复删除 → 「条目不存在」
+        let err = app.delete_entry("a").await.unwrap_err();
+        assert!(err.contains("条目不存在"), "重复删除报错: {err}");
 
-        // restore → 回归渲染区块
-        app.restore_entry("a").await.unwrap();
-        assert!(
-            testutil::read_hosts().contains("127.0.0.1 dev.local"),
-            "恢复后回填"
-        );
-        assert_eq!(app.trashed_count(), 0);
-        assert!(!app.entries_signature().is_empty());
-
-        // 活跃条目直接 purge → Err；restore 活跃条目 → Err
-        assert!(app.delete_entry("a", true).await.is_err());
-        assert!(app.restore_entry("a").await.is_err());
-
-        // 软删 → purge → 物理移除、不触碰 hosts
-        app.delete_entry("a", false).await.unwrap();
-        let before = testutil::read_hosts();
-        app.delete_entry("a", true).await.unwrap();
-        assert!(app.read_state().entries.is_empty(), "purge 物理移除");
-        assert_eq!(
-            testutil::read_hosts(),
-            before,
-            "purge 不改 hosts（不在区块内）"
-        );
         // 不存在的条目
-        assert!(app.delete_entry("nope", false).await.is_err());
+        assert!(app.delete_entry("nope").await.is_err());
     }
 
     #[tokio::test]
-    async fn t_find_active_guards_deleted_entry() {
-        // 按 id 操作类守卫：对已删条目一律显式 Err（feature-pack-v0.2.md §2.6 守卫矩阵）
+    async fn t_import_entries_batch_single_apply() {
+        // 导入批量追加 + 单次 apply（ui-style.md §8.5）
         let _g = testutil::io_lock();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut e = local("a", "dev", false, "127.0.0.1 a.local");
-        e.kind = EntryKind::Remote;
-        e.url = Some("http://x.test/h".to_string());
-        let app = app_with(vec![e]);
-        app.delete_entry("a", false).await.unwrap();
-
-        for (name, r) in [
-            (
-                "toggle",
-                app.toggle_entry("a", true).await.map(|_| ()).unwrap_err(),
-            ),
-            ("flip", app.flip_entry("a").await.map(|_| ()).unwrap_err()),
-            (
-                "set_content",
-                app.set_entry_content("a", "x".into())
-                    .await
-                    .map(|_| ())
-                    .unwrap_err(),
-            ),
-            (
-                "update_remote_settings",
-                app.update_remote_settings("a", "http://y.test".into(), 60)
-                    .await
-                    .map(|_| ())
-                    .unwrap_err(),
-            ),
-        ] {
-            assert!(r.contains("已删除"), "{name} 须拒绝已删条目: {r}");
-        }
+        let app = app_with(vec![]);
+        let batch = vec![
+            local("i1", "imported-1", true, "127.0.0.1 i1.local"),
+            local("i2", "imported-2", false, "127.0.0.1 i2.local"),
+        ];
+        app.import_entries(batch).await.unwrap();
+        let hosts = testutil::read_hosts();
+        assert!(hosts.contains("127.0.0.1 i1.local"), "on=true 条目入区块");
+        assert!(!hosts.contains("127.0.0.1 i2.local"));
+        assert_eq!(app.read_state().entries.len(), 2);
+        // 空批次 → 显式错误
+        assert!(app.import_entries(vec![]).await.is_err());
+        // 不存在的条目操作依旧
+        assert!(app.flip_entry("nope").await.is_err());
     }
 
     #[tokio::test]

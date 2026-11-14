@@ -1,6 +1,9 @@
-//! 视觉主题（ui-style.md 是唯一设计依据）：
+//! 视觉主题（ui-style.md §8 是唯一设计依据，v0.5 Fluent 2 / Windows 11 定稿）：
 //! - 深浅两套完整 Style（增量构造，保住 0.37 新增槽位如 ImeComposition）
-//! - Inter 字体安装（add_font，禁止 set_fonts——整体替换会抹掉图标字体）
+//! - 系统字体运行时加载：Segoe UI（正文/标题）+ Segoe MDL2 Assets（图标），
+//!   打包 Inter 仅作缺失兜底；**只用 add_font**（禁止 set_fonts 整体替换）
+//! - MDL2 图标码位常量（E700+；图标字符一律 Proportional 族渲染——ui-bold 命名族
+//!   不含图标字体，见 §8.1）
 //! - palette 手绘位取色（每帧经 `palette(ctx.theme())` 取，禁止缓存 Theme）
 //!
 //! state 层只存 `ThemePref` 偏好；egui 副作用全部在本模块与 ui.rs logic()。
@@ -9,16 +12,65 @@ use egui::{
     Context, CornerRadius, FontData, FontFamily, FontId, FontInsert, FontPriority,
     InsertFontFamily, Style, TextStyle, Theme, Ui, Vec2, Visuals, WidgetText, style::Selection,
 };
-use log::info;
+use log::{info, warn};
 use std::sync::OnceLock;
 
-// -- 设计 token（ui-style.md §2，实现验收标准）-------------------------------
+// ---------------------------------------------------------------------------
+// MDL2 图标码位（ui-style.md §8.1；依据 Microsoft Learn MDL2 字形表 + 本机 cmap
+// 实测。仅保留有消费位的条目）
+// ---------------------------------------------------------------------------
+
+/// 图标常量（`char`）。渲染走 Proportional 族（`RichText` 默认），经字体链命中
+/// segmdl2.ttf；图标**不得**放进 Heading 等命名字体族文本
+pub mod icon {
+    /// 设置齿轮
+    pub const SETTINGS: char = '\u{E713}';
+    /// 新增 +
+    pub const ADD: char = '\u{E710}';
+    /// 删除
+    pub const DELETE: char = '\u{E74D}';
+    /// 刷新
+    pub const REFRESH: char = '\u{E72C}';
+    /// 搜索放大镜
+    pub const SEARCH: char = '\u{E721}';
+    /// 下载/导出
+    pub const DOWNLOAD: char = '\u{E896}';
+    /// 导入
+    pub const IMPORT: char = '\u{E8B5}';
+    /// globe（remote 条目）
+    pub const GLOBE: char = '\u{E774}';
+    /// 页（local 条目）
+    pub const PAGE: char = '\u{E7C3}';
+    /// 显示器（系统 hosts）
+    pub const MONITOR: char = '\u{E7F4}';
+    /// 编辑铅笔（✏ 配置）
+    pub const EDIT: char = '\u{E70F}';
+    /// 关闭 ✕（弹窗）
+    pub const CLOSE: char = '\u{E711}';
+    /// 亮度 ☀（主题快切，深色时显示）
+    pub const BRIGHTNESS: char = '\u{E706}';
+    /// 月亮 🌙（主题快切，浅色时显示；2026-11-15 复核纠错：E971 是 ChevronUpMed）
+    pub const MOON: char = '\u{E708}';
+    /// Win11 标题栏最小化
+    pub const CAPTION_MIN: char = '\u{E921}';
+    /// Win11 标题栏最大化
+    pub const CAPTION_MAX: char = '\u{E922}';
+    /// Win11 标题栏还原
+    pub const CAPTION_RESTORE: char = '\u{E923}';
+    /// Win11 标题栏关闭
+    pub const CAPTION_CLOSE: char = '\u{E8BB}';
+}
+
+// ---------------------------------------------------------------------------
+// 设计 token（ui-style.md §2 + §8 覆盖：accent 系列/选中样式/danger.press）
+// ---------------------------------------------------------------------------
 
 pub struct Palette {
     pub window_bg: Color32,
     pub panel_bg: Color32,
     pub input_bg: Color32,
     pub hover_bg: Color32,
+    /// Win11 ListView 选中底（accent 淡底，§8.2；随 accent 派生的定值）
     pub selected_bg: Color32,
     pub border_default: Color32,
     pub border_focus: Color32,
@@ -27,14 +79,21 @@ pub struct Palette {
     pub text_secondary: Color32,
     /// 占位/空态等弱化手绘文字（egui 禁用态走 disabled_alpha，无独立槽位）
     pub text_muted: Color32,
+    /// Win11 系统强调蓝（深色 #0078D4 / 浅色 #005FB8，§8.1）
     pub accent: Color32,
     /// accent 底上的反白文字（primary_button 用）
     pub accent_fg: Color32,
     pub success: Color32,
     pub warning: Color32,
     pub danger: Color32,
+    /// 标题栏 ✕ hover 红（Win11 close，深浅同值 #c42b1c，§8.3）
+    pub danger_press: Color32,
     pub faint_bg: Color32,
     pub code_bg: Color32,
+    /// hosts 语法高亮：注释行
+    pub syntax_comment: Color32,
+    /// hosts 语法高亮：IP token
+    pub syntax_ip: Color32,
 }
 
 use egui::Color32;
@@ -42,48 +101,56 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// 深色主题（默认）：Linear/Raycast 式近黑深灰 + 蓝 accent + Primer 状态色
+/// 深色主题（默认）：Win11 深色分层 + 系统强调蓝
 pub const DARK: Palette = Palette {
     window_bg: rgb(0x17, 0x18, 0x1A),
     panel_bg: rgb(0x1D, 0x1F, 0x22),
     input_bg: rgb(0x13, 0x14, 0x16),
     hover_bg: rgb(0x26, 0x28, 0x2C),
-    selected_bg: rgb(0x2B, 0x2E, 0x33),
+    // accent #0078D4 以 ~30% 叠加在 panel_bg 上的近似值（Win11 ListView 淡底）
+    selected_bg: rgb(0x1B, 0x33, 0x45),
     border_default: rgb(0x2C, 0x2F, 0x33),
     border_focus: rgb(0x3A, 0x3D, 0x42),
     border_strong: rgb(0x3A, 0x3D, 0x42),
     text_primary: rgb(0xE8, 0xEA, 0xED),
     text_secondary: rgb(0x9A, 0xA0, 0xA6),
     text_muted: rgb(0x5F, 0x63, 0x68),
-    accent: rgb(0x4C, 0x8D, 0xFF),
+    accent: rgb(0x00, 0x78, 0xD4),
     accent_fg: rgb(0xFF, 0xFF, 0xFF),
     success: rgb(0x3F, 0xB9, 0x50),
     warning: rgb(0xD2, 0x99, 0x22),
     danger: rgb(0xF8, 0x51, 0x49),
+    danger_press: rgb(0xC4, 0x2B, 0x1C),
     faint_bg: rgb(0x1A, 0x1C, 0x1F),
     code_bg: rgb(0x1A, 0x1C, 0x1F),
+    syntax_comment: rgb(0x6A, 0x99, 0x55),
+    syntax_ip: rgb(0x61, 0xAF, 0xEF),
 };
 
-/// 浅色主题：Notion/Linear light 式白面板 + 浅灰窗底 + Primer light 状态色
+/// 浅色主题：Win11 浅色分层 + 浅色强调蓝 #005FB8
 pub const LIGHT: Palette = Palette {
     window_bg: rgb(0xF6, 0xF7, 0xF8),
     panel_bg: rgb(0xFF, 0xFF, 0xFF),
     input_bg: rgb(0xFF, 0xFF, 0xFF),
     hover_bg: rgb(0xEC, 0xEE, 0xF0),
-    selected_bg: rgb(0xE8, 0xF0, 0xFE),
+    // accent #005FB8 以 ~14% 叠加在白面板上的近似值
+    selected_bg: rgb(0xDD, 0xEB, 0xF8),
     border_default: rgb(0xE1, 0xE3, 0xE6),
     border_focus: rgb(0xC9, 0xCD, 0xD3),
     border_strong: rgb(0xD0, 0xD3, 0xD8),
     text_primary: rgb(0x24, 0x29, 0x2F),
     text_secondary: rgb(0x57, 0x60, 0x6A),
     text_muted: rgb(0x6E, 0x77, 0x81),
-    accent: rgb(0x09, 0x69, 0xDA),
+    accent: rgb(0x00, 0x5F, 0xB8),
     accent_fg: rgb(0xFF, 0xFF, 0xFF),
     success: rgb(0x1A, 0x7F, 0x37),
     warning: rgb(0x9A, 0x67, 0x00),
     danger: rgb(0xCF, 0x22, 0x2E),
+    danger_press: rgb(0xC4, 0x2B, 0x1C),
     faint_bg: rgb(0xF0, 0xF1, 0xF3),
     code_bg: rgb(0xF0, 0xF1, 0xF3),
+    syntax_comment: rgb(0x3C, 0x80, 0x51),
+    syntax_ip: rgb(0x09, 0x69, 0xDA),
 };
 
 /// 手绘位取色唯一入口：**每帧传 `ctx.theme()`**（system 模式下 OS 深浅切换时
@@ -95,43 +162,96 @@ pub fn palette(theme: Theme) -> &'static Palette {
     }
 }
 
-// -- 字体（ui-style.md §3）--------------------------------------------------
+// ---------------------------------------------------------------------------
+// 字体（ui-style.md §3 + §8.1：系统 Segoe/MDL2 运行时加载，Inter 打包兜底）
+// ---------------------------------------------------------------------------
 
 const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
 
-/// Inter 两字重（OFL 许可；仅 include_bytes，单 exe 内嵌）。
-/// **只用 `add_font`**：按名幂等追加；`set_fonts` 是整体替换语义，会抹掉已装
-/// 字体（含图标字体）——评审 P1-5。中文继续走 eframe system_fonts 的
-/// DirectWrite 系统兜底（`system_font_fallback` 默认 true，不动）。
+/// Heading 命名字体族名（segoeuib.ttf → 文件缺失回落 Inter-SemiBold，族名不变，
+/// ui-style.md §3 v0.5 注）
+const BOLD_FAMILY: &str = "ui-bold";
+
+fn read_system_font(name: &str) -> Option<Vec<u8>> {
+    let path = std::path::PathBuf::from(r"C:\Windows\Fonts").join(name);
+    match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            warn!("系统字体 {} 读取失败（{}）：回落打包 Inter", name, e);
+            None
+        }
+    }
+}
+
+/// 字体安装（顺序钉死，评审 P2-2）：
+/// 1. 正文：segoeui.ttf → Proportional Highest（缺失 → Inter-Regular 同槽）
+/// 2. 标题：segoeuib.ttf → 命名族 `ui-bold` Highest（缺失 → Inter-SemiBold）
+/// 3. 图标：segmdl2.ttf → Proportional **Lowest**（追加链尾——Inter 与 egui 内置
+///    兜底字体在 E700–E8FF 区间均 0 字形（本机 cmap 实测），MDL2 仍是图标码位
+///    第一命中；Inter 含 E145（Material 码位，v0.4 事故根因）但不在该区间）
+///
+/// **只用 `add_font`**：按名幂等追加；`set_fonts` 是整体替换语义，会抹掉已装字体
+/// ——评审 P1-5。中文继续走 eframe system_fonts 的系统兜底（默认开启）。
 pub fn install_fonts(ctx: &Context) {
     static DONE: OnceLock<()> = OnceLock::new();
     if DONE.set(()).is_err() {
         return;
     }
-    // 正文/按钮等拉丁与数字：Proportional 最高优先（压过默认 Ubuntu-Light）
+    let (body, bold) = match (
+        read_system_font("segoeui.ttf"),
+        read_system_font("segoeuib.ttf"),
+    ) {
+        (Some(b), Some(bold)) => (b, bold),
+        (b, bold) => {
+            warn!(
+                "Segoe UI 系统字体不全（body={} bold={}），回落打包 Inter",
+                b.is_some(),
+                bold.is_some()
+            );
+            (INTER_REGULAR.to_vec(), INTER_SEMIBOLD.to_vec())
+        }
+    };
     ctx.add_font(FontInsert::new(
-        "inter",
-        FontData::from_static(INTER_REGULAR),
+        "ui-body",
+        FontData::from_owned(body),
         vec![InsertFontFamily {
             family: FontFamily::Proportional,
             priority: FontPriority::Highest,
         }],
     ));
-    // 页头 semibold：独立命名字体族，由 text_styles 的 Heading 槽引用；
-    // 缺字形（中文）经 epaint 跨族 fallback → 系统字体
     ctx.add_font(FontInsert::new(
-        "inter-semibold",
-        FontData::from_static(INTER_SEMIBOLD),
+        "ui-bold",
+        FontData::from_owned(bold),
         vec![InsertFontFamily {
-            family: FontFamily::Name("inter-semibold".into()),
+            family: FontFamily::Name(BOLD_FAMILY.into()),
             priority: FontPriority::Highest,
         }],
     ));
-    info!("字体安装完成：Inter Regular/SemiBold（拉丁），中文走系统兜底");
+    // 图标字体：Proportional 链尾（Lowest = push）；缺失 → 图标位退化文字按钮
+    // （ui-style.md §8.1 降级方案，§8.8 验收项改名 segmdl2.ttf 验证）
+    match read_system_font("segmdl2.ttf") {
+        Some(icons) => {
+            ctx.add_font(FontInsert::new(
+                "mdl2-icons",
+                FontData::from_owned(icons),
+                vec![InsertFontFamily {
+                    family: FontFamily::Proportional,
+                    priority: FontPriority::Lowest,
+                }],
+            ));
+            info!("字体安装完成：Segoe UI（正文/ui-bold）+ MDL2 图标（Proportional 链尾）");
+        }
+        None => {
+            warn!("segmdl2.ttf 缺失：图标将显示为 tofu，按钮位建议文字降级（§8.1）");
+            info!("字体安装完成：Segoe UI（正文/ui-bold），图标字体缺失");
+        }
+    }
 }
 
-// -- 双 Style 构造（ui-style.md §2/§5）---------------------------------------
+// ---------------------------------------------------------------------------
+// 双 Style 构造（ui-style.md §2/§5）
+// ---------------------------------------------------------------------------
 
 /// 深浅各一份完整 Style（增量构造：基于 `Style::default()` + 对应基线 `Visuals`，
 /// **禁止白手 new**——保住 0.37 新增槽位 ImeComposition/text_edit_bg_color/
@@ -168,8 +288,7 @@ fn build_style(theme: Theme) -> Style {
     // 非交互区：正文文字 + 分隔线/缩进线（bg_stroke）
     w.noninteractive.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
     w.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.border_strong);
-    // inactive：按钮/列表行静置态（弱底色 + 默认描边 + 中性文字——勾选标记同槽，
-    // 决策：不为 accent 勾染 fg_stroke，ui-style.md §2.1）
+    // inactive：按钮/列表行静置态
     w.inactive.weak_bg_fill = p.panel_bg;
     w.inactive.bg_fill = p.panel_bg;
     w.inactive.bg_stroke = egui::Stroke::new(1.0, p.border_default);
@@ -194,10 +313,11 @@ fn build_style(theme: Theme) -> Style {
     style.spacing.interact_size.y = 28.0;
 
     // 字阶（FontId.size = 逻辑像素，无 CSS pt 换算——评审 P1-1；ui-style.md §2.3）
+    // Heading 用 ui-bold 命名族（Segoe Bold → Inter-SemiBold 回落）
     style.text_styles = [
         (
             TextStyle::Heading,
-            FontId::new(16.0, FontFamily::Name("inter-semibold".into())),
+            FontId::new(16.0, FontFamily::Name(BOLD_FAMILY.into())),
         ),
         (TextStyle::Body, FontId::proportional(14.0)),
         (TextStyle::Button, FontId::proportional(14.0)),
@@ -232,10 +352,143 @@ pub fn primary_button(ui: &Ui, text: impl Into<WidgetText>) -> egui::Button<'sta
         .min_size(Vec2::ZERO)
 }
 
+/// MDL2 图标 → RichText（Proportional 族；§8.1 图标一律经此构造，禁止放进
+/// 命名字体族文本）
+pub fn icon_text(code: char, size: f32) -> egui::RichText {
+    egui::RichText::new(code.to_string())
+        .size(size)
+        .family(FontFamily::Proportional)
+}
+
+// -- Fluent 2 控件（ui-style.md §8.2）-----------------------------------------
+
+/// Fluent ToggleSwitch（§8.2 用户拍板规格）：40×20 胶囊 + 12px 圆钮，
+/// 0.12s 滑动动画；on = accent（蓝）、off = 灰。
+/// 点击翻转（返回后的 Response 已 consumed 点击），widget_info 标注状态
+pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let size = Vec2::new(40.0, 20.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let ctx = ui.ctx().clone();
+    let p = palette(ctx.theme());
+    // 滑动动画：0 → 1（off → on）
+    let t = ctx.animate_value_with_time(resp.id, if *on { 1.0 } else { 0.0 }, 0.12);
+    let bg = mix(p.border_focus, p.accent, t);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(size.y as u8 / 2), bg);
+    let knob_r = 6.0; // 12px 直径
+    let knob_x = egui::lerp(
+        (rect.left() + 4.0 + knob_r)..=(rect.right() - 4.0 - knob_r),
+        t,
+    );
+    painter.circle_filled(egui::pos2(knob_x, rect.center().y), knob_r, p.accent_fg);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::CheckBox,
+            ui.is_enabled(),
+            *on,
+            if *on { "开启" } else { "关闭" },
+        )
+    });
+    resp
+}
+
+/// 两色线性插值（Color32 无内建 mix，手写 u8 插值）
+const fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let lr = a.r() as f32 + (b.r() as f32 - a.r() as f32) * t;
+    let lg = a.g() as f32 + (b.g() as f32 - a.g() as f32) * t;
+    let lb = a.b() as f32 + (b.b() as f32 - a.b() as f32) * t;
+    Color32::from_rgb(lr as u8, lg as u8, lb as u8)
+}
+
+/// hosts 行语法高亮（ui-style.md §7.2 纯函数，可单测；只读视图仍用）：
+/// - `RUST_SWITCHHOSTS_CONTENT` 标记行 → accent 加粗
+/// - `#` 开头整行注释色
+/// - 非注释行：首 token 为 IP → syntax_ip，其余主机名 text_primary
+pub fn hosts_line_job(line: &str, p: &Palette) -> egui::text::LayoutJob {
+    use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat, TextWrapping};
+    let mono = FontId::monospace(13.0);
+    let base = TextFormat::simple(mono.clone(), p.text_primary);
+    let mut job = LayoutJob {
+        text: String::new(),
+        sections: Vec::new(),
+        wrap: TextWrapping::no_max_width(),
+        break_on_newline: false,
+        ..Default::default()
+    };
+    let push = |job: &mut LayoutJob, s: &str, color: Color32| {
+        let start = job.text.len();
+        job.text.push_str(s);
+        let mut fmt = base.clone();
+        fmt.color = color;
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: ByteIndex(start)..ByteIndex(job.text.len()),
+            format: fmt,
+        });
+    };
+    let trimmed = line.trim_start();
+    let is_marker = trimmed.starts_with('#')
+        && (trimmed.contains("RUST_SWITCHHOSTS_CONTENT_START")
+            || trimmed.contains("RUST_SWITCHHOSTS_CONTENT_END"));
+    if is_marker {
+        push(&mut job, line, p.accent);
+    } else if trimmed.starts_with('#') || trimmed.trim().is_empty() {
+        push(&mut job, line, p.syntax_comment);
+    } else {
+        // 非注释：首 token 为合法 IP → 高亮，其余 → 正文色
+        let first = line.split_whitespace().next().unwrap_or("");
+        let is_ip = first.parse::<std::net::IpAddr>().is_ok();
+        if is_ip {
+            let ip_len = first.len().min(line.len());
+            push(&mut job, &line[..ip_len], p.syntax_ip);
+            push(&mut job, &line[ip_len..], p.text_primary);
+        } else {
+            push(&mut job, line, p.text_primary);
+        }
+    }
+    job
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::TextStyle;
+
+    #[test]
+    fn t_hosts_line_job_highlight() {
+        // ui-style.md §7.2：标记行 accent / 注释行 comment / IP 行双色 / 普通行正文
+        let p = &DARK;
+        let marker = hosts_line_job("# --- RUST_SWITCHHOSTS_CONTENT_START ---", p);
+        assert_eq!(marker.sections.len(), 1);
+        assert_eq!(marker.sections[0].format.color, p.accent);
+
+        let comment = hosts_line_job("# GitHub520 Host Start", p);
+        assert_eq!(comment.sections.len(), 1);
+        assert_eq!(comment.sections[0].format.color, p.syntax_comment);
+
+        let blank = hosts_line_job("   ", p);
+        assert_eq!(blank.sections[0].format.color, p.syntax_comment);
+
+        let ip_line = hosts_line_job("127.0.0.1 localhost # 备注", p);
+        assert_eq!(ip_line.sections.len(), 2, "IP + 剩余两段");
+        assert_eq!(ip_line.sections[0].format.color, p.syntax_ip);
+        assert_eq!(
+            &ip_line.text[..ip_line.sections[0].byte_range.end.0],
+            "127.0.0.1"
+        );
+        assert_eq!(ip_line.sections[1].format.color, p.text_primary);
+
+        let ipv6 = hosts_line_job("::1 localhost", p);
+        assert_eq!(ipv6.sections[0].format.color, p.syntax_ip, "IPv6 同样高亮");
+
+        let no_ip = hosts_line_job("not-an-ip foo", p);
+        assert_eq!(no_ip.sections.len(), 1);
+        assert_eq!(no_ip.sections[0].format.color, p.text_primary);
+    }
 
     #[test]
     fn t_build_style_key_mappings() {
@@ -273,17 +526,29 @@ mod tests {
         assert_eq!(d.text_styles[&TextStyle::Heading].size, 16.0);
         assert_eq!(
             d.text_styles[&TextStyle::Heading].family,
-            FontFamily::Name("inter-semibold".into())
+            FontFamily::Name("ui-bold".into()),
+            "v0.5 Heading 族 = ui-bold（Segoe Bold → Inter 兜底）"
         );
         assert_eq!(d.text_styles[&TextStyle::Body].size, 14.0);
         assert_eq!(d.text_styles[&TextStyle::Button].size, 14.0);
         assert_eq!(d.text_styles[&TextStyle::Small].size, 12.0);
         assert_eq!(d.text_styles[&TextStyle::Monospace].size, 13.0);
-        // 浅色对称抽查
+        // 浅色对称抽查（accent #005FB8，ui-style.md §8.1）
         let l = build_style(Theme::Light);
         assert_eq!(l.visuals.extreme_bg_color, LIGHT.input_bg);
         assert_eq!(l.visuals.panel_fill, LIGHT.panel_bg);
         assert_eq!(l.visuals.selection.stroke.color, LIGHT.accent);
         assert_eq!(l.visuals.widgets.hovered.weak_bg_fill, LIGHT.hover_bg);
+    }
+
+    #[test]
+    fn t_fluent_tokens() {
+        // ui-style.md §8：accent 深浅两值、danger.press 深浅同值、选中底随主题派生
+        assert_eq!(DARK.accent, rgb(0x00, 0x78, 0xD4), "深色 accent #0078D4");
+        assert_eq!(LIGHT.accent, rgb(0x00, 0x5F, 0xB8), "浅色 accent #005FB8");
+        assert_eq!(DARK.danger_press, rgb(0xC4, 0x2B, 0x1C), "Win11 close 红");
+        assert_eq!(LIGHT.danger_press, DARK.danger_press, "深浅同值");
+        assert_ne!(DARK.selected_bg, DARK.panel_bg, "选中底与面板底可区分");
+        assert_ne!(LIGHT.selected_bg, LIGHT.panel_bg);
     }
 }

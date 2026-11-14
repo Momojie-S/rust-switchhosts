@@ -52,7 +52,7 @@ impl Tray {
         let st = app.read_state();
         let mut id_map = std::collections::HashMap::new();
         let mut items = Vec::new();
-        for e in st.entries.iter().filter(|e| e.active()) {
+        for e in st.entries.iter() {
             let menu_id = MenuId::new(format!("entry:{}", e.id));
             let label = match e.kind {
                 crate::state::EntryKind::Remote => format!("🌐 {}", e.title),

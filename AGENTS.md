@@ -36,7 +36,7 @@ rust-switchhosts/
 │   ├── remote.rs       # remote 条目拉取与定时刷新
 │   ├── mcp.rs          # axum JSON-RPC /mcp + 工具实现 + 生命周期 supervisor
 │   ├── tray.rs         # 托盘图标与菜单
-│   ├── theme.rs        # 深浅双 Style + 设计 token + Inter/图标字体安装 + palette
+│   ├── theme.rs        # 深浅双 Style + 设计 token + 系统 Segoe/MDL2 加载（Inter 兜底）+ palette
 │   ├── ui.rs           # eframe 主窗口
 │   ├── win.rs          # Windows 杂项（单实例 mutex、schtasks 自启等）
 │   └── testutil.rs     # 测试专用环境（cfg(test)，重定向 config/hosts 路径）
