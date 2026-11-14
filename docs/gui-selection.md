@@ -71,7 +71,10 @@
 3. **TextEdit 规模预期**：#3086 修复后几十 KB 级正文可用；remote 预览只读，风险更低；若实测卡顿再引入 `egui_code_editor`（行号），不预先引入
 4. **DPI**：egui-winit 自动同步缩放；跨不同缩放比例的多显示器拖拽有 open bug #7648，单显示器场景无碍，不投入
 5. **tray-icon Windows 已知问题均为体验级**（tooltip 不可隐藏、菜单不随暗色模式、菜单可能弹到任务栏后、点击事件重复 #292），无阻塞级；#292 实现时留意事件去重
-6. **渲染后端必须显式选 glow**（2026-11-14 实现期修正）：eframe 默认 features 含 wgpu，会拖入 naga 着色器编译器等整条 GPU 栈——本项目首版 release 构建实测 **19MB**。已改为 `default-features = false` + `glow`（保留 default_fonts/system_fonts/accesskit/clipboard/links/web_screen_reader，Linux 的 wayland/x11 一并裁掉）；仅启用 glow 时 `Renderer::default()` 即 Glow，代码无需改动。§3 表中「glow 约 6-10MB」的预估对应此配置
+6. **渲染后端选型（2026-11-14 两轮决策，最终 wgpu）**：
+   - 首版用了 eframe 默认 features（wgpu 后端），release 实测 19MB；为对照 §3「glow 约 6-10MB」预估改为 `default-features = false` + `glow`，实测 12.7MB
+   - **复核后改回 wgpu 并定稿**：两个后端渲染同一套 egui tessellation/shader 管线，画质像素级等价，「效果」不是选型维度；真正的差异是故障兜底——Windows RDP 会话下 OpenGL context 创建失败致 glow **启动即崩**（egui #2573），wgpu 自动走 WARP 软渲染可用，且 eframe 无自动回退。本机为远程使用场景（ToDesk + RDP 侦听），健壮性优先；体积代价（19MB vs 12.7MB）经确认可接受
+   - 配置：`default-features = false` + `wgpu`（保留 default_fonts/system_fonts/accesskit/clipboard/links/web_screen_reader，Linux 的 wayland/x11 裁掉）；启用多个渲染 feature 时需在 `NativeOptions.renderer` 显式指定 Wgpu（`Renderer::default()` 优先 Glow）
 
 ## 7. 残余风险与验证点（进入实现清单）
 
@@ -80,7 +83,7 @@
 | 1 | 托盘隐藏态实际 CPU/GPU 占用 | 实现后任务管理器/资源监视器实测，目标 ≈0% |
 | 2 | GitHub520 规模（~1400 行）正文在 TextEdit 中编辑手感 | 以真实缓存正文做手测 |
 | 3 | 隐藏→唤起→再隐藏循环可靠性（#5229 修复较新） | 托盘菜单反复切换 20 次 |
-| 4 | release 体积（glow + strip + LTO） | ~~预期 6-10MB~~ **2026-11-14 实测 ≈ 12.7MB**（12,736,512 字节）。高于预估的原因：该社区数据出自 egui 0.21 时代，无 `system_fonts`（fontique 系统字体栈）与 `accesskit`（无障碍树）；二者本项目的中文渲染与读屏支持都必需，不为压缩体积裁掉。作为参照，Electron 版 SwitchHosts 安装体积 100MB+ |
+| 4 | release 体积 | ~~预期 6-10MB（glow 社区数据，egui 0.21 时代、无 system_fonts/accesskit）~~ **定稿 wgpu 后端实测 ≈ 19MB**：含 naga 着色器编译器与整条 GPU 抽象栈，换来 RDP/异常环境兜底（§6-6）；体积代价经确认接受。参照：Electron 版 SwitchHosts 安装体积 100MB+ |
 
 ## 8. 主要数据来源
 

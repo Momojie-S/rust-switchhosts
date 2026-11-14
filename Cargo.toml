@@ -13,11 +13,13 @@ default = ["elevated"]
 elevated = []
 
 [dependencies]
-# glow 后端（gui-selection.md §3/§7-4 定稿）：默认 features 带 wgpu（naga 着色器
-# 编译器入库，release 实测 19MB），换成 glow 后单 exe 显著变小。
+# wgpu 后端定稿（gui-selection.md §6-6）：画质与 glow 像素级等价，选它是为了
+# 健壮性——RDP 会话下 glow 的 OpenGL context 创建失败会启动即崩（egui #2573），
+# wgpu 自动走 WARP 软渲染兜底；本机为远程使用场景（ToDesk + RDP），体积代价
+# （19MB vs 12.7MB）确认接受。只启用 wgpu 不并开 glow，Renderer::default() 即 Wgpu。
 # 仅 Windows 目标，Linux 的 wayland/x11 feature 一并裁掉。
 eframe = { version = "0.37", default-features = false, features = [
-    "glow",
+    "wgpu",
     "default_fonts",
     "system_fonts",
     "accesskit",
