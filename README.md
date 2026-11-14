@@ -9,7 +9,7 @@ SwitchHosts 的 Rust 重写版：hosts 条目管理（egui 主窗口 + 系统托
 - **系统 hosts 写入**：只替换/追加 `RUST_SWITCHHOSTS_CONTENT` 标记区块，区块外内容逐字保留；自动迁移剥离旧 SwitchHosts 遗留区块；apply 报告统计可疑行（提示性）
 - **安全写入**：每次写盘前滚动备份 `hosts.bak` + 首次固定 `hosts.bak-first`；临时文件 + rename 原子替换；`ipconfig /flushdns` 可在设置中关闭；可选 apply 后置命令（如重启其他服务）
 - **系统托盘**：条目快捷开关、刷新全部、打开窗口、退出；关窗驻留托盘；**全局热键 Alt+Shift+S** 唤起/隐藏主窗口
-- **界面**：字号缩放（0.8–2.0，×系统 DPI）；导出条目归档 JSON / 合并结果全文
+- **界面**：现代深色主题为默认（Linear/Raycast 式分层 + 蓝 accent + Material 图标 + Inter 字体），浅色/跟随系统三选热切换；字号缩放（0.8–2.0，×系统 DPI）；导出条目归档 JSON / 合并结果全文
 - **MCP server**：HTTP JSON-RPC（Streamable HTTP 无状态模式），默认 `127.0.0.1:17877`，可在设置中启停与改端口（热重启）；12 个工具（含 `restore_entry`、`resolve_hostnames` DNS 验证）
 - **开机自启**：schtasks 实现，设置中开关
 

@@ -62,6 +62,17 @@ impl Entry {
     }
 }
 
+/// UI 主题偏好（ui-style.md §5）。深色为默认——旧 config.json 无此字段时走
+/// serde default；state 层只存数据，egui 副作用由 ui.rs logic() 应用（与热键同模式）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePref {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     pub mcp_enabled: bool,
@@ -77,6 +88,9 @@ pub struct Settings {
     /// apply 成功后的后置命令（cmd /C 执行，后台不阻塞；feature-pack-v0.2.md §2.4）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_apply_cmd: Option<String>,
+    /// UI 主题：dark（默认）/ light / system 跟随系统（ui-style.md §5）
+    #[serde(default)]
+    pub theme: ThemePref,
 }
 
 fn default_font_scale() -> f32 {
@@ -96,6 +110,7 @@ impl Default for Settings {
             ui_font_scale: 1.0,
             hotkey_enabled: true,
             post_apply_cmd: None,
+            theme: ThemePref::Dark,
         }
     }
 }
@@ -639,6 +654,11 @@ impl App {
                 st.settings.post_apply_cmd = new_settings.post_apply_cmd.clone();
                 changed = true;
             }
+            // theme：state 层只存偏好，egui 应用在 ui.rs logic()（ui-style.md §5）
+            if old.theme != new_settings.theme {
+                st.settings.theme = new_settings.theme;
+                changed = true;
+            }
             (changed, autostart_enabled_changed)
         };
         if !changed {
@@ -909,6 +929,7 @@ mod tests {
             ui_font_scale: 9.9,
             post_apply_cmd: Some("echo hi".into()),
             hotkey_enabled: false,
+            theme: ThemePref::System,
             ..Default::default()
         };
         app.update_settings(s).await.unwrap();
@@ -916,8 +937,34 @@ mod tests {
         assert_eq!(got.ui_font_scale, 2.0, "越界 scale clamp 到上限");
         assert!(!got.hotkey_enabled);
         assert_eq!(got.post_apply_cmd.as_deref(), Some("echo hi"));
+        assert_eq!(got.theme, ThemePref::System);
         // 未变化 → 不持久化副作用（patch 语义对新字段同样生效）
         let before = got.clone();
         app.update_settings(before).await.unwrap();
+        assert_eq!(app.read_state().settings.theme, ThemePref::System);
+    }
+
+    #[test]
+    fn t_theme_pref_serde_compat() {
+        // 旧 config.json 无 theme 字段 → serde default = Dark；新字段序列化为小写字符串
+        let s: Settings = serde_json::from_str(
+            r#"{"mcp_enabled":true,"mcp_port":17877,"flush_dns_after_apply":true,"autostart":false}"#,
+        )
+        .unwrap();
+        assert_eq!(s.theme, ThemePref::Dark);
+        assert_eq!(
+            serde_json::to_string(&ThemePref::System).unwrap(),
+            "\"system\""
+        );
+        // 各合法值解析 + 非法值显式报错（评审 P2-3）
+        assert_eq!(
+            serde_json::from_str::<ThemePref>("\"light\"").unwrap(),
+            ThemePref::Light
+        );
+        assert_eq!(
+            serde_json::from_str::<ThemePref>("\"system\"").unwrap(),
+            ThemePref::System
+        );
+        assert!(serde_json::from_str::<ThemePref>("\"blue\"").is_err());
     }
 }

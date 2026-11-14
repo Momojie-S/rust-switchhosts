@@ -6,12 +6,15 @@
 //! - `ui()`：仅在需要重绘时调用，收根 `Ui`；Panel/CentralPanel/Window 都挂在其上
 //!
 //! 交互要点（调研 gui-selection.md §6）：隐藏/唤起只用 `ViewportCommand::Visible`+`Focus`。
-//! 并发要点（评审）：开关走 `flip_entry`（state 写锁内原子取反）；设置改动本地 pending
-//! 防抖 500ms 合并提交；所有业务失败进 `last_error` 通道在状态栏显式展示（AGENTS §4.4）。
+//! 并发要点（评审）：条目开关统一走 `flip_entry`（state 写锁内原子取反，托盘与列表行
+//! 同语义——评审 P2-6）；设置改动本地 pending 防抖 500ms 合并提交；所有业务失败进
+//! `last_error` 通道在状态栏显式展示（AGENTS §4.4）。
 
-use crate::state::{App, Entry, EntryKind};
+use crate::state::{App, Entry, EntryKind, ThemePref};
+use crate::theme;
 use crate::tray::{Tray, TrayAction};
-use egui::{Color32, Context, ViewportCommand};
+use egui::{Context, ViewportCommand};
+use egui_material_icons::icons as mi;
 use log::error;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -77,6 +80,8 @@ pub struct UiApp {
     /// 回收站「彻底删除」确认（持有条目 id）
     purge_confirm: Option<String>,
     show_export: bool,
+    /// 已应用到 egui 的主题偏好（logic() 与 settings.theme 比较做热切换）
+    applied_theme: ThemePref,
 }
 
 #[derive(Default)]
@@ -88,8 +93,29 @@ struct AddDraft {
     content: String,
 }
 
+/// ThemePref → egui 偏好（state 层无 egui 类型依赖）
+fn to_theme_preference(p: ThemePref) -> egui::ThemePreference {
+    match p {
+        ThemePref::Dark => egui::ThemePreference::Dark,
+        ThemePref::Light => egui::ThemePreference::Light,
+        ThemePref::System => egui::ThemePreference::System,
+    }
+}
+
 impl UiApp {
-    pub fn new(app: App, hotkey_flag: Arc<std::sync::atomic::AtomicBool>) -> anyhow::Result<Self> {
+    pub fn new(
+        app: App,
+        hotkey_flag: Arc<std::sync::atomic::AtomicBool>,
+        ctx: &Context,
+    ) -> anyhow::Result<Self> {
+        // 主题安装（ui-style.md §5，setup 阶段完成避免首帧闪烁）：
+        // Inter 字体 → 图标字体 → 深浅双 Style → 按 settings 偏好生效
+        theme::install_fonts(ctx);
+        egui_material_icons::initialize(ctx);
+        theme::install_styles(ctx);
+        let applied_theme = app.read_state().settings.theme;
+        theme::apply_preference(ctx, to_theme_preference(applied_theme));
+
         let tray = Tray::new()?;
         let id_map = tray.rebuild_menu(&app);
         let signature = app.entries_signature();
@@ -126,6 +152,7 @@ impl UiApp {
             show_trashcan: false,
             purge_confirm: None,
             show_export: false,
+            applied_theme,
         })
     }
 
@@ -217,13 +244,15 @@ impl UiApp {
         std::process::exit(0);
     }
 
-    fn spawn_toggle(&self, id: &str, on: bool) {
+    /// 列表行开关：flip_entry（state 写锁内原子取反，与托盘一致；评审 P2-6：
+    /// toggle(!on) 用 UI 快照推导目标态，快照陈旧时会覆盖 MCP/托盘的并发翻转）
+    fn spawn_flip(&self, id: &str) {
         let app = self.app.clone();
         let err = self.last_error.clone();
         let dirty = self.tray_dirty_flag.clone();
         let id = id.to_string();
         self.spawn(async move {
-            if let Err(e) = app.toggle_entry(&id, on).await {
+            if let Err(e) = app.flip_entry(&id).await {
                 *dirty.lock().expect("tray_dirty") = true;
                 *err.lock().expect("last_error") = Some(format!("切换条目失败: {e}"));
             }
@@ -280,12 +309,16 @@ impl UiApp {
             .resizable(true)
             .default_size(240.0)
             .show(ui, |ui| {
+                let p = theme::palette(ui.ctx().theme());
                 ui.add_space(6.0);
                 // 过滤框（feature-pack-v0.2.md §2.1）：大小写不敏感子串
                 // 命中 title ∨ content ∨ url 任一字段
                 let filter_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text("过滤：标题/内容/url")
+                        .hint_text(format!(
+                            "{} 过滤：标题/内容/url",
+                            String::from(mi::ICON_SEARCH)
+                        ))
                         .desired_width(ui.available_width()),
                 );
                 if filter_resp.changed() {
@@ -324,22 +357,45 @@ impl UiApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for (id, title, kind, on) in entries {
                         let selected = self.selected_id.as_deref() == Some(id.as_str());
-                        ui.horizontal(|ui| {
-                            let icon = match kind {
-                                EntryKind::Remote => "🌐",
-                                EntryKind::Local => "📄",
-                            };
-                            let mut checked = on;
-                            if ui
-                                .checkbox(&mut checked, format!("{icon} {title}"))
-                                .changed()
-                            {
-                                self.spawn_toggle(&id, !on);
-                            }
-                            if ui.selectable_label(selected, title).clicked() {
-                                self.selected_id = Some(id.clone());
-                            }
-                        });
+                        // 行级选中（评审 P2-1）：Frame 铺整行底色，左缘 2px accent 条；
+                        // 单一标题文本（评审 P2-9：checkbox 只做开关，收敛旧双 title 病灶）
+                        let row = egui::Frame::new()
+                            .fill(if selected {
+                                p.selected_bg
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let mut checked = on;
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        self.spawn_flip(&id);
+                                    }
+                                    let icon = String::from(match kind {
+                                        EntryKind::Remote => mi::ICON_LANGUAGE,
+                                        EntryKind::Local => mi::ICON_DESCRIPTION,
+                                    });
+                                    if ui
+                                        .selectable_label(false, format!("{icon} {title}"))
+                                        .clicked()
+                                    {
+                                        self.selected_id = Some(id.clone());
+                                    }
+                                });
+                            })
+                            .response;
+                        if selected {
+                            let r = row.rect;
+                            ui.painter().line_segment(
+                                [
+                                    r.left_top() + egui::vec2(1.0, 2.0),
+                                    r.left_bottom() - egui::vec2(1.0, 2.0),
+                                ],
+                                egui::Stroke::new(2.0, p.accent),
+                            );
+                        }
                     }
                 });
                 if !f.is_empty() {
@@ -351,7 +407,7 @@ impl UiApp {
                         .filter(|e| e.active())
                         .count();
                     if shown == 0 {
-                        ui.colored_label(Color32::GRAY, "无匹配条目");
+                        ui.colored_label(p.text_secondary, "无匹配条目");
                     } else {
                         ui.weak(format!("{shown}/{total} 条"));
                     }
@@ -359,11 +415,13 @@ impl UiApp {
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("新增条目").clicked() {
+                        let add = format!("{} 新增", String::from(mi::ICON_ADD));
+                        if ui.button(add).clicked() {
                             self.show_add = true;
                         }
+                        let del = format!("{} 删除", String::from(mi::ICON_DELETE));
                         if ui
-                            .add_enabled(self.selected_id.is_some(), egui::Button::new("删除选中"))
+                            .add_enabled(self.selected_id.is_some(), egui::Button::new(del))
                             .clicked()
                         {
                             self.show_delete_confirm = true;
@@ -371,10 +429,12 @@ impl UiApp {
                     });
                     ui.horizontal(|ui| {
                         let trashed = self.app.trashed_count();
-                        if ui.button(format!("回收站 ({trashed})")).clicked() {
+                        let trash = format!("{} 回收站 ({trashed})", String::from(mi::ICON_DELETE));
+                        if ui.button(trash).clicked() {
                             self.show_trashcan = !self.show_trashcan;
                         }
-                        if ui.button("导出…").clicked() {
+                        let export = format!("{} 导出…", String::from(mi::ICON_DOWNLOAD));
+                        if ui.button(export).clicked() {
                             self.show_export = true;
                         }
                     });
@@ -395,7 +455,10 @@ impl UiApp {
     fn draw_editor(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
             let Some(id) = self.selected_id.clone() else {
-                ui.centered_and_justified(|ui| ui.label("左侧选择一个条目"));
+                let p = theme::palette(ui.ctx().theme());
+                ui.centered_and_justified(|ui| {
+                    ui.colored_label(p.text_muted, "左侧选择一个条目");
+                });
                 return;
             };
             let Some(entry) = self.current_entry(&id) else {
@@ -403,14 +466,17 @@ impl UiApp {
                 return;
             };
 
-            ui.heading(format!(
-                "{} {}",
-                match entry.kind {
-                    EntryKind::Remote => "🌐",
-                    EntryKind::Local => "📄",
-                },
-                entry.title
-            ));
+            // 图标单独走 Proportional 族 label：heading 绑定 inter-semibold 命名族，
+            // 图标字体不在该族回退链内，PUA 码位会渲染 tofu（评审 P1-1）
+            ui.horizontal(|ui| {
+                let icon = egui::RichText::new(match entry.kind {
+                    EntryKind::Remote => String::from(mi::ICON_LANGUAGE),
+                    EntryKind::Local => String::from(mi::ICON_DESCRIPTION),
+                })
+                .family(egui::FontFamily::Proportional);
+                ui.label(icon);
+                ui.heading(&entry.title);
+            });
             ui.separator();
 
             match entry.kind {
@@ -438,7 +504,8 @@ impl UiApp {
         if let Some(draft) = self.drafts.get_mut(&entry.id) {
             let dirty = draft.text != entry.content;
             if dirty {
-                ui.colored_label(Color32::YELLOW, "● 有未保存修改");
+                let p = theme::palette(ui.ctx().theme());
+                ui.colored_label(p.warning, "● 有未保存修改");
             }
             let editor = egui::TextEdit::multiline(&mut draft.text)
                 .code_editor()
@@ -447,7 +514,10 @@ impl UiApp {
             ui.add_sized([ui.available_width(), ui.available_height() - 44.0], editor);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                save_clicked = ui.add_enabled(dirty, egui::Button::new("保存")).clicked();
+                let save = format!("{} 保存", String::from(mi::ICON_SAVE));
+                save_clicked = ui
+                    .add_enabled(dirty, theme::primary_button(ui, save))
+                    .clicked();
                 if dirty && ui.button("放弃修改").clicked() {
                     discard_clicked = true;
                 }
@@ -533,17 +603,20 @@ impl UiApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let url_ok = draft.url.starts_with("http://") || draft.url.starts_with("https://");
+                let p = theme::palette(ui.ctx().theme());
+                let save = format!("{} 保存设置", String::from(mi::ICON_SAVE));
                 if ui
-                    .add_enabled(dirty && url_ok, egui::Button::new("保存设置"))
+                    .add_enabled(dirty && url_ok, theme::primary_button(ui, save))
                     .clicked()
                 {
                     save_clicked = true;
                 }
-                if ui.button("立即刷新").clicked() {
+                let refresh = format!("{} 立即刷新", String::from(mi::ICON_REFRESH));
+                if ui.button(refresh).clicked() {
                     refresh_clicked = true;
                 }
                 if dirty && !url_ok {
-                    ui.colored_label(Color32::YELLOW, "url 须以 http(s):// 开头");
+                    ui.colored_label(p.warning, "url 须以 http(s):// 开头");
                 }
             });
         }
@@ -600,6 +673,7 @@ impl UiApp {
                 let elevated = self.elevated;
                 let last_error = self.last_error.clone();
                 let last_info = self.last_info.clone();
+                let p = theme::palette(ui.ctx().theme());
                 ui.horizontal(|ui| {
                     let st = app.read_state();
                     match &st.apply_status {
@@ -620,12 +694,12 @@ impl UiApp {
                             }
                             ui.label(text);
                             if let Some(err) = &a.post_cmd_error {
-                                ui.colored_label(Color32::YELLOW, format!("后置命令 ✗ {err}"));
+                                ui.colored_label(p.warning, format!("后置命令 ✗ {err}"));
                             }
                         }
                         Some(a) => {
                             ui.colored_label(
-                                Color32::RED,
+                                p.danger,
                                 format!(
                                     "✗ apply 失败: {}",
                                     a.error.as_deref().unwrap_or("未知错误")
@@ -633,42 +707,46 @@ impl UiApp {
                             );
                         }
                         None => {
-                            ui.label("尚未应用过");
+                            ui.colored_label(p.text_muted, "尚未应用过");
                         }
                     }
                     ui.separator();
                     match (&st.mcp_status.error, st.mcp_status.running) {
                         (Some(err), _) => {
-                            ui.colored_label(Color32::RED, format!("MCP ✗ {err}（5s 后重试）"));
+                            ui.colored_label(p.danger, format!("MCP ✗ {err}（5s 后重试）"));
                         }
                         (None, true) => {
-                            ui.label(format!("MCP ✓ 127.0.0.1:{}", st.mcp_status.port));
+                            ui.colored_label(
+                                p.success,
+                                format!("MCP ✓ 127.0.0.1:{}", st.mcp_status.port),
+                            );
                         }
                         (None, false) => {
-                            ui.label("MCP ✗ 已停用");
+                            ui.colored_label(p.text_secondary, "MCP ✗ 已停用");
                         }
                     }
                     ui.separator();
                     if let Some(err) = &st.hotkey_error {
-                        ui.colored_label(Color32::YELLOW, format!("热键 ✗ {err}"));
+                        ui.colored_label(p.warning, format!("热键 ✗ {err}"));
                     }
                     ui.separator();
                     if elevated {
-                        ui.label("提权 ✓");
+                        ui.colored_label(p.success, "提权 ✓");
                     } else {
-                        ui.colored_label(Color32::YELLOW, "未提权（写 hosts 会失败）");
+                        ui.colored_label(p.warning, "未提权（写 hosts 会失败）");
                     }
                     drop(st);
                     if let Some(err) = last_error.lock().expect("last_error").as_ref() {
                         ui.separator();
-                        ui.colored_label(Color32::RED, err.clone());
+                        ui.colored_label(p.danger, err.clone());
                     }
                     if let Some(info) = last_info.lock().expect("last_info").as_ref() {
                         ui.separator();
-                        ui.colored_label(Color32::LIGHT_BLUE, info.clone());
+                        ui.colored_label(p.accent, info.clone());
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("设置").clicked() {
+                        let settings = format!("{} 设置", String::from(mi::ICON_SETTINGS));
+                        if ui.button(settings).clicked() {
                             open_settings = true;
                         }
                     });
@@ -692,6 +770,7 @@ impl UiApp {
         }
         let mut window_open = self.show_settings;
         let mut close_now = false;
+        let mut immediate_theme: Option<ThemePref> = None;
         if let Some((s, at)) = &mut self.pending_settings {
             let mut changed = false;
             egui::Window::new("设置")
@@ -728,6 +807,33 @@ impl UiApp {
                         changed = true;
                     }
                     ui.separator();
+                    // 主题三选（ui-style.md §5）：state 层只存偏好，logic() 热切换；
+                    // 视图侧立即应用（评审 P2-2：不等 500ms 防抖，文案「即时生效」如实）
+                    ui.horizontal(|ui| {
+                        ui.label("主题:");
+                        if ui
+                            .radio_value(&mut s.theme, ThemePref::Dark, "深色")
+                            .changed()
+                        {
+                            changed = true;
+                            immediate_theme = Some(s.theme);
+                        }
+                        if ui
+                            .radio_value(&mut s.theme, ThemePref::Light, "浅色")
+                            .changed()
+                        {
+                            changed = true;
+                            immediate_theme = Some(s.theme);
+                        }
+                        if ui
+                            .radio_value(&mut s.theme, ThemePref::System, "跟随系统")
+                            .changed()
+                        {
+                            changed = true;
+                            immediate_theme = Some(s.theme);
+                        }
+                        ui.weak("（即时生效）");
+                    });
                     // 字号缩放（feature-pack-v0.2.md §2.2；state 层单点 clamp 0.8–2.0）
                     ui.horizontal(|ui| {
                         ui.label("界面字号:");
@@ -772,8 +878,9 @@ impl UiApp {
                     if self.elevated {
                         ui.label("提权状态：✓ 管理员");
                     } else {
+                        let p = theme::palette(ui.ctx().theme());
                         ui.colored_label(
-                            Color32::YELLOW,
+                            p.warning,
                             "提权状态：✗ 未提权（写 hosts 会失败，开机自启需提权）",
                         );
                     }
@@ -784,6 +891,11 @@ impl UiApp {
             if !window_open {
                 close_now = true;
             }
+        }
+        // 主题视图侧即时应用（pending 借用结束后；logic() 重放 set_theme 幂等）
+        if let Some(pref) = immediate_theme {
+            theme::apply_preference(ui.ctx(), to_theme_preference(pref));
+            self.applied_theme = pref;
         }
         self.show_settings = window_open;
         if close_now {
@@ -855,7 +967,7 @@ impl UiApp {
                         }
                     };
                     if ui
-                        .add_enabled(valid, egui::Button::new("创建（默认停用）"))
+                        .add_enabled(valid, theme::primary_button(ui, "创建（默认停用）"))
                         .clicked()
                     {
                         created = Some(AddDraft {
@@ -918,8 +1030,10 @@ impl UiApp {
                 ));
                 ui.separator();
                 ui.horizontal(|ui| {
+                    let p = theme::palette(ui.ctx().theme());
+                    let del = format!("{} 删除", String::from(mi::ICON_DELETE));
                     if ui
-                        .button(egui::RichText::new("删除").color(Color32::RED))
+                        .button(egui::RichText::new(del).color(p.danger))
                         .clicked()
                     {
                         confirmed = true;
@@ -969,7 +1083,7 @@ impl UiApp {
             .default_width(380.0)
             .show(ui, |ui| {
                 if trashed.is_empty() {
-                    ui.label("回收站为空");
+                    ui.colored_label(theme::palette(ui.ctx().theme()).text_muted, "回收站为空");
                 }
                 egui::ScrollArea::vertical()
                     .max_height(300.0)
@@ -984,12 +1098,16 @@ impl UiApp {
                                     })
                                     .unwrap_or_default();
                                 ui.label(format!("{title}（{time} 删除）"));
-                                if ui.small_button("恢复").clicked() {
+                                let restore = format!("{} 恢复", String::from(mi::ICON_RESTORE));
+                                if ui.small_button(restore).clicked() {
                                     restore_id = Some(id.clone());
                                 }
+                                let purge =
+                                    format!("{} 彻底删除", String::from(mi::ICON_DELETE_FOREVER));
                                 if ui
                                     .small_button(
-                                        egui::RichText::new("彻底删除").color(Color32::RED),
+                                        egui::RichText::new(purge)
+                                            .color(theme::palette(ui.ctx().theme()).danger),
                                     )
                                     .clicked()
                                 {
@@ -1028,13 +1146,12 @@ impl UiApp {
             .open(&mut open)
             .resizable(false)
             .show(ui, |ui| {
-                ui.colored_label(
-                    Color32::RED,
-                    format!("彻底删除「{title}」？此操作不可恢复！"),
-                );
+                let p = theme::palette(ui.ctx().theme());
+                ui.colored_label(p.danger, format!("彻底删除「{title}」？此操作不可恢复！"));
                 ui.separator();
+                let purge = format!("{} 彻底删除", String::from(mi::ICON_DELETE_FOREVER));
                 if ui
-                    .button(egui::RichText::new("彻底删除").color(Color32::RED))
+                    .button(egui::RichText::new(purge).color(p.danger))
                     .clicked()
                 {
                     confirmed = true;
@@ -1187,6 +1304,14 @@ impl eframe::App for UiApp {
         let scale = self.app.read_state().settings.ui_font_scale;
         if (ctx.zoom_factor() - scale).abs() > f32::EPSILON {
             ctx.set_zoom_factor(scale);
+        }
+
+        // 主题偏好（ui-style.md §5）：state 层只存偏好；变化时应用（热切换）。
+        // system 模式的 OS 深浅跟随由 egui 内部处理（双 Style 已各装一份）
+        let pref = self.app.read_state().settings.theme;
+        if pref != self.applied_theme {
+            theme::apply_preference(ctx, to_theme_preference(pref));
+            self.applied_theme = pref;
         }
 
         // 全局热键消费（feature-pack-v0.2.md §2.3）：swap 防丢按；toggle 可见性。

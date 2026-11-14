@@ -24,7 +24,9 @@ rust-switchhosts/
 ├── docs/
 │   ├── design.md       # 总体设计
 │   ├── hosts-merge.md  # hosts 合并规范（含单测清单）
-│   └── mcp-api.md      # MCP server 规范（含工具清单与 schema）
+│   ├── mcp-api.md      # MCP server 规范（含工具清单与 schema）
+│   ├── gui-selection.md # GUI 框架选型调研（egui 确认依据）
+│   └── ui-style.md     # UI 视觉主题规范（token 表即实现验收标准）
 ├── src/                # 实现开始后按 docs/design.md 的模块划分建立
 │   ├── main.rs         # 入口与启动序
 │   ├── state.rs        # AppState 共享状态 + 写管线锁
@@ -34,12 +36,15 @@ rust-switchhosts/
 │   ├── remote.rs       # remote 条目拉取与定时刷新
 │   ├── mcp.rs          # axum JSON-RPC /mcp + 工具实现 + 生命周期 supervisor
 │   ├── tray.rs         # 托盘图标与菜单
+│   ├── theme.rs        # 深浅双 Style + 设计 token + Inter/图标字体安装 + palette
 │   ├── ui.rs           # eframe 主窗口
 │   ├── win.rs          # Windows 杂项（单实例 mutex、schtasks 自启等）
 │   └── testutil.rs     # 测试专用环境（cfg(test)，重定向 config/hosts 路径）
 ├── Cargo.toml
 ├── build.rs            # 提权 manifest + 图标嵌入
-└── assets/icon.ico
+└── assets/
+    ├── icon.ico
+    └── fonts/          # Inter 字体（include_bytes 内嵌，ui-style.md §3）
 ```
 
 ## 3. 构建与运行

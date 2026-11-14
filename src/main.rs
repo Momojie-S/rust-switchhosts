@@ -11,6 +11,7 @@ mod state;
 mod store;
 #[cfg(test)]
 mod testutil;
+mod theme;
 mod tray;
 mod ui;
 mod win;
@@ -164,7 +165,7 @@ fn run() -> Result<()> {
         native,
         Box::new(move |cc| {
             app_for_ui.waker.set(cc.egui_ctx.clone());
-            match ui::UiApp::new(app_for_ui, flag_for_ui) {
+            match ui::UiApp::new(app_for_ui, flag_for_ui, &cc.egui_ctx) {
                 Ok(u) => Ok(Box::new(u) as Box<dyn eframe::App>),
                 Err(e) => Err(format!("初始化托盘/界面失败: {e:#}").into()),
             }
