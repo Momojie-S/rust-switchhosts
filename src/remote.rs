@@ -1,0 +1,199 @@
+//! remote 条目拉取与定时刷新循环（design.md §5）。
+//!
+//! 拉取失败记录状态下轮重试，不 panic。**内容实际变化才触发 apply**——
+//! 定时刷新若每轮都写 hosts + 备份 + flushdns 会产生无意义 IO（对
+//! AGENTS.md §4.4「写操作成功后自动 apply」的适用边界：刷新属内容同步，
+//! 以「输出会变化」为 apply 条件）。
+
+use crate::state::{App, EntryKind};
+use anyhow::Context;
+use log::{info, warn};
+use std::time::Duration;
+
+/// 拉取响应大小上限（防止异常响应吃爆内存）
+const MAX_CONTENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// 拉取客户端：rustls TLS，超时 30s（design.md §5）
+pub fn new_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("构建 HTTP client 失败")
+}
+
+async fn fetch_content(client: &reqwest::Client, url: &str) -> anyhow::Result<String> {
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("请求失败: {url}"))?
+        .error_for_status()
+        .with_context(|| format!("响应状态异常: {url}"))?;
+    if let Some(len) = resp.content_length() {
+        if len as usize > MAX_CONTENT_BYTES {
+            anyhow::bail!("响应过大（{len} 字节，上限 {MAX_CONTENT_BYTES}）: {url}");
+        }
+    }
+    let text = resp.text().await.context("读取响应正文失败")?;
+    if text.len() > MAX_CONTENT_BYTES {
+        anyhow::bail!("响应过大（{} 字节）: {url}", text.len());
+    }
+    Ok(text)
+}
+
+/// 刷新到期判断（纯函数，单测覆盖边界）：
+/// - 从未刷新（last=None）→ 到期（导入无缓存条目优先补）
+/// - interval 未知（None）→ 永不到期
+/// - `now - last >= interval*1000` → 到期
+fn is_due(last_refresh_ms: Option<i64>, refresh_interval_sec: Option<u64>, now_ms: i64) -> bool {
+    match (last_refresh_ms, refresh_interval_sec) {
+        (None, _) => true,
+        (_, None) => false,
+        (Some(last), Some(interval)) => now_ms - last >= (interval as i64) * 1000,
+    }
+}
+
+/// 拉取单个条目并更新缓存。返回 `Ok(changed)`：内容是否变化（决定调用方是否 apply）。
+/// 只更新状态与持久化，不负责 apply。
+pub async fn refresh_one(app: &App, client: &reqwest::Client, id: &str) -> Result<bool, String> {
+    let url = {
+        let st = app.read_state();
+        let Some(e) = st.entries.iter().find(|e| e.id == id) else {
+            return Err(format!("条目不存在: {id}"));
+        };
+        if e.kind != EntryKind::Remote {
+            return Err(format!("条目 {id} 不是 remote 类型"));
+        }
+        match &e.url {
+            Some(u) if !u.is_empty() => u.clone(),
+            _ => return Err(format!("条目 {id} 缺少 url")),
+        }
+    };
+
+    let content = fetch_content(client, &url).await.map_err(|e| format!("{e:#}"))?;
+
+    let changed = {
+        let mut st = app.write_state();
+        let Some(e) = st.entries.iter_mut().find(|e| e.id == id) else {
+            return Err(format!("条目不存在: {id}"));
+        };
+        let changed = e.content != content;
+        if changed {
+            e.content = content;
+        }
+        e.last_refresh_ms = Some(crate::state::now_ms());
+        changed
+    };
+    app.persist().await.map_err(|e| e.to_string())?;
+    if changed {
+        info!("remote 条目 {id} 内容已更新");
+    }
+    Ok(changed)
+}
+
+/// 刷新单个条目并在内容变化时 apply（MCP refresh_remote 带 id、UI「立即刷新」、首轮导入共用）
+pub async fn refresh_entry_and_apply(
+    app: &App,
+    client: &reqwest::Client,
+    id: &str,
+) -> Result<(), String> {
+    let changed = refresh_one(app, client, id).await?;
+    if changed {
+        app.apply_now().await;
+    }
+    Ok(())
+}
+
+/// 刷新全部 remote 条目；返回 (刷新成功 id, (id, 失败原因))。内容变化的条目
+/// 统一触发一次 apply。
+pub async fn refresh_all(app: &App, client: &reqwest::Client) -> (Vec<String>, Vec<(String, String)>) {
+    let ids: Vec<String> = {
+        let st = app.read_state();
+        st.entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::Remote)
+            .map(|e| e.id.clone())
+            .collect()
+    };
+    let mut refreshed = Vec::new();
+    let mut failed = Vec::new();
+    let mut any_changed = false;
+    for id in ids {
+        match refresh_one(app, client, &id).await {
+            Ok(changed) => {
+                any_changed |= changed;
+                refreshed.push(id);
+            }
+            Err(e) => failed.push((id, e)),
+        }
+    }
+    if any_changed {
+        app.apply_now().await;
+    }
+    (refreshed, failed)
+}
+
+/// 定时刷新循环：每 30s 检查一轮，到期条目（[`is_due`]）逐个拉取；
+/// 有内容变化时统一 apply 一次。失败记录日志，下轮重试。
+pub async fn spawn_refresh_loop(app: App) {
+    let client = app.client.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Err(e) = tick_once(&app, &client).await {
+                warn!("刷新轮次异常: {e}");
+            }
+        }
+    });
+}
+
+async fn tick_once(app: &App, client: &reqwest::Client) -> anyhow::Result<()> {
+    let now = crate::state::now_ms();
+    let due: Vec<String> = {
+        let st = app.read_state();
+        st.entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::Remote)
+            .filter(|e| is_due(e.last_refresh_ms, e.refresh_interval_sec, now))
+            .map(|e| e.id.clone())
+            .collect()
+    };
+    if due.is_empty() {
+        return Ok(());
+    }
+    info!("定时刷新：{} 个条目到期", due.len());
+    let mut any_changed = false;
+    for id in due {
+        match refresh_one(app, client, &id).await {
+            Ok(changed) => any_changed |= changed,
+            Err(e) => warn!("刷新条目 {id} 失败（下轮重试）: {e}"),
+        }
+    }
+    if any_changed {
+        app.apply_now().await;
+    } else {
+        app.waker.wake(); // last_refresh_ms 变了，刷新 UI 时间显示
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_is_due_boundaries() {
+        // 从未刷新 → 到期（优先补）
+        assert!(is_due(None, Some(3600), 1000));
+        // interval 未知 → 永不到期
+        assert!(!is_due(Some(0), None, 10_000_000));
+        // 恰好到期（now-last == interval*1000）
+        assert!(is_due(Some(0), Some(3600), 3_600_000));
+        // 未到期
+        assert!(!is_due(Some(0), Some(3600), 3_599_999));
+        // 已过期很久
+        assert!(is_due(Some(0), Some(60), 10_000_000));
+    }
+}

@@ -1,0 +1,134 @@
+# HTTP MCP server 规范
+
+> 本文是 `src/mcp.rs` 的唯一实现依据。决策：**不用 rmcp**——本 server 只需要 tools 能力、无状态、无 SSE，自研 axum 实现约几百行，避免 rmcp 快速演进的 API 变动风险，且便于精确控制错误语义（见 AGENTS.md §4.7）。
+
+## 1. 传输与端点
+
+- 监听 `127.0.0.1:17877`（`settings.mcp_port` 可改；**仅 loopback，禁止 0.0.0.0**）
+- 无状态 Streamable HTTP：无 session、无 SSE、无 GET 事件流。规范依据：MCP Streamable HTTP 允许 server 对 POST 以 `Content-Type: application/json` 单响应作答
+
+| 端点 | 行为 |
+|---|---|
+| `POST /mcp` | JSON-RPC 2.0 单请求（不支持 batch，2025-06-18 版规范已移除 batch）；响应 `application/json` |
+| `GET /mcp` | `405`（无 SSE 端点） |
+| `DELETE /mcp` | `405`（无状态，无 session 可关） |
+| `GET /health` | `{"ok":true,"version":"<CARGO_PKG_VERSION>","entries":<N>,"mcp_status":{"running","port","error"?},"last_apply":<ApplyReport 摘要>}` |
+
+- 请求头里的 `Mcp-Session-Id` 一律忽略
+- server 生命周期随 settings：`mcp_enabled=false` 时完全不监听；`mcp_port` 改动即时热重启（旧 listener graceful shutdown → 新端口重启），无需重启应用
+- `notifications/*`（无 id）→ HTTP `202`，空 body
+- 非 JSON body → JSON-RPC error `-32700`
+
+## 2. JSON-RPC 方法
+
+| 方法 | 行为 |
+|---|---|
+| `initialize` | `result.protocolVersion`：**版本协商**（2026-11-14 修订，对齐官方 lifecycle MUST「server MUST respond with another protocol version it supports」）：server 唯一支持 `2025-06-18`；客户端请求版本在支持列表内则回显，否则回 `2025-06-18`（客户端无法支持时会自行断开，属规范行为）；`capabilities: {"tools": {"listChanged": false}}`；`serverInfo: {"name": "rust-switchhosts", "title": "Rust SwitchHosts", "version": <CARGO_PKG_VERSION>}`；`instructions`：给调用方 LLM 的使用提示（id 生命周期、自动 apply 语义、remote 正文只读、区块外不可编辑、GUI 设置不暴露） |
+| `notifications/initialized` | `202` 空 |
+| `tools/list` | 10 个工具（§3），含 inputSchema |
+| `tools/call` | 分发执行；成功 `result.content=[{"type":"text","text":"<JSON 字符串>"}]`；业务失败 `result.isError=true`（§4） |
+| `ping` | `result: {}` |
+| 其他（resources/prompts 等） | error `-32601` |
+
+> 2026-11-14 变更：工具集从 9 个增至 10 个（原 9 个 + `update_remote_settings`）。
+> 2026-11-14（第二次）：工具元数据对齐官方规范（§3.0）——每工具补 `title` + 完整
+> `annotations` 四项 hint，description 改英文并写全副作用/返回/错误条件，initialize
+> 补 `serverInfo.title` 与 `instructions`，无参 schema 改官方推荐形式，interval 声明
+> integer+minimum:60。
+> 2026-11-14（第二次评审修订）：未知工具改 -32602（官方归 Protocol Errors，§4）；
+> 版本协商改为固定回 2025-06-18（不再盲目回显，官方 lifecycle MUST）；delete_entry
+> idempotentHint 修为 true；§5 留痕 rate limit 豁免理由。
+> 原则：MCP 暴露的工具 = GUI 上可操作的内容（条目增删改/开关/刷新/apply），GUI 的
+> 设置类操作（MCP 开关与端口、flushdns、开机自启）**不**进 MCP。
+
+## 3. 工具清单（tools/list 的 inputSchema 按此表生成）
+
+所有写操作（标注 ✍）成功后自动触发 apply（render + merge + 备份 + 原子写 + flushdns，见 hosts-merge.md §5）；apply 失败 → `isError=true` 并在 text 中带 `ApplyReport.error`。
+
+### 3.0 官方规范对齐（2026-11-14 修订）
+
+工具元数据按 MCP 官方规范（协议版本 `2025-06-18`，命名规则引自 SEP-986）生成，以下为本仓实现约定：
+
+- **命名**：工具名一律 snake_case，仅 `[A-Za-z0-9_.]`，1-64 字符（SEP-986 字符集）
+- **`title`**：每工具必带英文展示名（官方展示优先级 title → annotations.title → name）
+- **`description` / `instructions` 语言**：**英文**。这两个字段是给调用方 LLM 的输入（官方定位 "hint to the model"），官方示例均英文，模型兼容面最大；UI/日志/业务错误文本仍中文不变
+- **description 内容**：说明做什么、副作用（自动 apply + 备份）、参数语义、返回 JSON 形状、错误条件——按官方「给模型的提示」定位写全
+- **`annotations`**：每工具带全部四项 hint，语义严格按官方字段：
+  - `readOnlyHint=true`：list_entries / get_entry_content / get_system_hosts（不改环境）
+  - `destructiveHint=true`：仅 delete_entry（其余写工具均为覆盖式可逆更新 → false，与官方 filesystem server 先例一致）
+  - `idempotentHint=true`：同参重复调用无额外副作用者。delete_entry 的二次删除在改环境前即被「条目不存在」拒绝（不触发 persist/apply），对环境无额外效果 → true；唯一 false 是 add_entry（重复调用新增重复条目）
+  - `openWorldHint=true`：仅 refresh_remote（访问条目 url 指向的外部世界）
+- **inputSchema**：无参数工具用官方推荐形式 `{"type":"object","additionalProperties":false}`；所有属性带 `description`；`refresh_interval_sec` 声明为 `integer` + `minimum:60`（与 state 层校验一致，interval 本就是整数秒）
+- **`outputSchema`/`structuredContent` 未启用（有意为之）**：规范为可选；本 server 所有返回本就是 text 内 JSON 字符串（单一形状，错误/成功同构），引入 structuredContent 需保证全部错误路径过 schema，收益不抵复杂度；将来需要再开
+
+### 3.1 工具与元数据表
+
+| # | 工具 | title | annotations | 参数 | 返回（text 内 JSON） |
+|---|---|---|---|---|---|
+| 1 | `list_entries` | List hosts entries | RO / idem | 无 | `{"entries":[{"id","title","kind","on","url?","refresh_interval_sec?","content_preview","last_refresh_ms?"}]}`（content_preview 取正文前 200 字符） |
+| 2 | `set_entry_enabled` ✍ | Enable or disable a hosts entry | idem | `id: string, enabled: boolean` | `{"id","on","applied":true,"applied_at_ms"}` |
+| 3 | `get_entry_content` | Get entry content | RO / idem | `id: string` | `{"id","kind","content","url?"}`（remote 返回缓存正文，只读） |
+| 4 | `set_entry_content` ✍ | Set local entry content | idem | `id: string, content: string` | 仅 local；remote → isError 提示改用 refresh_remote；`{"id","applied":true}` |
+| 5 | `add_entry` ✍ | Add a hosts entry | —（非幂等） | `title: string, kind: "local"|"remote", content?: string, url?: string, refresh_interval_sec?: integer(≥60)` | `{"id","on":false}`；remote 必须给 url 且校验 http/https；新建条目默认 `on=false`，创建时不拉取 |
+| 6 | `delete_entry` ✍ | Delete a hosts entry | destructive / idem | `id: string` | `{"deleted":true}` |
+| 7 | `refresh_remote` ✍ | Refresh remote entries | idem / openWorld | `id?: string` | 缺省刷新全部 remote 条目；`{"refreshed":[...],"failed":[...]}`；failed 非空时 isError=true 并带详情，refreshed 条目仍生效；单次拉取 10MB / 30s 上限 |
+| 8 | `get_system_hosts` | Get system hosts file | RO / idem | 无 | `{"path":"C:\\Windows\\System32\\drivers\\etc\\hosts","content":"<全文>"}` |
+| 9 | `apply_hosts` ✍ | Force apply to system hosts | idem | 无 | 强制重渲染写入；`{"bytes_written","backup_path","legacy_stripped"}` |
+| 10 | `update_remote_settings` ✍ | Update remote entry settings | idem | `id: string, url: string, refresh_interval_sec: integer(≥60)` | 仅 remote；修改拉取地址与间隔（GUI 编辑区同款能力）；url 须 http/https、interval ≥ 60（**state 层单点校验**）；`{"id","applied":true}` |
+
+> annotations 列缩写：RO=readOnlyHint=true，idem=idempotentHint=true，destructive=destructiveHint=true，openWorld=openWorldHint=true。全部工具均携带完整四项 hint，表中只标关键项（未标字段的取值以 tools/list 返回为准）。
+
+## 4. 错误约定
+
+| 层 | 情形 | 表现 |
+|---|---|---|
+| JSON-RPC | body 非 JSON | error `-32700` |
+| JSON-RPC | 请求结构非法 | error `-32600` |
+| JSON-RPC | 未知方法 | error `-32601` |
+| JSON-RPC | 必填参数缺失/类型不符（schema 级） | error `-32602` |
+| JSON-RPC | 未知工具名（`tools/call` name 不存在） | error `-32602`（官方规范将 Unknown tools 归类为 Protocol Errors；工具未执行，不产生 isError 结果。2026-11-14 修订，原走 isError） |
+| 工具业务 | entry 不存在、remote 只读拒绝、拉取失败、**hosts 写入失败（含未提权）** | HTTP 200 + `result.isError=true`，text 为原因 JSON（含 `"error"` 字段） |
+
+原则：工具已执行但失败（业务问题）一律走 `isError`，让调用方 LLM 看到错误并自我纠正；JSON-RPC error 只留给协议层问题（请求结构非法、未知方法/工具、参数 schema 不符——这些工具根本没执行）。
+
+## 5. 安全
+
+- 仅绑定 127.0.0.1；同机免鉴权，v1 不做 token（需要时再加 `Authorization` 校验）
+- 服务随主进程（提权）运行：任何 agent 的 tools/call 都能改系统 hosts——这是本工具的用途本身；风险控制靠「仅 loopback + 单实例 + 每次写前备份」
+- 官方规范 Security Considerations 要求 server 对工具调用做 rate limiting：本 server **有意豁免**并在此留痕（2026-11-14）——服务仅 loopback、调用方为同机可信 agent，限速只会损害刷新/切换的响应性；若将来开放鉴权或多用户，必须补限速
+
+## 6. 接入与验证
+
+ZCode（`~/.zcode/...` mcpServers 配置）：
+
+```json
+{"mcpServers": {"rust-switchhosts": {"type": "http", "url": "http://127.0.0.1:17877/mcp"}}}
+```
+
+curl 手工三连（无状态，无需握手即可用）：
+
+```bash
+curl -s http://127.0.0.1:17877/mcp -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
+curl -s http://127.0.0.1:17877/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+curl -s http://127.0.0.1:17877/mcp -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_entries","arguments":{}}}'
+```
+
+## 7. 单元测试清单（mcp.rs）
+
+| 测试 | 场景 |
+|---|---|
+| t_initialize_echo | 协议版本回显；未给时缺省；serverInfo.title 与 instructions 存在且内容引导先 list_entries |
+| t_tools_list_schema | 10 个工具齐全；SEP-986 命名字符集；每工具 title/annotations 四项 hint/描述长度；只读、destructive、openWorld 的 hint 值逐一断言；无参工具 schema 为官方推荐形式；带参工具属性全带 description；interval 的 integer+minimum:60 |
+| t_call_dispatch_and_apply_chain | 每个工具走通分发；真实文件 store（testutil 重定向），验证 MCP 返回值与 hosts 文件内容对应、备份与幂等 |
+| t_refresh_remote_via_local_http | 本地 axum 内容服务器 → 刷新 → 自动 apply 全链路（无 id 与带 id 两种参数） |
+| t_call_error_paths | entry 不存在 / remote 只读拒绝 → isError；参数缺失、参数类型错误、未知工具名 → -32602；refresh 单条目失败 → isError + failed 详情 |
+| t_refresh_all_mixed_results | 一好一坏 remote → refreshed/failed 并存、isError=true，好条目内容仍落盘 |
+| t_content_preview_truncation | content_preview 截断到 200 字符 |
+| t_toggle_off_chain | enabled=false → 映射从 hosts 消失、空体区块保留标记 |
+| t_apply_failure_feedback | hosts 文件缺失 → MCP isError 且带 error 字段（AGENTS §4.4 端到端） |
+| t_health | GET /health schema 与取值 |
+| t_supervisor_restart | settings 驱动的启停与端口热重启（真实监听） |
+| t_notification_202 | notifications → 202 空 body |
+| t_parse_error | 非 JSON → -32700；非对象/缺 method → -32600；未知方法 → -32601；ping |
+| t_get_405_delete_405 | GET/DELETE /mcp → 405 |

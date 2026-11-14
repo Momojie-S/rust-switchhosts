@@ -1,0 +1,195 @@
+//! 写系统 hosts：备份 → 原子写 → flushdns（唯一允许写系统 hosts 的路径，
+//! hosts-merge.md §5）。阻塞式函数，调用方负责放到 spawn_blocking，
+//! 并由 state 层的 io_gate 保证进程内串行。
+
+use crate::store;
+use crate::hosts;
+use anyhow::{Context, Result};
+use log::{info, warn};
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
+
+/// `CREATE_NO_WINDOW`：GUI 进程 spawn 控制台程序时避免闪黑窗
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone)]
+pub struct ApplyReport {
+    pub ok: bool,
+    pub bytes_written: u64,
+    pub backup_path: Option<String>,
+    pub legacy_stripped: bool,
+    pub error: Option<String>,
+}
+
+impl ApplyReport {
+    fn fail(err: String) -> Self {
+        Self {
+            ok: false,
+            bytes_written: 0,
+            backup_path: None,
+            legacy_stripped: false,
+            error: Some(err),
+        }
+    }
+}
+
+/// 完整写盘流程（hosts-merge.md §5）。任何一步失败都以 ok=false 显式上抛。
+pub fn apply_system_hosts(rendered_block: &str, flush_dns: bool) -> ApplyReport {
+    match apply_inner(rendered_block, flush_dns) {
+        Ok(r) => r,
+        Err(e) => ApplyReport::fail(format!("{e:#}")),
+    }
+}
+
+fn apply_inner(rendered_block: &str, flush_dns: bool) -> Result<ApplyReport> {
+    let hosts_path = store::hosts_path();
+
+    // 1. 读系统 hosts。严格 UTF-8 解码——失败则显式报错（备份照做、不回写损坏，
+    //    hosts-merge.md §5 编码条款；lossy 会把非 UTF-8 字节永久替换为 U+FFFD）
+    let raw = fs::read(&hosts_path)
+        .with_context(|| format!("读取系统 hosts 失败: {}", hosts_path.display()))?;
+    let original = String::from_utf8(raw.clone()).with_context(|| {
+        format!(
+            "系统 hosts 不是合法 UTF-8（拒绝写入以防逐字节损坏，请手工检查 {}）",
+            hosts_path.display()
+        )
+    })?;
+
+    // 2. 渲染 + 合并（纯函数）
+    let merged = hosts::merge_hosts(&original, rendered_block);
+
+    // 3. 备份（写盘前必做；备份失败必须阻断写 hosts）：滚动 hosts.bak；首次额外固定 hosts.bak-first
+    let backup_dir = store::config_dir();
+    fs::create_dir_all(&backup_dir)
+        .with_context(|| format!("创建备份目录失败: {}", backup_dir.display()))?;
+    let bak = backup_dir.join("hosts.bak");
+    fs::write(&bak, &raw).with_context(|| format!("写滚动备份失败: {}", bak.display()))?;
+    let bak_first = backup_dir.join("hosts.bak-first");
+    if !bak_first.exists() {
+        fs::write(&bak_first, &raw)
+            .with_context(|| format!("写首次备份失败: {}", bak_first.display()))?;
+        info!("首次备份已固定: {}", bak_first.display());
+    } else if fs::metadata(&bak_first).map(|m| m.len()).unwrap_or(0) == 0 && !raw.is_empty() {
+        warn!("hosts.bak-first 为空（可能曾被外部清空），本次以当前内容重建");
+        let _ = fs::write(&bak_first, &raw);
+    }
+
+    // 4. 原子写：hosts 同目录临时文件（同卷）→ fs::rename 直接替换目标
+    //    （Windows 语义 = MoveFileExW REPLACE_EXISTING，无「系统短暂无 hosts」窗口）。
+    //    文件名带随机后缀防并发残留误用；失败清理 tmp。
+    let tmp: PathBuf = hosts_path.with_extension(format!(
+        "rust-switchhosts-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    fs::write(&tmp, merged.content.as_bytes())
+        .with_context(|| format!("写临时文件失败: {}", tmp.display()))?;
+    if let Err(e) = fs::rename(&tmp, &hosts_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename 到系统 hosts 失败: {}", hosts_path.display()));
+    }
+
+    // 5. flushdns：失败记录日志不阻断（hosts-merge.md §5.5）
+    if flush_dns {
+        flush_dns_now();
+    }
+
+    info!(
+        "apply 完成：{} 字节，legacy_stripped={}",
+        merged.content.len(),
+        merged.legacy_stripped    );
+    Ok(ApplyReport {
+        ok: true,
+        bytes_written: merged.content.len() as u64,
+        backup_path: Some(bak.display().to_string()),
+        legacy_stripped: merged.legacy_stripped,
+        error: None,
+    })
+}
+
+/// 执行 `ipconfig /flushdns`（CREATE_NO_WINDOW 静默执行）；失败只记日志
+pub fn flush_dns_now() {
+    match Command::new("ipconfig")
+        .arg("/flushdns")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            info!("flushdns 完成");
+        }
+        Ok(out) => {
+            warn!(
+                "flushdns 返回非零: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(e) => {
+            warn!("flushdns 执行失败: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil;
+
+    #[tokio::test]
+    async fn t_backup_semantics() {
+        let _g = testutil::io_lock();
+        // 备份内容正确性：写前内容为 "X"，apply 后 hosts.bak == "X"
+        testutil::write_hosts("X");
+        let block = hosts::render_block(&[]);
+        let r = apply_system_hosts(&block, false);
+        assert!(r.ok, "apply 失败: {:?}", r.error);
+        assert_eq!(
+            std::fs::read_to_string(store::config_dir().join("hosts.bak")).unwrap(),
+            "X",
+            "滚动备份必须是 merge 前原文"
+        );
+        // bak-first 固定语义：手工改写哨兵值后再次 apply 不被覆盖
+        let first = store::config_dir().join("hosts.bak-first");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "X");
+        std::fs::write(&first, "SENTINEL").unwrap();
+        testutil::write_hosts("Y");
+        let r2 = apply_system_hosts(&block, false);
+        assert!(r2.ok);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "SENTINEL", "bak-first 不得被覆盖");
+        assert_eq!(std::fs::read_to_string(store::config_dir().join("hosts.bak")).unwrap(), "Y");
+    }
+
+    #[tokio::test]
+    async fn t_missing_hosts_fails_explicitly() {
+        let _g = testutil::io_lock();
+        // hosts 文件缺失 → ok=false 且错误含路径（AGENTS.md §4.4 禁止静默失败）
+        let hosts_file = testutil::hosts_file();
+        let backup = std::fs::read_to_string(&hosts_file).unwrap_or_default();
+        std::fs::remove_file(&hosts_file).unwrap();
+        let block = hosts::render_block(&[]);
+        let r = apply_system_hosts(&block, false);
+        assert!(!r.ok);
+        assert!(r.error.as_deref().unwrap().contains("读取系统 hosts 失败"));
+        // bytes_written 为 0
+        assert_eq!(r.bytes_written, 0);
+        // 还原，避免影响其他测试
+        std::fs::write(&hosts_file, backup).unwrap();
+    }
+
+    #[tokio::test]
+    async fn t_invalid_utf8_rejected() {
+        let _g = testutil::io_lock();
+        // 非 UTF-8 字节 → 显式失败，不回写损坏（hosts-merge.md §5 编码条款）
+        let hosts_file = testutil::hosts_file();
+        std::fs::write(&hosts_file, [0x47, 0x42, 0xC4, 0xE3, 0x0A]).unwrap(); // GBK "你好" + \n
+        let block = hosts::render_block(&[]);
+        let r = apply_system_hosts(&block, false);
+        assert!(!r.ok);
+        assert!(r.error.as_deref().unwrap().contains("UTF-8"));
+        // 原字节未被覆盖
+        let after = std::fs::read(&hosts_file).unwrap();
+        assert_eq!(after, vec![0x47, 0x42, 0xC4, 0xE3, 0x0A], "hosts 不得被 lossy 回写");
+        // 恢复合法内容，避免污染并行测试
+        testutil::write_hosts("127.0.0.1 localhost\n");
+    }
+}

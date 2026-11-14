@@ -1,0 +1,177 @@
+//! 启动序（design.md §5 main.rs）：
+//! logger → 单实例 mutex → 加载 store（首启则导入）→ tokio runtime
+//! （MCP supervisor + remote 刷新循环）→ tray-icon → eframe。
+//! 初始化失败给明确报错（消息框 + 日志）。
+
+mod apply;
+mod hosts;
+mod mcp;
+mod remote;
+mod state;
+mod store;
+mod tray;
+#[cfg(test)]
+mod testutil;
+mod ui;
+mod win;
+
+use crate::state::App;
+use anyhow::{Context, Result};
+use log::info;
+use std::io::Write;
+use std::sync::Mutex;
+
+fn main() {
+    if let Err(e) = run() {
+        // eframe 退出错误不算致命（窗口正常关闭返回 Err 部分 variant）
+        log::error!("fatal: {e:#}");
+        win::message_box_error(&format!("启动失败：{e:#}"));
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    init_logger();
+
+    info!("rust-switchhosts {} 启动", env!("CARGO_PKG_VERSION"));
+
+    // 单实例（重复实例已弹框提示）
+    if !win::acquire_single_instance() {
+        return Ok(());
+    }
+
+    // 配置加载 + 首启导入（返回需立即刷新的 remote 条目）
+    let (config, needs_refresh) = store::load_or_import()?;
+
+    // tokio runtime：MCP server 与 remote 刷新的后台执行环境
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("构建 tokio runtime 失败")?;
+    let handle = rt.handle().clone();
+    let client = remote::new_client();
+    let (settings_tx, settings_rx) = tokio::sync::watch::channel(config.settings.clone());
+    let app = App::new(config, handle, settings_tx, client);
+
+    // MCP supervisor（settings 驱动启停与端口热重启；内部自行 spawn）
+    mcp::spawn_supervisor(app.clone(), settings_rx);
+
+    // remote 定时刷新循环
+    app.tokio.spawn(remote::spawn_refresh_loop(app.clone()));
+
+    // 首启导入后无缓存正文的 remote 条目立即刷新（design.md §7.2.3）
+    if !needs_refresh.is_empty() {
+        info!("首轮立即刷新 {} 个无缓存 remote 条目", needs_refresh.len());
+        for id in needs_refresh {
+            let a = app.clone();
+            let h = a.tokio.clone();
+            h.spawn(async move {
+                if let Err(e) = remote::refresh_entry_and_apply(&a, &a.client, &id).await {
+                    log::warn!("首轮刷新条目 {id} 失败: {e}");
+                }
+            });
+        }
+    }
+
+    // 自启期望状态调和（settings.autostart 为唯一真源，防 schtasks 被外部删掉）
+    {
+        let app2 = app.clone();
+        let h = app2.tokio.clone();
+        h.spawn(async move {
+            let desired = {
+                let st = app2.read_state();
+                st.settings.autostart
+            };
+            // 幂等：任务不存在时的删除视为成功（ensure_schtasks_ok 容错）
+            let r = app2
+                .tokio
+                .spawn_blocking(move || win::set_autostart(desired))
+                .await;
+            match r {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => log::warn!("自启状态调和失败: {e:#}"),
+                Err(e) => log::warn!("自启调和任务 join 失败: {e}"),
+            }
+        });
+    }
+
+    // eframe 主窗口 + 托盘（Tray 在 AppCreator 内、主线程创建）
+    let native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("rust-switchhosts")
+            .with_inner_size([920.0, 620.0]),
+        ..Default::default()
+    };
+    let app_for_ui = app.clone();
+    eframe::run_native(
+        "rust-switchhosts",
+        native,
+        Box::new(move |cc| {
+            app_for_ui.waker.set(cc.egui_ctx.clone());
+            match ui::UiApp::new(app_for_ui) {
+                Ok(u) => Ok(Box::new(u) as Box<dyn eframe::App>),
+                Err(e) => Err(format!("初始化托盘/界面失败: {e:#}").into()),
+            }
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("eframe 异常退出: {e}"))?;
+
+    // run_native 返回 = 主窗口事件循环结束（仅调试构建无托盘退出路径时可能发生）
+    info!("主事件循环结束，进程退出");
+    Ok(())
+}
+
+/// 日志文件 sink：持锁写、锁损坏时静默丢弃（env_logger Pipe 目标）
+struct LogSink(Mutex<std::fs::File>);
+
+impl Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self.0.lock() {
+            Ok(mut f) => f.write(buf),
+            Err(_) => Ok(buf.len()),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.0.lock() {
+            Ok(mut f) => f.flush(),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+/// 日志：文件（%APPDATA%\rust-switchhosts\logs，启动时超过 2MB 轮转为 .old）。
+/// RUST_LOG 可覆盖级别。
+fn init_logger() {
+    let log_dir = store::logs_dir();
+    let log_file = log_dir.join("rust-switchhosts.log");
+    let file = std::fs::create_dir_all(&log_dir)
+        .ok()
+        .and_then(|_| {
+            // 简单轮转：超过 2MB → 移为 .old，开新文件
+            if let Ok(meta) = std::fs::metadata(&log_file) {
+                if meta.len() > 2 * 1024 * 1024 {
+                    let _ = std::fs::rename(&log_file, log_dir.join("rust-switchhosts.log.old"));
+                }
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_file)
+                .ok()
+        });
+
+    let mut builder = env_logger::Builder::new();
+    builder.format(|buf, record| {
+        let time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        writeln!(buf, "[{time}] [{:5}] {}", record.level(), record.args())
+    });
+    match std::env::var("RUST_LOG") {
+        Ok(spec) if !spec.is_empty() => builder.parse_filters(&spec),
+        _ => builder.filter_level(log::LevelFilter::Info),
+    };
+    match file {
+        Some(f) => builder.target(env_logger::Target::Pipe(Box::new(LogSink(Mutex::new(f))))),
+        None => builder.target(env_logger::Target::Stderr),
+    };
+    let _ = builder.try_init();
+}

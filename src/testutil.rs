@@ -1,0 +1,45 @@
+//! 测试专用环境：把 store 的 config 目录与系统 hosts 路径重定向到进程级临时目录。
+//! `cargo test` 全部测试共享同一套 override（OnceLock 语义），需要特定 hosts
+//! 内容的测试直接重写 `test_root()/hosts` 文件。
+
+#![cfg(test)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+static IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// 串行化所有触碰共享文件（hosts/config/备份目录）的测试
+pub fn io_lock() -> MutexGuard<'static, ()> {
+    IO_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// 测试根目录（进程唯一）。首次调用时完成 store override 初始化。
+pub fn test_root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("rust-switchhosts-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建测试目录失败");
+        let hosts = dir.join("hosts");
+        std::fs::write(&hosts, "127.0.0.1 localhost\n").expect("写测试 hosts 失败");
+        crate::store::set_test_overrides(dir.clone(), hosts);
+        dir
+    })
+}
+
+pub fn hosts_file() -> PathBuf {
+    test_root().join("hosts")
+}
+
+/// 覆写测试 hosts 文件内容
+pub fn write_hosts(content: &str) {
+    std::fs::write(hosts_file(), content).expect("覆写测试 hosts 失败");
+}
+
+pub fn read_hosts() -> String {
+    std::fs::read_to_string(hosts_file()).expect("读测试 hosts 失败")
+}
