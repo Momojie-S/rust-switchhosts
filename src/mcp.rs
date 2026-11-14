@@ -778,12 +778,16 @@ impl McpServer {
 
 /// settings → server 状态的调和循环：关=不监听；改端口=旧 listener 关闭后按新端口重启。
 /// 绑定失败（端口被占）→ `mcp_status.error` 显式可见 + 每 5s 自动重试（AGENTS.md §4.4）。
+/// **经 `app.tokio`（handle）spawn 而非裸 `tokio::spawn`**：本函数在 main.rs 启动序
+/// 的同步环境调用（彼时不在 runtime 上下文内，裸调必 panic「no reactor running」；
+/// 2026-11-14 修复 v0.1.0 起的启动必死 bug，测试见 t_spawn_supervisor_no_runtime_ctx）。
 pub fn spawn_supervisor(app: App, mut rx: tokio::sync::watch::Receiver<Settings>) {
     let ctx = Arc::new(McpCtx {
         client: app.client.clone(),
         app: app.clone(),
     });
-    tokio::spawn(async move {
+    let handle = app.tokio.clone();
+    handle.spawn(async move {
         let mut running: Option<McpServer> = None;
         loop {
             let (enabled, port) = {
@@ -1538,6 +1542,36 @@ mod tests {
         assert!(!is_err, "已删条目不得进入 failed（回收站内容不刷）");
         assert_eq!(payload["refreshed"], json!([]));
         assert_eq!(payload["failed"], json!([]));
+    }
+
+    #[test]
+    fn t_spawn_supervisor_no_runtime_ctx() {
+        // 回归（2026-11-14 启动必死 bug）：spawn_supervisor 在**无 runtime 上下文**
+        // 的同步环境必须可用——main.rs 启动序只持 handle。本测试故意用普通
+        // #[test] 而非 #[tokio::test]：修复前裸 tokio::spawn 在此必 panic
+        // 「no reactor running」（GUI 实机启动路径）。
+        let _g = testutil::io_lock();
+        testutil::test_root();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let settings = Settings {
+            mcp_enabled: false, // 不真实监听，supervisor 进 idle 循环
+            flush_dns_after_apply: false,
+            ..Default::default()
+        };
+        let config = Config {
+            version: 1,
+            entries: vec![],
+            settings: settings.clone(),
+        };
+        let (tx, _rx) = tokio::sync::watch::channel(settings.clone());
+        let app = App::new(config, rt.handle().clone(), tx, crate::remote::new_client());
+        let (_stx, srx) = tokio::sync::watch::channel(settings);
+        spawn_supervisor(app, srx);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        rt.shutdown_timeout(std::time::Duration::from_secs(2));
     }
 
     #[tokio::test]
