@@ -314,10 +314,17 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
   （1620×1080 真窗口报 1080×720，位图只含真实 surface 左上 2/3），右侧标题栏按钮
   一直在正常渲染；截图脚本必须先 `SetProcessDPIAware()`。② 根 Ui（`App::ui` 直收的
   Ui）上直接 `painter()` 画的东西垫在所有 Panel 背景之下（不可见）；叠加层一律走
-  `Area` overlay（与 §8.4「根 Ui allocate 破坏 Panel」同源：根 Ui 只配 Panel 布局，
-  别拿来做直接绘制）。③ 标题栏按钮定位：Panel 闭包内 `ui.painter()`/`allocate_rect`
-  用绝对屏幕坐标可靠（`ui.max_rect()` 即标题栏条带），布局式 `new_child` 有
-  §8.4 两条老坑，caption 按钮统一 `caption_button_at` 绝对坐标实现
+  独立层（与 §8.4「根 Ui allocate 破坏 Panel」同源：根 Ui 只配 Panel 布局，
+  别拿来做直接绘制）。③ **resize 手柄 = 全窗口点击失效的根因（实机定位，已修）**：
+  egui 0.37 里 ⑴ `Area` 在 `interactable` 默认开时会给**整个 Area 包围盒**注册一个
+  隐式 click widget；⑵ 每个 `new_child` 出的 Ui 也会把**自身 max_rect** 注册为
+  hover widget（`Ui::new` 默认 `sense=hover`）——而 hit-test 的层包含逻辑不看
+  sense：8 条手柄的包围盒=全窗口，任何一个全窗口的 Foreground widget 都会让
+  hit-test 在层包含判定处 break，其余层的控件全部被剔除——表现即「整个界面点击
+  无响应」。故手柄必须**每条一个独立 Foreground 层 child Ui、max_rect=条带本身**
+  （ui.rs `draw_resize_handles` 实现留痕）。④ 所有跨帧存在的 Area/interact/控件
+  id 必须逐帧稳定：`Id::unique` 每帧生成新 id，会打断「按下帧→抬起帧」的点击
+  配对与 hit-test 层序对照（titlebar-drag / Modal / local TextEdit 已改稳定 id）。
 - **已知取舍（用户接受）**：失去系统 resize 边缘与 Aero Snap
 - Win11 对无边框窗口无自动圆角：直角接受；提权（requireAdministrator）× 自拖拽
   （winit 走 PostMessage WM_NCLBUTTONDOWN，不受 UIPI 限制）无已知冲突——实机验收

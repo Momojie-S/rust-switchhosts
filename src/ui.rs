@@ -566,79 +566,84 @@ impl UiApp {
 
     /// 边缘 resize 手柄（ui-style.md §8.3：8 区域命中，drag_started 当帧发
     /// BeginResize；官方 custom_window_frame 范例 0.37.0 无 resize 代码，自实现）。
-    /// **必须走 Area overlay**——直接在根 Ui 上 allocate_rect 会破坏 Panel 布局
-    /// （2026-11-15 实机定位：整窗黑屏，手柄禁用后恢复）。最大化态禁用。
+    /// **每条手柄一个独立 Foreground 层 child Ui**——三个坑都是实机踩出来的：
+    /// ① 根 Ui 直接 allocate 破坏 Panel 布局（2026-11-14 整窗黑屏）；
+    /// ② `Area` 在 interactable 默认开时给整个包围盒注册隐式 click widget，而 8 条
+    ///    手柄的包围盒=全窗口 → 全窗口点击被吞；
+    /// ③ egui 0.37 每个 child Ui 都会把自身 max_rect 注册为 hover widget（`Ui::new`
+    ///    默认 sense=hover），hit-test 的层包含逻辑不看 sense——所以单个覆盖全窗口
+    ///    的 child Ui 同样屏蔽全部点击。只有「每条手柄一个小 Ui、max_rect=条带本身」
+    ///    才能既盖住边缘又不遮主界面。最大化态禁用。
     fn draw_resize_handles(&mut self, ui: &mut egui::Ui) {
         let maximized = ui.ctx().input(|i| i.viewport().maximized).unwrap_or(false);
         if maximized {
             return;
         }
         let content = ui.ctx().input(|i| i.content_rect());
-        egui::Area::new(Id::unique("resize-handles"))
-            .fixed_pos(content.left_top())
-            .movable(false)
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                // egui 全程屏幕坐标（Area 无平移变换）：手柄用 content 的屏幕矩形
-                let (l, t) = (content.left(), content.top());
-                let (r, bm) = (content.right(), content.bottom());
-                let b = 6.0;
-                let c = 14.0; // 角部捕获区稍大，易命中
-                let handles = [
-                    // 四边
-                    (
-                        egui::Rect::from_min_max(egui::pos2(l + c, t), egui::pos2(r - c, t + b)),
-                        ResizeDirection::North,
-                        CursorIcon::ResizeVertical,
-                    ),
-                    (
-                        egui::Rect::from_min_max(egui::pos2(l + c, bm - b), egui::pos2(r - c, bm)),
-                        ResizeDirection::South,
-                        CursorIcon::ResizeVertical,
-                    ),
-                    (
-                        egui::Rect::from_min_max(egui::pos2(r - b, t + c), egui::pos2(r, bm - c)),
-                        ResizeDirection::East,
-                        CursorIcon::ResizeHorizontal,
-                    ),
-                    (
-                        egui::Rect::from_min_max(egui::pos2(l, t + c), egui::pos2(l + b, bm - c)),
-                        ResizeDirection::West,
-                        CursorIcon::ResizeHorizontal,
-                    ),
-                    // 四角
-                    (
-                        egui::Rect::from_min_size(egui::pos2(l, t), Vec2::splat(c)),
-                        ResizeDirection::NorthWest,
-                        CursorIcon::ResizeNwSe,
-                    ),
-                    (
-                        egui::Rect::from_min_size(egui::pos2(r - c, t), Vec2::splat(c)),
-                        ResizeDirection::NorthEast,
-                        CursorIcon::ResizeNeSw,
-                    ),
-                    (
-                        egui::Rect::from_min_size(egui::pos2(l, bm - c), Vec2::splat(c)),
-                        ResizeDirection::SouthWest,
-                        CursorIcon::ResizeNeSw,
-                    ),
-                    (
-                        egui::Rect::from_min_size(egui::pos2(r - c, bm - c), Vec2::splat(c)),
-                        ResizeDirection::SouthEast,
-                        CursorIcon::ResizeNwSe,
-                    ),
-                ];
-                for (rect, dir, cursor) in handles {
-                    let resp = ui
-                        .allocate_rect(rect, Sense::click_and_drag())
-                        .on_hover_cursor(cursor);
-                    if resp.drag_started() {
-                        // 官方 caveat：BeginResize 必须在左键按下（drag_started）当帧发出
-                        ui.ctx()
-                            .send_viewport_cmd(ViewportCommand::BeginResize(dir));
-                    }
-                }
-            });
+        // 稳定 id：层 id 逐帧一致是 hit-test 跨帧配对的前提
+        let layer = egui::LayerId::new(egui::Order::Foreground, ui.id().with("resize-handles"));
+        // egui 全程屏幕坐标（无平移变换）：手柄用 content 的屏幕矩形
+        let (l, t) = (content.left(), content.top());
+        let (r, bm) = (content.right(), content.bottom());
+        let b = 6.0;
+        let c = 14.0; // 角部捕获区稍大，易命中
+        let handles = [
+            // 四边
+            (
+                egui::Rect::from_min_max(egui::pos2(l + c, t), egui::pos2(r - c, t + b)),
+                ResizeDirection::North,
+                CursorIcon::ResizeVertical,
+            ),
+            (
+                egui::Rect::from_min_max(egui::pos2(l + c, bm - b), egui::pos2(r - c, bm)),
+                ResizeDirection::South,
+                CursorIcon::ResizeVertical,
+            ),
+            (
+                egui::Rect::from_min_max(egui::pos2(r - b, t + c), egui::pos2(r, bm - c)),
+                ResizeDirection::East,
+                CursorIcon::ResizeHorizontal,
+            ),
+            (
+                egui::Rect::from_min_max(egui::pos2(l, t + c), egui::pos2(l + b, bm - c)),
+                ResizeDirection::West,
+                CursorIcon::ResizeHorizontal,
+            ),
+            // 四角
+            (
+                egui::Rect::from_min_size(egui::pos2(l, t), Vec2::splat(c)),
+                ResizeDirection::NorthWest,
+                CursorIcon::ResizeNwSe,
+            ),
+            (
+                egui::Rect::from_min_size(egui::pos2(r - c, t), Vec2::splat(c)),
+                ResizeDirection::NorthEast,
+                CursorIcon::ResizeNeSw,
+            ),
+            (
+                egui::Rect::from_min_size(egui::pos2(l, bm - c), Vec2::splat(c)),
+                ResizeDirection::SouthWest,
+                CursorIcon::ResizeNeSw,
+            ),
+            (
+                egui::Rect::from_min_size(egui::pos2(r - c, bm - c), Vec2::splat(c)),
+                ResizeDirection::SouthEast,
+                CursorIcon::ResizeNwSe,
+            ),
+        ];
+        for (rect, dir, cursor) in handles {
+            // 每条手柄独立小 Ui：自身注册的 hover widget 只覆盖条带，不遮主界面
+            let mut band_ui = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(rect));
+            let resp = band_ui
+                .allocate_rect(rect, Sense::click_and_drag())
+                .on_hover_cursor(cursor);
+            if resp.drag_started() {
+                // 官方 caveat：BeginResize 必须在左键按下（drag_started）当帧发出
+                band_ui
+                    .ctx()
+                    .send_viewport_cmd(ViewportCommand::BeginResize(dir));
+            }
+        }
     }
 
     /// 自绘标题栏（ui-style.md §8.3）：标题 + 拖拽区（双击最大化）+
@@ -655,7 +660,9 @@ impl UiApp {
                 // 整条拖拽区（官方 custom_window_frame 范例模式：interact 先于按钮，
                 // 按钮画在其上命中优先）
                 let rect = ui.max_rect();
-                let drag = ui.interact(rect, Id::unique("titlebar-drag"), Sense::click_and_drag());
+                // 稳定 id：跨帧恒定才能完成「按下帧→抬起帧」的点击配对
+                let drag =
+                    ui.interact(rect, ui.id().with("titlebar-drag"), Sense::click_and_drag());
                 if drag.drag_started_by(egui::PointerButton::Primary) {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
@@ -1201,7 +1208,7 @@ impl UiApp {
 
         let mut changed_this_frame = false;
         let edit_height = (ui.available_height() - 28.0).max(120.0);
-        let text_id = Id::unique(("local-edit", entry.id.as_str()));
+        let text_id = Id::new(("local-edit", entry.id.as_str()));
         egui::ScrollArea::both()
             .auto_shrink(false)
             .max_height(edit_height)
@@ -1500,7 +1507,7 @@ impl UiApp {
             "编辑条目"
         };
         let mut save: Option<(String, EntryKind, String, Option<u64>)> = None;
-        let res = egui::Modal::new(Id::unique("edit-dialog")).show(ui.ctx(), |ui| {
+        let res = egui::Modal::new(Id::new("edit-dialog")).show(ui.ctx(), |ui| {
             ui.set_min_width(420.0);
             ui.heading(modal_title);
             ui.separator();
@@ -1674,7 +1681,7 @@ impl UiApp {
         };
         let p = theme::palette(ui.ctx().theme());
         let mut confirm = false;
-        let res = egui::Modal::new(Id::unique("delete-confirm")).show(ui.ctx(), |ui| {
+        let res = egui::Modal::new(Id::new("delete-confirm")).show(ui.ctx(), |ui| {
             ui.set_min_width(320.0);
             ui.heading("删除条目");
             ui.separator();
@@ -1734,7 +1741,7 @@ impl UiApp {
         };
         let p = theme::palette(ui.ctx().theme());
         let mut confirm = false;
-        let res = egui::Modal::new(Id::unique("import-preview")).show(ui.ctx(), |ui| {
+        let res = egui::Modal::new(Id::new("import-preview")).show(ui.ctx(), |ui| {
             ui.set_min_width(460.0);
             ui.heading("确认导入");
             ui.separator();
@@ -1954,7 +1961,7 @@ impl UiApp {
                 }
             };
             let elevated = self.elevated;
-            let res = egui::Modal::new(Id::unique("settings-dialog")).show(ui.ctx(), |ui| {
+            let res = egui::Modal::new(Id::new("settings-dialog")).show(ui.ctx(), |ui| {
                 ui.set_min_width(480.0);
                 ui.horizontal(|ui| {
                     ui.heading("设置");
