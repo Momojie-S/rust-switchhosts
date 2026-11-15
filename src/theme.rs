@@ -320,6 +320,10 @@ fn build_style(theme: Theme) -> Style {
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.interact_size.y = 28.0;
+    // 界面文字不可选中（egui 默认 true 使所有 Label 悬浮显示 I-beam 编辑光标——
+    // 「设置」等 chrome 文字像编辑态，2026-11-16 用户反馈）；hosts 内容区按行
+    // 显式 Label::selectable(true)（draw_hosts_code_view），可复制语义只在内容区
+    style.interaction.selectable_labels = false;
 
     // 字阶（FontId.size = 逻辑像素，无 CSS pt 换算——评审 P1-1；ui-style.md §2.3）
     // Heading 用 ui-bold 命名族（Segoe Bold → Inter-SemiBold 回落）

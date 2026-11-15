@@ -1582,7 +1582,9 @@ impl UiApp {
                         .color(p.text_muted)
                         .family(egui::FontFamily::Proportional),
                 );
-                ui.label(theme::hosts_line_job(line, p));
+                // 内容行可选（可复制是内容区真实需求；界面 chrome 文字已全局
+                // selectable_labels=false——I-beam 只属于这里与输入框）
+                ui.add(egui::Label::new(theme::hosts_line_job(line, p)).selectable(true));
             });
         }
         let total = content.lines().count();
