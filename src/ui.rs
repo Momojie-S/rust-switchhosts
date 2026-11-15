@@ -939,6 +939,9 @@ impl UiApp {
     fn draw_list_panel(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui.ctx().theme());
         egui::Panel::left("entries")
+            // Side 面板 egui 默认 resizable=true（Top/Bottom 是 false）——exact_size 锁宽后
+            // 分隔条显示可拖光标却拖不动（假 affordance，2026-11-16 用户反馈）
+            .resizable(false)
             .exact_size(300.0)
             .frame(egui::Frame::new().fill(p.window_bg))
             .show(ui, |ui| {
