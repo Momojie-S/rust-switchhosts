@@ -581,7 +581,10 @@ impl UiApp {
         }
         let content = ui.ctx().input(|i| i.content_rect());
         // 稳定 id：层 id 逐帧一致是 hit-test 跨帧配对的前提
-        let layer = egui::LayerId::new(egui::Order::Foreground, ui.id().with("resize-handles"));
+        let layer = egui::LayerId::new(
+            egui::Order::Foreground,
+            ui.scope_id().with("resize-handles"),
+        );
         // egui 全程屏幕坐标（无平移变换）：手柄用 content 的屏幕矩形
         let (l, t) = (content.left(), content.top());
         let (r, bm) = (content.right(), content.bottom());
@@ -661,8 +664,11 @@ impl UiApp {
                 // 按钮画在其上命中优先）
                 let rect = ui.max_rect();
                 // 稳定 id：跨帧恒定才能完成「按下帧→抬起帧」的点击配对
-                let drag =
-                    ui.interact(rect, ui.id().with("titlebar-drag"), Sense::click_and_drag());
+                let drag = ui.interact(
+                    rect,
+                    ui.scope_id().with("titlebar-drag"),
+                    Sense::click_and_drag(),
+                );
                 if drag.drag_started_by(egui::PointerButton::Primary) {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
@@ -783,8 +789,9 @@ impl UiApp {
             });
     }
 
-    /// 左列 300px（ui-style.md §8.4）：系统 hosts 卡片 → 工具行 → 过滤 → 条目行
-    /// → 设置卡片（底部常驻）
+    /// 左列 300px（ui-style.md §8.4）：系统 hosts 行 → 工具行 → 过滤 → 条目行
+    /// → 设置行（底部常驻）——列表内所有可点条目统一行样式（用户反馈：卡片
+    /// 与条目行不一致、宽度未撑满，2026-11-15）
     fn draw_list_panel(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui.ctx().theme());
         egui::Panel::left("entries")
@@ -793,27 +800,10 @@ impl UiApp {
             .show(ui, |ui| {
                 ui.add_space(8.0);
 
-                // 系统 hosts 专属卡片（§8.4）
-                let sys_resp = card_frame(ui.ctx().theme())
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            icon_tile(ui, icon::MONITOR, p.accent);
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new("系统 hosts")
-                                        .size(14.0)
-                                        .color(p.text_primary),
-                                );
-                                ui.label(
-                                    egui::RichText::new("查看当前真实生效的 hosts（只读）")
-                                        .size(11.0)
-                                        .color(p.text_secondary),
-                                );
-                            });
-                        });
-                    })
-                    .response;
-                if sys_resp.interact(Sense::click()).clicked() {
+                // 系统 hosts 固定行（与条目行同壳；选中态跟随只读视图）
+                let sys_resp =
+                    fixed_list_row(ui, icon::MONITOR, "系统 hosts", self.show_system_hosts);
+                if sys_resp.clicked() {
                     self.show_system_hosts = true;
                     if self.system_hosts_cache.lock().expect("sys_hosts").is_none() {
                         self.load_system_hosts();
@@ -885,9 +875,8 @@ impl UiApp {
                 let shown = entries.len();
                 let total = self.app.read_state().entries.len();
 
-                // 底部设置卡片让位：ScrollArea 限高
-                let card_h = 52.0;
-                let scroll_h = (ui.available_height() - card_h - 8.0).max(60.0);
+                // 底部设置行让位：ScrollArea 限高
+                let scroll_h = (ui.available_height() - 34.0 - 8.0).max(60.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .max_height(scroll_h)
@@ -903,17 +892,10 @@ impl UiApp {
                         }
                     });
 
-                // 设置卡片（§8.4 底部常驻）
+                // 设置固定行（§8.4 底部常驻，与条目行同壳）
                 ui.add_space(4.0);
-                let set_resp = card_frame(ui.ctx().theme())
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            icon_tile(ui, icon::SETTINGS, p.text_secondary);
-                            ui.label(egui::RichText::new("设置").size(14.0).color(p.text_primary));
-                        });
-                    })
-                    .response;
-                if set_resp.interact(Sense::click()).clicked() {
+                let set_resp = fixed_list_row(ui, icon::SETTINGS, "设置", false);
+                if set_resp.clicked() {
                     self.show_settings = true;
                 }
                 ui.add_space(8.0);
@@ -1208,7 +1190,7 @@ impl UiApp {
 
         let mut changed_this_frame = false;
         let edit_height = (ui.available_height() - 28.0).max(120.0);
-        let text_id = Id::new(("local-edit", entry.id.as_str()));
+        let text_id = Id::unique(("local-edit", entry.id.as_str()));
         egui::ScrollArea::both()
             .auto_shrink(false)
             .max_height(edit_height)
@@ -1289,27 +1271,25 @@ impl UiApp {
         }
     }
 
-    /// remote 编辑器：标题行刷新按钮 + 缓存正文只读高亮（§8.4/§8.5；
-    /// url/间隔/上次刷新在 ✏ 配置弹窗）
+    /// remote 编辑器：标题行（图标+标题+只读徽章+右缘刷新图标钮）+ 缓存正文
+    /// 只读高亮（§8.4/§8.5；url/间隔/上次刷新在 ✏ 配置弹窗）。
+    /// 用户反馈（2026-11-15）：注解文字（remote 缓存/只读/语法高亮）对用户无意义，
+    /// 只留「只读」徽章；刷新按钮纯图标。
     fn draw_remote_editor(&mut self, ui: &mut egui::Ui, entry: &Entry) {
         let p = theme::palette(ui.ctx().theme());
         let mut refresh_clicked = false;
-        ui.horizontal(|ui| {
-            ui.label(icon_label(icon::GLOBE, "", 15.0).color(p.text_secondary));
-            ui.heading(&entry.title);
-            ui.weak("（remote 缓存，只读）");
-            // 标题行右侧刷新按钮（行内容短，spacer 右对齐安全）
-            ui.add_space((ui.available_width() - 96.0).max(0.0));
-            if ui
-                .add(egui::Button::new(icon_label(icon::REFRESH, "刷新", 13.0)))
-                .clicked()
-            {
+        // RTL 布局：先加的在右——刷新钮贴右缘，标题组靠左（Modal 头部同款已验证）
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            if icon_button(ui, icon::REFRESH, 14.0, "立即刷新（写入缓存）").clicked() {
                 refresh_clicked = true;
             }
+            readonly_badge(ui);
+            ui.add_space(4.0);
+            ui.heading(&entry.title);
+            ui.label(icon_label(icon::GLOBE, "", 15.0).color(p.text_secondary));
         });
         ui.separator();
 
-        ui.label("缓存正文（只读，语法高亮）：");
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .max_height(ui.available_height() - 28.0)
@@ -1507,7 +1487,7 @@ impl UiApp {
             "编辑条目"
         };
         let mut save: Option<(String, EntryKind, String, Option<u64>)> = None;
-        let res = egui::Modal::new(Id::new("edit-dialog")).show(ui.ctx(), |ui| {
+        let res = egui::Modal::new(Id::unique("edit-dialog")).show(ui.ctx(), |ui| {
             ui.set_min_width(420.0);
             ui.heading(modal_title);
             ui.separator();
@@ -1599,7 +1579,7 @@ impl UiApp {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                     if ui.add(theme::primary_button(ui, "保存")).clicked() {
                         // 前端校验（state 层为最终权威，双保险 §8.5）
                         let title = dlg.title.trim().to_string();
@@ -1681,7 +1661,7 @@ impl UiApp {
         };
         let p = theme::palette(ui.ctx().theme());
         let mut confirm = false;
-        let res = egui::Modal::new(Id::new("delete-confirm")).show(ui.ctx(), |ui| {
+        let res = egui::Modal::new(Id::unique("delete-confirm")).show(ui.ctx(), |ui| {
             ui.set_min_width(320.0);
             ui.heading("删除条目");
             ui.separator();
@@ -1692,7 +1672,7 @@ impl UiApp {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                     if ui
                         .add_enabled(
                             !d.in_flight,
@@ -1741,7 +1721,7 @@ impl UiApp {
         };
         let p = theme::palette(ui.ctx().theme());
         let mut confirm = false;
-        let res = egui::Modal::new(Id::new("import-preview")).show(ui.ctx(), |ui| {
+        let res = egui::Modal::new(Id::unique("import-preview")).show(ui.ctx(), |ui| {
             ui.set_min_width(460.0);
             ui.heading("确认导入");
             ui.separator();
@@ -1768,7 +1748,7 @@ impl UiApp {
                 });
             ui.separator();
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                     if ui
                         .add_enabled(
                             !parse.entries.is_empty(),
@@ -1961,11 +1941,21 @@ impl UiApp {
                 }
             };
             let elevated = self.elevated;
-            let res = egui::Modal::new(Id::new("settings-dialog")).show(ui.ctx(), |ui| {
-                ui.set_min_width(480.0);
+            let res = egui::Modal::new(Id::unique("settings-dialog")).show(ui.ctx(), |ui| {
+                // Modal 是 Area：available_width=全屏未收敛，必须显式夹住宽度，
+                // 否则卡片满宽/RTL 行 available 右缘会溢出弹窗（§8.6）
+                ui.set_min_width(500.0);
+                ui.set_max_width(500.0);
                 ui.horizontal(|ui| {
-                    ui.heading("设置");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.vertical(|ui| {
+                        ui.heading("设置");
+                        ui.label(
+                            egui::RichText::new("更改即时保存并生效")
+                                .size(12.0)
+                                .color(p.text_secondary),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                         if ui
                             .add(egui::Button::new(icon_label(icon::CLOSE, "", 12.0)).frame(false))
                             .clicked()
@@ -1974,42 +1964,44 @@ impl UiApp {
                         }
                     });
                 });
-                ui.separator();
+                ui.add_space(6.0);
 
-                // 外观
+                // 外观（Win11 设置样式：节标题 + 满宽卡片，行=左标签右控件）
                 ui.label(
                     egui::RichText::new("外观")
                         .size(12.0)
                         .color(p.text_secondary),
                 );
                 card_frame(ui.ctx().theme()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("界面配色：");
-                        if ui
-                            .radio_value(&mut s.theme, ThemePref::Dark, "深色")
-                            .changed()
-                        {
-                            changed = true;
-                            immediate_theme = Some(s.theme);
-                        }
-                        if ui
-                            .radio_value(&mut s.theme, ThemePref::Light, "浅色")
-                            .changed()
-                        {
-                            changed = true;
-                            immediate_theme = Some(s.theme);
-                        }
-                        if ui
-                            .radio_value(&mut s.theme, ThemePref::System, "跟随系统")
-                            .changed()
-                        {
-                            changed = true;
-                            immediate_theme = Some(s.theme);
-                        }
-                        ui.weak("（即时生效）");
+                    ui.set_min_width(476.0); // 卡片满宽=弹窗内容500-卡片内距24
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                        // RTL：先加的在右——控件组贴右缘，标签居左
+                        ui.horizontal(|ui| {
+                            if ui
+                                .radio_value(&mut s.theme, ThemePref::Dark, "深色")
+                                .changed()
+                            {
+                                changed = true;
+                                immediate_theme = Some(s.theme);
+                            }
+                            if ui
+                                .radio_value(&mut s.theme, ThemePref::Light, "浅色")
+                                .changed()
+                            {
+                                changed = true;
+                                immediate_theme = Some(s.theme);
+                            }
+                            if ui
+                                .radio_value(&mut s.theme, ThemePref::System, "跟随系统")
+                                .changed()
+                            {
+                                changed = true;
+                                immediate_theme = Some(s.theme);
+                            }
+                        });
+                        ui.label("界面配色");
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("界面字号：");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                         // 预设下拉（§8.6）：80/100/125/150/175/200%，自定义兜底
                         let preset = [0.8f32, 1.0, 1.25, 1.5, 1.75, 2.0];
                         let is_custom = !preset.contains(&s.ui_font_scale);
@@ -2036,7 +2028,7 @@ impl UiApp {
                                     }
                                 }
                             });
-                        ui.weak("（即时生效）");
+                        ui.label("界面字号");
                     });
                 });
 
@@ -2047,19 +2039,19 @@ impl UiApp {
                         .color(p.text_secondary),
                 );
                 card_frame(ui.ctx().theme()).show(ui, |ui| {
+                    ui.set_min_width(476.0); // 卡片满宽=弹窗内容500-卡片内距24
                     if ui
                         .checkbox(&mut s.flush_dns_after_apply, "写入后自动刷新 DNS")
                         .changed()
                     {
                         changed = true;
                     }
-                    ui.horizontal(|ui| {
-                        ui.label("apply 后置命令：");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                         let mut buf = s.post_apply_cmd.clone().unwrap_or_default();
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut buf)
                                 .hint_text("如 taskkill /IM chrome.exe /F（可留空）")
-                                .desired_width(280.0),
+                                .desired_width(240.0),
                         );
                         if resp.changed() {
                             let cmd = buf.trim();
@@ -2070,8 +2062,13 @@ impl UiApp {
                             };
                             changed = true;
                         }
+                        ui.label("apply 后置命令");
                     });
-                    ui.weak("（apply 成功后后台执行 cmd /C；失败在状态栏显式提示）");
+                    ui.label(
+                        egui::RichText::new("apply 成功后后台执行 cmd /C；失败在状态栏显式提示")
+                            .size(11.0)
+                            .color(p.text_secondary),
+                    );
                 });
 
                 // MCP server（组标题右侧运行状态徽章 §8.6）
@@ -2091,22 +2088,27 @@ impl UiApp {
                     );
                 });
                 card_frame(ui.ctx().theme()).show(ui, |ui| {
+                    ui.set_min_width(476.0); // 卡片满宽=弹窗内容500-卡片内距24
                     if ui
                         .checkbox(&mut s.mcp_enabled, "启动 MCP server（仅 127.0.0.1）")
                         .changed()
                     {
                         changed = true;
                     }
-                    ui.horizontal(|ui| {
-                        ui.label("端口：");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                         if ui
                             .add(egui::DragValue::new(&mut s.mcp_port).range(1024..=65535))
                             .changed()
                         {
                             changed = true;
                         }
-                        ui.weak("（改动即时热重启监听）");
+                        ui.label("端口");
                     });
+                    ui.label(
+                        egui::RichText::new("改动端口即时热重启监听")
+                            .size(11.0)
+                            .color(p.text_secondary),
+                    );
                 });
 
                 // 系统
@@ -2116,6 +2118,7 @@ impl UiApp {
                         .color(p.text_secondary),
                 );
                 card_frame(ui.ctx().theme()).show(ui, |ui| {
+                    ui.set_min_width(476.0); // 卡片满宽=弹窗内容500-卡片内距24
                     if ui
                         .checkbox(&mut s.autostart, "开机自启（schtasks）")
                         .changed()
@@ -2177,21 +2180,49 @@ impl UiApp {
 fn card_frame(theme: egui::Theme) -> egui::Frame {
     let p = theme::palette(theme);
     egui::Frame::new()
-        .fill(p.faint_bg)
+        .fill(p.panel_bg)
         .stroke(egui::Stroke::new(1.0, p.border_default))
         .corner_radius(egui::CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(10))
+        .inner_margin(egui::Margin::same(12))
 }
 
-/// 卡片内图标块（圆角小底 + 图标）
-fn icon_tile(ui: &mut egui::Ui, glyph: char, tint: egui::Color32) {
+/// 左列固定行（系统 hosts / 设置）：与条目行同壳——34px、全宽、hover 底、
+/// 圆角 6、左缘内缩 8（§8.4 一致性：列表里所有可点条目统一样式）
+fn fixed_list_row(ui: &mut egui::Ui, glyph: char, text: &str, selected: bool) -> egui::Response {
+    let p = theme::palette(ui.ctx().theme());
+    let row_h = 34.0;
+    let row_w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+    if selected || resp.hovered() {
+        ui.painter_at(rect).rect_filled(
+            rect,
+            egui::CornerRadius::same(6),
+            if selected { p.selected_bg } else { p.hover_bg },
+        );
+    }
+    let mut content = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    content.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.label(theme::icon_text(glyph, 14.0).color(p.text_secondary));
+        ui.label(egui::RichText::new(text).size(14.0).color(p.text_primary));
+    });
+    resp
+}
+
+/// 「只读」小徽章（remote 标题行用；subtle 胶囊，不喧宾夺主）
+fn readonly_badge(ui: &mut egui::Ui) {
     let p = theme::palette(ui.ctx().theme());
     egui::Frame::new()
-        .fill(tint.gamma_multiply(0.28))
-        .corner_radius(egui::CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(6, 6))
+        .fill(p.faint_bg)
+        .stroke(egui::Stroke::new(1.0, p.border_default))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(6, 2))
         .show(ui, |ui| {
-            ui.label(theme::icon_text(glyph, 14.0).color(p.accent_fg));
+            ui.label(
+                egui::RichText::new("只读")
+                    .size(11.0)
+                    .color(p.text_secondary),
+            );
         });
 }
 
