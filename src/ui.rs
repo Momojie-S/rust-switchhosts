@@ -1410,10 +1410,9 @@ impl UiApp {
                                     .to_string()
                             })
                             .unwrap_or_default();
-                        let mut text = format!(
-                            "✓ 已应用 {time} · {}B · 遗留区块剥离:{}",
-                            a.bytes_written, a.legacy_stripped
-                        );
+                        let mut text = format!("✓ 已应用 {time}");
+                        // 字节数/遗留剥离不进状态栏（对用户无意义，仅 MCP apply_hosts 返回）；
+                        // 可疑行是真实警示，>0 才显示
                         if a.invalid_lines > 0 {
                             text.push_str(&format!(" · 可疑行:{}", a.invalid_lines));
                         }
