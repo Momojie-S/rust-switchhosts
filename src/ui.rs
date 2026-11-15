@@ -113,6 +113,44 @@ impl IntervalChoice {
 }
 
 /// ✏ 配置弹窗（新增/编辑共用，ui-style.md §8.5）
+/// 业务错误汇总槽（写入即打时间戳）：状态栏只显示 10s 内的「新鲜错误」——
+/// 旧错误永驻会误导新操作（UE 审计 #22）；弹窗内回显用 peek 不过期
+#[derive(Clone)]
+struct ErrorSink {
+    slot: Arc<StdMutex<Option<String>>>,
+    at: Arc<StdMutex<Option<Instant>>>,
+}
+
+impl ErrorSink {
+    fn new() -> Self {
+        Self {
+            slot: Arc::new(StdMutex::new(None)),
+            at: Arc::new(StdMutex::new(None)),
+        }
+    }
+    fn set(&self, msg: String) {
+        *self.slot.lock().expect("last_error") = Some(msg);
+        *self.at.lock().expect("last_error_at") = Some(Instant::now());
+    }
+    fn clear(&self) {
+        *self.slot.lock().expect("last_error") = None;
+        *self.at.lock().expect("last_error_at") = None;
+    }
+    /// 仅取 10s 内的错误（状态栏展示）
+    fn fresh(&self) -> Option<String> {
+        let at = *self.at.lock().expect("last_error_at");
+        let slot = self.slot.lock().expect("last_error").clone();
+        match (at, slot) {
+            (Some(t), Some(m)) if t.elapsed() < std::time::Duration::from_secs(10) => Some(m),
+            _ => None,
+        }
+    }
+    /// 不过期读取（弹窗内错误回显）
+    fn peek(&self) -> Option<String> {
+        self.slot.lock().expect("last_error").clone()
+    }
+}
+
 struct EditDialog {
     /// None = 新建；Some = 编辑目标 id
     edit_id: Option<String>,
@@ -123,6 +161,8 @@ struct EditDialog {
     interval: Option<u64>,
     interval_custom_label: Option<String>,
     error: Option<String>,
+    /// 保存进行中（update_entry/add_entry 异步期禁用保存钮，结果经 edit_save_result 回传）
+    save_in_flight: bool,
 }
 
 /// 🗑 删除确认弹窗（§8.5：删除后不可恢复；失败红字留在弹窗）
@@ -157,16 +197,29 @@ pub struct UiApp {
     delete_confirm: Option<DeleteConfirm>,
     /// 删除结果回传（async → logic 消费：成功关弹窗，失败红字留弹窗）
     delete_result: Arc<StdMutex<Option<(String, Option<String>)>>>,
+    /// ✏ 保存结果回传（async → logic 消费：成功关弹窗自动选中，失败红字留弹窗 §8.5）
+    edit_save_result: Arc<StdMutex<Option<(String, Option<String>)>>>,
     /// 导入预览（Some = 显示确认弹窗；§8.5 双格式）
     import_preview: Option<crate::store::ImportParse>,
+    /// 导入文件级错误（>10MB/非 UTF-8/非归档 JSON）——弹窗呈现而非只进状态栏
+    ///（UE 审计 #10：选完文件界面毫无动静 = 「点击没反应」重灾区）
+    import_error: Arc<StdMutex<Option<String>>>,
+    /// 导入错误弹窗内容快照（logic 从 import_error 消费，Some = 显示）
+    import_error_ui: Option<String>,
+    /// 首启自动 apply 幂等标记（每会话一次，UE 审计 #1）
+    startup_apply_done: bool,
     show_export: bool,
     elevated: bool,
-    /// 最近业务错误（apply 失败/刷新失败/设置失败等），状态栏展示（评审 P2 泛化）
-    last_error: Arc<StdMutex<Option<String>>>,
+    /// 最近业务错误（apply 失败/刷新失败/设置失败等，带时间戳 10s 新鲜期 §8.5）
+    last_error: ErrorSink,
     /// 非错误类通知（导出成功等），状态栏蓝色展示
     last_info: Arc<StdMutex<Option<String>>>,
+    /// 进行中的手动 remote 刷新（条目 id 集合；按钮防重 + 进行态显示 §8.4）
+    refreshing: Arc<StdMutex<std::collections::HashSet<String>>>,
     /// toggle 失败 → muda 菜单勾选已本地翻转而 state 未变 → 强制重建托盘菜单
     tray_dirty_flag: Arc<StdMutex<bool>>,
+    /// flip 失败的条目（id + 时刻；行内 3s 红边警示，UE 审计 #23）
+    flip_failed: Arc<StdMutex<Option<(String, std::time::Instant)>>>,
     /// 左侧列表过滤框（大小写不敏感子串：标题/内容/url；仅作用于条目行 §8.4）
     filter: String,
     /// 全局热键触发标志（win.rs 线程置位，logic() swap 消费）
@@ -250,12 +303,18 @@ impl UiApp {
             edit_dialog: None,
             delete_confirm: None,
             delete_result: Arc::new(StdMutex::new(None)),
+            edit_save_result: Arc::new(StdMutex::new(None)),
             import_preview: None,
+            import_error: Arc::new(StdMutex::new(None)),
+            import_error_ui: None,
+            startup_apply_done: false,
             show_export: false,
             elevated: crate::win::is_elevated(),
-            last_error: Arc::new(StdMutex::new(None)),
+            last_error: ErrorSink::new(),
             last_info: Arc::new(StdMutex::new(None)),
+            refreshing: Arc::new(StdMutex::new(std::collections::HashSet::new())),
             tray_dirty_flag: Arc::new(StdMutex::new(false)),
+            flip_failed: Arc::new(StdMutex::new(None)),
             filter: String::new(),
             hotkey_flag,
             window_visible: true,
@@ -298,6 +357,12 @@ impl UiApp {
     fn flush_local_edit(&mut self, id: &str) {
         self.pending_flush.remove(id);
         if !self.draft_dirty(id) {
+            // 草稿与已生效内容一致（输入后删回原文）→ 清掉卡死的「…（编辑中）」
+            // 徽章（UE 审计 #2：提前 return 时 Pending 永不消退）
+            let mut st = self.edit_status.lock().expect("edit_status");
+            if matches!(st.get(id), Some(EditStatus::Pending)) {
+                st.insert(id.to_string(), EditStatus::Applied);
+            }
             return;
         }
         let Some(text) = self.drafts.get(id).map(|d| d.text.clone()) else {
@@ -315,14 +380,14 @@ impl UiApp {
             let outcome = match app.set_entry_content(&id, text).await {
                 Ok(report) if report.ok => EditStatus::Applied,
                 Ok(report) => {
-                    *err.lock().expect("last_error") = Some(format!(
+                    err.set(format!(
                         "自动生效失败: {}",
                         report.error.unwrap_or_else(|| "未知错误".into())
                     ));
                     EditStatus::Failed
                 }
                 Err(e) => {
-                    *err.lock().expect("last_error") = Some(format!("自动生效失败: {e}"));
+                    err.set(format!("自动生效失败: {e}"));
                     EditStatus::Failed
                 }
             };
@@ -353,7 +418,7 @@ impl UiApp {
                         if let Err(e) = app.flip_entry(&id).await {
                             // muda 菜单勾选已本地翻转而 state 未必变化 → 强制重建对齐
                             *dirty.lock().expect("tray_dirty") = true;
-                            *err.lock().expect("last_error") = Some(format!("切换条目失败: {e}"));
+                            err.set(format!("切换条目失败: {e}"));
                         }
                     });
                 }
@@ -368,8 +433,7 @@ impl UiApp {
                                 .map(|(id, e)| format!("{id}: {e}"))
                                 .collect::<Vec<_>>()
                                 .join("；");
-                            *err.lock().expect("last_error") =
-                                Some(format!("托盘「刷新全部」部分失败：{msg}"));
+                            err.set(format!("托盘「刷新全部」部分失败：{msg}"));
                         }
                     });
                 }
@@ -404,6 +468,8 @@ impl UiApp {
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.window_visible = true;
+        // 唤回即还原托盘提示（隐藏期的指路 tooltip 用完即撤）
+        self.tray.set_tooltip("rust-switchhosts");
     }
 
     /// 退出（托盘「退出」）：local 编辑稿**同步**写进 state → persist_sync →
@@ -434,11 +500,14 @@ impl UiApp {
         let app = self.app.clone();
         let err = self.last_error.clone();
         let dirty = self.tray_dirty_flag.clone();
+        let failed = self.flip_failed.clone();
         let id = id.to_string();
         self.spawn(async move {
             if let Err(e) = app.flip_entry(&id).await {
                 *dirty.lock().expect("tray_dirty") = true;
-                *err.lock().expect("last_error") = Some(format!("切换条目失败: {e}"));
+                err.set(format!("切换条目失败: {e}"));
+                // 行内红边标记（state 已回滚原值）：该条目 UI 与 hosts 曾脱节，3s 警示
+                *failed.lock().expect("flip_failed") = Some((id, std::time::Instant::now()));
             }
         });
     }
@@ -482,7 +551,7 @@ impl UiApp {
         let err = self.last_error.clone();
         self.spawn(async move {
             if let Err(e) = app.update_settings(s).await {
-                *err.lock().expect("last_error") = Some(format!("保存设置失败: {e}"));
+                err.set(format!("保存设置失败: {e}"));
             }
         });
     }
@@ -523,6 +592,50 @@ impl UiApp {
         }
     }
 
+    /// ✏ 保存结果消费：成功关弹窗（新建自动选中已由 pending_select 兜底）、
+    /// 失败红字留弹窗不静默（§8.5）
+    fn poll_edit_save_result(&mut self) {
+        let result = self
+            .edit_save_result
+            .lock()
+            .expect("edit_save_result")
+            .take();
+        if let Some((id, err)) = result {
+            match err {
+                None => {
+                    self.edit_dialog = None;
+                    // 新建 remote 立即首拉（UE 审计 #5：等定时循环最长 30s 空白 =
+                    /// 「点了保存没反应」）
+                    let is_remote = self
+                        .app
+                        .read_state()
+                        .entries
+                        .iter()
+                        .find(|e| e.id == id)
+                        .map(|e| e.kind == EntryKind::Remote)
+                        .unwrap_or(false);
+                    if is_remote {
+                        let app = self.app.clone();
+                        let err2 = self.last_error.clone();
+                        self.spawn(async move {
+                            if let Err(e) =
+                                crate::remote::refresh_entry_and_apply(&app, &app.client, &id).await
+                            {
+                                err2.set(format!("首次拉取失败: {e}"));
+                            }
+                        });
+                    }
+                }
+                Some(e) => {
+                    if let Some(d) = self.edit_dialog.as_mut() {
+                        d.save_in_flight = false;
+                        d.error = Some(format!("保存失败：{e}"));
+                    }
+                }
+            }
+        }
+    }
+
     /// 新建成功 → 自动选中（async → logic 消费，§8.5）
     fn poll_pending_select(&mut self) {
         let id = self.pending_select.lock().expect("pending_select").take();
@@ -533,6 +646,32 @@ impl UiApp {
     }
 
     /// 导入解析第二步（UI 线程持锁拿 existing_ids 后真正 parse_import）
+    /// 首启自动 apply（UE 审计 #1）：条目全亮而 hosts 未写、仅一行「尚未应用过」——
+    /// 用户会以为已生效。存在 on=true 条目且本会话从未 apply 过 → 首帧补一次
+    fn startup_apply_if_needed(&mut self) {
+        if self.startup_apply_done {
+            return;
+        }
+        self.startup_apply_done = true;
+        let st = self.app.read_state();
+        let needs = st.apply_status.is_none() && st.entries.iter().any(|e| e.on);
+        drop(st);
+        if !needs {
+            return;
+        }
+        let app = self.app.clone();
+        let err = self.last_error.clone();
+        self.spawn(async move {
+            let report = app.apply_now().await;
+            if !report.ok {
+                err.set(format!(
+                    "启动自动应用失败: {}",
+                    report.error.unwrap_or_else(|| "未知错误".into())
+                ));
+            }
+        });
+    }
+
     fn poll_import_parse(&mut self) {
         let pending = IMPORT_PENDING.lock().expect("import_pending").take();
         let Some((raw, fallback_title)) = pending else {
@@ -548,14 +687,14 @@ impl UiApp {
         match crate::store::parse_import(&raw, &fallback_title, &existing_ids) {
             Ok(parse) => {
                 if parse.entries.is_empty() {
-                    *self.last_error.lock().expect("last_error") =
-                        Some("导入失败: 没有可导入的条目".to_string());
+                    *self.import_error.lock().expect("import_error") =
+                        Some("没有可导入的条目".into());
                 } else {
                     self.import_preview = Some(parse);
                 }
             }
             Err(e) => {
-                *self.last_error.lock().expect("last_error") = Some(format!("导入失败: {e}"));
+                *self.import_error.lock().expect("import_error") = Some(e);
             }
         }
     }
@@ -637,8 +776,9 @@ impl UiApp {
         for (rect, dir, cursor) in handles {
             // 每条手柄独立小 Ui：自身注册的 hover widget 只覆盖条带，不遮主界面
             let mut band_ui = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(rect));
+            // CLICK|DRAG（不含 FOCUSABLE）：手柄不进 Tab 焦点序（死焦点污染 Tab，UE 审计 #5）
             let resp = band_ui
-                .allocate_rect(rect, Sense::click_and_drag())
+                .allocate_rect(rect, Sense::CLICK | Sense::DRAG)
                 .on_hover_cursor(cursor);
             if resp.drag_started() {
                 // 官方 caveat：BeginResize 必须在左键按下（drag_started）当帧发出
@@ -664,10 +804,11 @@ impl UiApp {
                 // 按钮画在其上命中优先）
                 let rect = ui.max_rect();
                 // 稳定 id：跨帧恒定才能完成「按下帧→抬起帧」的点击配对
+                // CLICK|DRAG（不含 FOCUSABLE）：拖拽区不进 Tab 焦点序
                 let drag = ui.interact(
                     rect,
                     ui.scope_id().with("titlebar-drag"),
-                    Sense::click_and_drag(),
+                    Sense::CLICK | Sense::DRAG,
                 );
                 if drag.drag_started_by(egui::PointerButton::Primary) {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
@@ -697,6 +838,7 @@ impl UiApp {
                     p.danger_press,
                     true,
                 )
+                .on_hover_text("隐藏到托盘（不退出）")
                 .clicked()
                 {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -716,6 +858,7 @@ impl UiApp {
                     p.hover_bg,
                     false,
                 )
+                .on_hover_text("最大化 / 还原")
                 .clicked()
                 {
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
@@ -730,6 +873,7 @@ impl UiApp {
                     p.hover_bg,
                     false,
                 )
+                .on_hover_text("最小化")
                 .clicked()
                 {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -756,6 +900,7 @@ impl UiApp {
                     p.hover_bg,
                     false,
                 )
+                .on_hover_text("切换深色 / 浅色主题")
                 .clicked()
                 {
                     let target = match pref {
@@ -771,8 +916,7 @@ impl UiApp {
                     let err = self.last_error.clone();
                     self.spawn(async move {
                         if let Err(e) = app.update_settings(s).await {
-                            *err.lock().expect("last_error") =
-                                Some(format!("保存主题设置失败: {e}"));
+                            err.set(format!("保存主题设置失败: {e}"));
                         }
                     });
                 }
@@ -827,19 +971,32 @@ impl UiApp {
                     }
                     if ui
                         .add(egui::Button::new(icon_label(icon::DOWNLOAD, "导出", 13.0)))
+                        .on_hover_text(if self.app.read_state().entries.is_empty() {
+                            "没有条目可导出"
+                        } else {
+                            "导出归档 JSON 或合并全文"
+                        })
                         .clicked()
                     {
-                        self.show_export = true;
+                        // 空态守卫：0 条目导出只会产出空 JSON（UE 审计 #12）
+                        if !self.app.read_state().entries.is_empty() {
+                            self.show_export = true;
+                        } else {
+                            self.last_error.set("没有条目可导出".into());
+                        }
                     }
                 });
                 ui.add_space(4.0);
 
-                // 过滤框（仅作用于条目行；两卡片常驻 §8.4）
+                // 过滤框（仅作用于条目行；两卡片常驻 §8.4）；Esc 清空（UE 审计）
                 let filter_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
                         .hint_text(icon_label(icon::SEARCH, "过滤：标题/内容/url", 13.0))
                         .desired_width(ui.available_width()),
                 );
+                if filter_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.filter.clear();
+                }
                 if filter_resp.changed() {
                     // 选中态保护：当前选中被滤掉 → 切到过滤结果首项
                     let f = self.filter.trim().to_lowercase();
@@ -935,6 +1092,24 @@ impl UiApp {
                 p.accent,
             );
         }
+        // flip 失败 3s 内右缘红条（state 已回滚原值，警示「这次切换没生效」UE 审计 #23）
+        let flip_fail = self
+            .flip_failed
+            .lock()
+            .expect("flip_failed")
+            .as_ref()
+            .map(|(fid, at)| *fid == entry.id && at.elapsed() < std::time::Duration::from_secs(3))
+            .unwrap_or(false);
+        if flip_fail {
+            ui.painter_at(rect).rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.right() - 3.0, rect.top() + 4.0),
+                    egui::pos2(rect.right(), rect.bottom() - 4.0),
+                ),
+                egui::CornerRadius::same(2),
+                p.danger,
+            );
+        }
         // 内容画在底色之上（独立子 UI，边界内缩=inner_margin）
         let mut switch_clicked = false;
         let mut edit_clicked = false;
@@ -963,7 +1138,11 @@ impl UiApp {
                     delete_clicked = true;
                 }
                 let mut on = entry.on;
-                let sw = theme::toggle_switch(ui, &mut on);
+                let sw = theme::toggle_switch(ui, &mut on).on_hover_text(if on {
+                    "已生效，点击停用"
+                } else {
+                    "已停用，点击启用"
+                });
                 if sw.changed() {
                     switch_clicked = true;
                 }
@@ -1014,6 +1193,7 @@ impl UiApp {
                         None
                     },
                     error: None,
+                    save_in_flight: false,
                 }
             }
             None => EditDialog {
@@ -1024,6 +1204,7 @@ impl UiApp {
                 interval: None,
                 interval_custom_label: None,
                 error: None,
+                save_in_flight: false,
             },
         };
         self.edit_dialog = Some(dlg);
@@ -1054,10 +1235,10 @@ impl UiApp {
             match r {
                 Ok(Ok(s)) => *cache.lock().expect("sys_hosts") = Some(s),
                 Ok(Err(e)) => {
-                    *err.lock().expect("last_error") = Some(format!("读取系统 hosts 失败: {e}"));
+                    err.set(format!("读取系统 hosts 失败: {e}"));
                 }
                 Err(e) => {
-                    *err.lock().expect("last_error") = Some(format!("读取任务失败: {e}"));
+                    err.set(format!("读取任务失败: {e}"));
                 }
             }
         });
@@ -1066,6 +1247,7 @@ impl UiApp {
     /// 导入入口（§8.5）：rfd 选文件 → 读字节 → 10MB/UTF-8 守卫 →（UI 线程）parse_import
     fn start_import(&mut self) {
         let err = self.last_error.clone();
+        let import_err = self.import_error.clone();
         self.spawn(async move {
             let picked = tokio::task::spawn_blocking(|| {
                 rfd::FileDialog::new()
@@ -1099,7 +1281,7 @@ impl UiApp {
             .and_then(|r| r);
             match read {
                 Err(e) => {
-                    *err.lock().expect("last_error") = Some(format!("导入失败: {e}"));
+                    *import_err.lock().expect("import_error") = Some(e);
                 }
                 Ok(pair) => {
                     *IMPORT_PENDING.lock().expect("import_pending") = Some(pair);
@@ -1279,9 +1461,19 @@ impl UiApp {
     fn draw_remote_editor(&mut self, ui: &mut egui::Ui, entry: &Entry) {
         let p = theme::palette(ui.ctx().theme());
         let mut refresh_clicked = false;
-        // RTL 布局：先加的在右——刷新钮贴右缘，标题组靠左（Modal 头部同款已验证）
+        // RTL 布局：先加的在右——刷新钮贴右缘，标题组靠左（Modal 头部同款已验证）；
+        // 刷新中 = Spinner 占位防重连点（§8.4 刷新零反馈修复）
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-            if icon_button(ui, icon::REFRESH, 14.0, "立即刷新（写入缓存）").clicked() {
+            if self
+                .refreshing
+                .lock()
+                .expect("refreshing")
+                .contains(&entry.id)
+            {
+                ui.add(egui::Spinner::new().size(14.0))
+                    .on_hover_text("正在刷新…");
+            } else if icon_button(ui, icon::REFRESH, 14.0, "立即刷新（写入缓存）").clicked()
+            {
                 refresh_clicked = true;
             }
             readonly_badge(ui);
@@ -1290,6 +1482,14 @@ impl UiApp {
             ui.label(icon_label(icon::GLOBE, "", 15.0).color(p.text_secondary));
         });
         ui.separator();
+        if entry.last_refresh_ms.is_none() {
+            // 新建 remote 未拉取（UE 审计 #5）：空正文不再只是「0 行 · 0 B」
+            ui.label(
+                egui::RichText::new("等待首次拉取…")
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+        }
 
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -1298,15 +1498,54 @@ impl UiApp {
         Self::draw_editor_footer(ui, &entry.content);
 
         if refresh_clicked {
-            let app = self.app.clone();
-            let err = self.last_error.clone();
             let id = entry.id.clone();
-            self.spawn(async move {
-                if let Err(e) = crate::remote::refresh_entry_and_apply(&app, &app.client, &id).await
-                {
-                    *err.lock().expect("last_error") = Some(format!("刷新 remote 条目失败: {e}"));
-                }
-            });
+            let busy = self.refreshing.lock().expect("refreshing").contains(&id);
+            if !busy {
+                // 内容快照：完成后对比，给「已更新/无变化」显式反馈（§8.4 刷新零反馈修复）
+                let before = self
+                    .app
+                    .read_state()
+                    .entries
+                    .iter()
+                    .find(|e| e.id == id)
+                    .map(|e| e.content.clone());
+                self.refreshing
+                    .lock()
+                    .expect("refreshing")
+                    .insert(id.clone());
+                let app = self.app.clone();
+                let err = self.last_error.clone();
+                let info = self.last_info.clone();
+                let refreshing = self.refreshing.clone();
+                self.spawn(async move {
+                    let result =
+                        crate::remote::refresh_entry_and_apply(&app, &app.client, &id).await;
+                    refreshing.lock().expect("refreshing").remove(&id);
+                    match result {
+                        Ok(_) => {
+                            let changed = before
+                                .map(|b| {
+                                    b != app
+                                        .read_state()
+                                        .entries
+                                        .iter()
+                                        .find(|e| e.id == id)
+                                        .map(|e| e.content.clone())
+                                        .unwrap_or_default()
+                                })
+                                .unwrap_or(true);
+                            *info.lock().expect("last_info") = Some(if changed {
+                                "刷新完成：内容已更新".into()
+                            } else {
+                                "刷新完成：与缓存一致".into()
+                            });
+                        }
+                        Err(e) => {
+                            err.set(format!("刷新 remote 条目失败: {e}"));
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -1412,11 +1651,13 @@ impl UiApp {
                             .unwrap_or_default();
                         let mut text = format!("✓ 已应用 {time}");
                         // 字节数/遗留剥离不进状态栏（对用户无意义，仅 MCP apply_hosts 返回）；
-                        // 可疑行是真实警示，>0 才显示
+                        // 可疑行是真实警示，>0 才显示（悬停说明含义，UE 审计 #20）
                         if a.invalid_lines > 0 {
                             text.push_str(&format!(" · 可疑行:{}", a.invalid_lines));
                         }
-                        ui.label(text);
+                        ui.label(text).on_hover_text(
+                            "可疑行 = 不符合「IP + 主机名」标准格式的行，已原样写入但不参与映射",
+                        );
                         if let Some(err) = &a.post_cmd_error {
                             ui.colored_label(p.warning, format!("后置命令 ✗ {err}"));
                         }
@@ -1457,9 +1698,10 @@ impl UiApp {
                     ui.colored_label(p.warning, "未提权（写 hosts 会失败）");
                 }
                 drop(st);
-                if let Some(err) = last_error.lock().expect("last_error").as_ref() {
+                // 错误仅 10s 新鲜期显示（旧错误永驻误导新操作，UE 审计 #22）
+                if let Some(err) = last_error.fresh() {
                     ui.separator();
-                    ui.colored_label(p.danger, err.clone());
+                    ui.colored_label(p.danger, err);
                 }
                 if let Some(info) = last_info.lock().expect("last_info").as_ref() {
                     ui.separator();
@@ -1490,15 +1732,19 @@ impl UiApp {
             ui.set_min_width(420.0);
             ui.heading(modal_title);
             ui.separator();
+            let mut save_clicked = false;
 
-            // 标题
+            // 标题（Enter = 保存，UE 审计 #6：唯一文本输入的主提交键）
             ui.horizontal(|ui| {
                 ui.label("标题：");
-                ui.add(
+                let title_resp = ui.add(
                     egui::TextEdit::singleline(&mut dlg.title)
                         .desired_width(300.0)
                         .hint_text("必填"),
                 );
+                if title_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    save_clicked = true;
+                }
             });
             // 类型（新建可选；编辑只读徽章——创建后不可改，§8.5）
             ui.horizontal(|ui| {
@@ -1586,7 +1832,19 @@ impl UiApp {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    if ui.add(theme::primary_button(ui, "保存")).clicked() {
+                    if theme::filled_button(
+                        ui,
+                        if dlg.save_in_flight {
+                            "保存中…"
+                        } else {
+                            "保存"
+                        },
+                        p.accent,
+                        !dlg.save_in_flight,
+                    )
+                    .clicked()
+                        || save_clicked
+                    {
                         // 前端校验（state 层为最终权威，双保险 §8.5）
                         let title = dlg.title.trim().to_string();
                         if title.is_empty() {
@@ -1617,42 +1875,42 @@ impl UiApp {
         });
         let mut close = res.should_close();
         if let Some((title, kind, url, interval)) = save {
+            // 保存失败留在弹窗（§8.5，对齐删除弹窗 result 回传模式）：
+            // in-flight 禁保存钮，结果由 poll_edit_save_result 消费
+            dlg.save_in_flight = true;
+            dlg.error = None;
+            let result = self.edit_save_result.clone();
             if let Some(id) = &dlg.edit_id {
                 // 编辑：部分更新（title 通吃；url/interval 仅 remote——
                 // update_entry 内部校验并处理 url 变更清 last_refresh_ms）
                 let app = self.app.clone();
-                let err = self.last_error.clone();
                 let id = id.clone();
                 let t = Some(title);
                 let u = (kind == EntryKind::Remote).then_some(url);
                 let i = (kind == EntryKind::Remote).then_some(interval).flatten();
                 self.spawn(async move {
-                    if let Err(e) = app.update_entry(&id, t, u, i).await {
-                        *err.lock().expect("last_error") = Some(format!("更新条目失败: {e}"));
-                    }
+                    let r = match app.update_entry(&id, t, u, i).await {
+                        Ok(_) => Some((id, None)),
+                        Err(e) => Some((id, Some(e.to_string()))),
+                    };
+                    *result.lock().expect("edit_save_result") = r;
                 });
             } else {
                 // 新建：GUI 默认 on=true（新建即生效，§8.5）；MCP 保持 on=false
                 let app = self.app.clone();
-                let err = self.last_error.clone();
-                let pending_select = self.pending_select.clone();
                 let u = if kind == EntryKind::Remote {
                     Some(url)
                 } else {
                     None
                 };
                 self.spawn(async move {
-                    match app.add_entry(title, kind, None, u, interval, true).await {
-                        Ok(entry) => {
-                            *pending_select.lock().expect("pending_select") = Some(entry.id);
-                        }
-                        Err(e) => {
-                            *err.lock().expect("last_error") = Some(format!("新增条目失败: {e}"));
-                        }
-                    }
+                    let r = match app.add_entry(title, kind, None, u, interval, true).await {
+                        Ok(entry) => Some((entry.id, None)),
+                        Err(e) => Some((String::new(), Some(e.to_string()))),
+                    };
+                    *result.lock().expect("edit_save_result") = r;
                 });
             }
-            close = true;
         }
         if close {
             self.edit_dialog = None;
@@ -1672,6 +1930,10 @@ impl UiApp {
             ui.heading("删除条目");
             ui.separator();
             ui.label(format!("确定删除「{}」？", d.title));
+            // Enter = 确认（与 Esc 取消对称；in-flight 期间吞掉防双发）
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !d.in_flight {
+                confirm = true;
+            }
             ui.colored_label(p.danger, "删除后不可恢复。");
             if let Some(err) = &d.error {
                 ui.colored_label(p.danger, format!("删除失败：{err}"));
@@ -1679,14 +1941,7 @@ impl UiApp {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    if ui
-                        .add_enabled(
-                            !d.in_flight,
-                            egui::Button::new(egui::RichText::new("删除").color(p.accent_fg))
-                                .fill(p.danger),
-                        )
-                        .clicked()
-                    {
+                    if theme::filled_button(ui, "删除", p.danger, !d.in_flight).clicked() {
                         confirm = true;
                     }
                     if ui.button("取消").clicked() {
@@ -1708,7 +1963,7 @@ impl UiApp {
                         *result.lock().expect("delete_result") = Some((id, None));
                     }
                     Err(e) => {
-                        *err.lock().expect("last_error") = Some(format!("删除条目失败: {e}"));
+                        err.set(format!("删除条目失败: {e}"));
                         *result.lock().expect("delete_result") = Some((id, Some(e.to_string())));
                     }
                 }
@@ -1721,6 +1976,39 @@ impl UiApp {
         self.delete_confirm = Some(d);
     }
 
+    /// import_error（async 写）→ UI 弹窗快照消费
+    fn poll_import_error(&mut self) {
+        if let Some(e) = self.import_error.lock().expect("import_error").take() {
+            self.import_error_ui = Some(e);
+        }
+    }
+
+    /// 导入文件级错误弹窗（UE 审计 #10：>10MB/非 UTF-8/非归档 JSON 只进状态栏 =
+    /// 选完文件毫无动静；升级为 Modal 显式呈现）
+    fn draw_import_error(&mut self, ui: &mut egui::Ui) {
+        let Some(mut e) = self.import_error_ui.take() else {
+            return;
+        };
+        let p = theme::palette(ui.ctx().theme());
+        let res = egui::Modal::new(Id::unique("import-error")).show(ui.ctx(), |ui| {
+            ui.set_min_width(360.0);
+            ui.heading("导入失败");
+            ui.separator();
+            ui.colored_label(p.danger, &e);
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                if theme::filled_button(ui, "确定", p.accent, true).clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if res.should_close() {
+            self.import_error_ui = None;
+        } else {
+            self.import_error_ui = Some(e);
+        }
+    }
+
     fn draw_import_dialog(&mut self, ui: &mut egui::Ui) {
         let Some(parse) = self.import_preview.take() else {
             return;
@@ -1730,6 +2018,10 @@ impl UiApp {
         let res = egui::Modal::new(Id::unique("import-preview")).show(ui.ctx(), |ui| {
             ui.set_min_width(460.0);
             ui.heading("确认导入");
+            // Enter = 确认（无条目时不生效）
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !parse.entries.is_empty() {
+                confirm = true;
+            }
             ui.separator();
             for w in &parse.warnings {
                 ui.colored_label(p.warning, w);
@@ -1755,11 +2047,7 @@ impl UiApp {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    if ui
-                        .add_enabled(
-                            !parse.entries.is_empty(),
-                            theme::primary_button(ui, "确认导入"),
-                        )
+                    if theme::filled_button(ui, "确认导入", p.accent, !parse.entries.is_empty())
                         .clicked()
                     {
                         confirm = true;
@@ -1781,13 +2069,13 @@ impl UiApp {
                         *info.lock().expect("last_info") = Some("导入完成并已应用".to_string());
                     }
                     Ok(report) => {
-                        *err.lock().expect("last_error") = Some(format!(
+                        err.set(format!(
                             "导入落盘失败: {}",
                             report.error.unwrap_or_else(|| "未知错误".into())
                         ));
                     }
                     Err(e) => {
-                        *err.lock().expect("last_error") = Some(format!("导入失败: {e}"));
+                        err.set(format!("导入失败: {e}"));
                     }
                 }
             });
@@ -1804,6 +2092,10 @@ impl UiApp {
     // ------------------------------------------------------------------
 
     fn draw_export_window(&mut self, ui: &mut egui::Ui) {
+        // Esc 关闭（唯一非 Modal 弹层，UE 审计 #7：与其他弹窗语义统一）
+        if self.show_export && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_export = false;
+        }
         let mut open = self.show_export;
         let mut export_kind: Option<&'static str> = None;
         egui::Window::new("导出")
@@ -1832,8 +2124,7 @@ impl UiApp {
                             match crate::store::export_entries_json(&app.read_state().entries) {
                                 Ok(j) => j,
                                 Err(e) => {
-                                    *err.lock().expect("last_error") =
-                                        Some(format!("导出序列化失败: {e:#}"));
+                                    err.set(format!("导出序列化失败: {e:#}"));
                                     return;
                                 }
                             };
@@ -1858,10 +2149,10 @@ impl UiApp {
                         .map_err(|e| format!("导出任务失败: {e}"));
                         match result {
                             Err(e) => {
-                                *err.lock().expect("last_error") = Some(e);
+                                err.set(e);
                             }
                             Ok(Err(e)) => {
-                                *err.lock().expect("last_error") = Some(format!("导出失败: {e}"));
+                                err.set(format!("导出失败: {e}"));
                             }
                             Ok(Ok(content)) => {
                                 Self::export_to_file(
@@ -1887,7 +2178,7 @@ impl UiApp {
         ext: &[&str],
         bytes: Vec<u8>,
         info: Arc<StdMutex<Option<String>>>,
-        err: Arc<StdMutex<Option<String>>>,
+        err: ErrorSink,
     ) {
         let name = default_name.to_string();
         let exts: Vec<String> = ext.iter().map(|s| format!("*.{s}")).collect();
@@ -1911,10 +2202,10 @@ impl UiApp {
                 *info.lock().expect("last_info") = Some("导出完成".to_string());
             }
             Ok(Err(e)) => {
-                *err.lock().expect("last_error") = Some(format!("导出失败: {e:#}"));
+                err.set(format!("导出失败: {e:#}"));
             }
             Err(e) => {
-                *err.lock().expect("last_error") = Some(format!("导出任务失败: {e}"));
+                err.set(format!("导出任务失败: {e}"));
             }
         }
     }
@@ -1962,10 +2253,7 @@ impl UiApp {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if ui
-                            .add(egui::Button::new(icon_label(icon::CLOSE, "", 12.0)).frame(false))
-                            .clicked()
-                        {
+                        if icon_button(ui, icon::CLOSE, 12.0, "关闭").clicked() {
                             ui.close();
                         }
                     });
@@ -2052,10 +2340,7 @@ impl UiApp {
                         if theme::toggle_switch(ui, &mut s.flush_dns_after_apply).changed() {
                             changed = true;
                         }
-                        if ui
-                            .add(egui::Label::new("写入后自动刷新 DNS").sense(egui::Sense::click()))
-                            .clicked()
-                        {
+                        if flat_text_button(ui, "写入后自动刷新 DNS").clicked() {
                             s.flush_dns_after_apply = !s.flush_dns_after_apply;
                             changed = true;
                         }
@@ -2108,13 +2393,7 @@ impl UiApp {
                         if theme::toggle_switch(ui, &mut s.mcp_enabled).changed() {
                             changed = true;
                         }
-                        if ui
-                            .add(
-                                egui::Label::new("启动 MCP server（仅 127.0.0.1）")
-                                    .sense(egui::Sense::click()),
-                            )
-                            .clicked()
-                        {
+                        if flat_text_button(ui, "启动 MCP server（仅 127.0.0.1）").clicked() {
                             s.mcp_enabled = !s.mcp_enabled;
                             changed = true;
                         }
@@ -2148,13 +2427,7 @@ impl UiApp {
                         if theme::toggle_switch(ui, &mut s.autostart).changed() {
                             changed = true;
                         }
-                        if ui
-                            .add(
-                                egui::Label::new("开机自启（schtasks）")
-                                    .sense(egui::Sense::click()),
-                            )
-                            .clicked()
-                        {
+                        if flat_text_button(ui, "开机自启（schtasks）").clicked() {
                             s.autostart = !s.autostart;
                             changed = true;
                         }
@@ -2163,13 +2436,7 @@ impl UiApp {
                         if theme::toggle_switch(ui, &mut s.hotkey_enabled).changed() {
                             changed = true;
                         }
-                        if ui
-                            .add(
-                                egui::Label::new("全局热键唤起 Alt+Shift+S")
-                                    .sense(egui::Sense::click()),
-                            )
-                            .clicked()
-                        {
+                        if flat_text_button(ui, "全局热键唤起 Alt+Shift+S").clicked() {
                             s.hotkey_enabled = !s.hotkey_enabled;
                             changed = true;
                         }
@@ -2207,7 +2474,7 @@ impl UiApp {
                 let err = self.last_error.clone();
                 self.spawn(async move {
                     if let Err(e) = app.update_settings(s).await {
-                        *err.lock().expect("last_error") = Some(format!("保存设置失败: {e}"));
+                        err.set(format!("保存设置失败: {e}"));
                     }
                 });
             }
@@ -2296,14 +2563,15 @@ fn caption_button_at(
     let resp = ui.allocate_rect(rect, Sense::click());
     let p = theme::palette(ui.ctx().theme());
     let painter = ui.painter_at(rect);
-    if resp.hovered() {
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, hover_fill);
-    } else if resp.is_pointer_button_down_on() {
+    // 按下档优先判定（按下时 hovered 恒真，else-if 顺序会让 pressed 不可达）
+    if resp.is_pointer_button_down_on() {
         painter.rect_filled(
             rect,
             egui::CornerRadius::ZERO,
             hover_fill.gamma_multiply(0.6),
         );
+    } else if resp.hovered() {
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, hover_fill);
     }
     let text_color = if is_close && resp.hovered() {
         p.accent_fg
@@ -2321,12 +2589,97 @@ fn caption_button_at(
     resp
 }
 
-/// 行内小图标按钮（✏ 🗑 等）
+/// 行内小图标按钮（✏ 🗑 等）：自绘 Fluent subtle 状态（§8.2 交互反馈）——
+/// hover 淡入 0.08s 底色、pressed 深一档 + 下移 1px；egui Button frame(false)
+/// 无任何状态底，是「悬浮没反应」的根因（2026-11-15 用户反馈）
 fn icon_button(ui: &mut egui::Ui, glyph: char, size: f32, tip: &str) -> egui::Response {
-    let btn = egui::Button::new(theme::icon_text(glyph, size))
-        .frame(false)
-        .min_size(Vec2::new(26.0, 26.0));
-    ui.add(btn).on_hover_text(tip)
+    let p = theme::palette(ui.ctx().theme());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), egui::Sense::click());
+    let t = ui
+        .ctx()
+        .animate_value_with_time(resp.id, if resp.hovered() { 1.0 } else { 0.0 }, 0.08);
+    if t > 0.01 {
+        let base = if resp.is_pointer_button_down_on() {
+            p.pressed_bg
+        } else {
+            p.hover_bg
+        };
+        let a = (base.a() as f32 * t) as u8;
+        let fill = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a);
+        ui.painter_at(rect)
+            .rect_filled(rect, egui::CornerRadius::same(4), fill);
+    }
+    let dy = if resp.is_pointer_button_down_on() {
+        1.0
+    } else {
+        0.0
+    };
+    ui.painter().text(
+        rect.center() + egui::Vec2::new(0.0, dy),
+        egui::Align2::CENTER_CENTER,
+        glyph.to_string(),
+        egui::FontId::proportional(size),
+        p.text_primary,
+    );
+    paint_focus_ring(ui, &resp, rect, 4);
+    let resp = resp.on_hover_text(tip);
+    resp.widget_info(|| egui::WidgetInfo::new(egui::Role::Button));
+    resp
+}
+
+/// 键盘焦点环（§8.2 可达性）：Tab 聚焦的自绘控件画 1.5px accent 圆角描边——
+// Space/Enter 实际可触发（Sense::click 含 FOCUSABLE），无环则焦点全隐形
+fn paint_focus_ring(ui: &egui::Ui, resp: &egui::Response, rect: egui::Rect, radius: u8) {
+    if resp.has_focus() {
+        ui.painter_at(rect).rect_stroke(
+            rect,
+            egui::CornerRadius::same(radius),
+            egui::Stroke::new(1.5, theme::palette(ui.ctx().theme()).accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// 扁平文本按钮（设置弹窗开关行 label，§8.6）：整块命中 + hover 淡入底 +
+/// pressed 下移 1px——Label::sense(click) 只有文字矩形可点且 hover 零反馈
+fn flat_text_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let p = theme::palette(ui.ctx().theme());
+    let font = egui::FontId::proportional(14.0);
+    let gal = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font.clone(), p.text_primary);
+    let pad = egui::Vec2::new(6.0, 4.0);
+    let (rect, resp) = ui.allocate_exact_size(gal.size() + 2.0 * pad, egui::Sense::click());
+    let t = ui
+        .ctx()
+        .animate_value_with_time(resp.id, if resp.hovered() { 1.0 } else { 0.0 }, 0.08);
+    if t > 0.01 {
+        let base = if resp.is_pointer_button_down_on() {
+            p.pressed_bg
+        } else {
+            p.hover_bg
+        };
+        let a = (base.a() as f32 * t) as u8;
+        let fill = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a);
+        ui.painter_at(rect)
+            .rect_filled(rect, egui::CornerRadius::same(4), fill);
+    }
+    let dy = if resp.is_pointer_button_down_on() {
+        1.0
+    } else {
+        0.0
+    };
+    ui.painter().galley(
+        egui::Pos2::new(
+            rect.left() + pad.x,
+            rect.center().y - 0.5 * gal.size().y + dy,
+        ),
+        gal,
+        p.text_primary,
+    );
+    paint_focus_ring(ui, &resp, rect, 4);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
+    resp
 }
 
 /// 分段选择器按钮（新建条目类型/设置弹窗配色三选，§8.2/§8.5/§8.6）；
@@ -2334,15 +2687,49 @@ fn icon_button(ui: &mut egui::Ui, glyph: char, size: f32, tip: &str) -> egui::Re
 fn seg_button(ui: &mut egui::Ui, text: &str, glyph: Option<char>, active: bool) -> egui::Response {
     let p = theme::palette(ui.ctx().theme());
     let color = if active { p.accent_fg } else { p.text_primary };
-    let label = match glyph {
-        Some(g) => icon_label(g, text, 13.0).color(color),
-        None => egui::RichText::new(text).size(13.0).color(color),
+    // 自绘（§8.2）：inactive rest=hover_bg / hover=pressed_bg 深一档，active=accent；
+    // pressed 下移 1px。原 Button::fill(accent) 显式填充会覆盖 egui 状态档
+    let font = egui::FontId::proportional(13.0);
+    let font2 = font.clone();
+    let text_gal = ui.painter().layout_no_wrap(text.to_string(), font, color);
+    let icon_w = if glyph.is_some() { 13.0 } else { 0.0 };
+    let gap = if glyph.is_some() { 4.0 } else { 0.0 };
+    let size = egui::Vec2::new(icon_w + gap + text_gal.size().x + 24.0, 25.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (fill, dy) = if active {
+        if resp.is_pointer_button_down_on() {
+            (theme::mix_colors(p.accent, egui::Color32::BLACK, 0.12), 1.0)
+        } else if resp.hovered() {
+            (theme::mix_colors(p.accent, p.accent_fg, 0.10), 0.0)
+        } else {
+            (p.accent, 0.0)
+        }
+    } else if resp.is_pointer_button_down_on() {
+        (p.pressed_bg, 1.0)
+    } else if resp.hovered() {
+        (p.pressed_bg, 0.0)
+    } else {
+        (p.hover_bg, 0.0)
     };
-    let btn = egui::Button::new(label)
-        .fill(if active { p.accent } else { p.hover_bg })
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(egui::CornerRadius::same(4));
-    ui.add(btn)
+    let rect = rect.translate(egui::Vec2::new(0.0, dy));
+    ui.painter_at(rect)
+        .rect_filled(rect, egui::CornerRadius::same(4), fill);
+    let cy = rect.center().y - 0.5 * text_gal.size().y;
+    let mut x = rect.left() + 12.0;
+    if let Some(g) = glyph {
+        ui.painter().text(
+            egui::pos2(x + icon_w * 0.5, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            g.to_string(),
+            font2,
+            color,
+        );
+        x += icon_w + gap;
+    }
+    ui.painter()
+        .galley(egui::pos2(x, cy), text_gal, p.text_primary);
+    resp.widget_info(|| egui::WidgetInfo::new(egui::Role::Button));
+    resp
 }
 
 /// 刷新间隔下拉的选中文案（非预设旧值 → 「自定义 N 秒」§8.2）
@@ -2363,11 +2750,13 @@ impl eframe::App for UiApp {
     /// 每帧调用（窗口隐藏时也会被调用）——托盘轮询、设置防抖、自动生效防抖、
     /// 关窗拦截、字号缩放、热键消费
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.startup_apply_if_needed();
         self.poll_tray_events(ctx);
         self.sync_tray_if_needed();
         self.flush_pending_settings();
         self.tick_auto_apply();
         self.poll_delete_result();
+        self.poll_edit_save_result();
         self.poll_pending_select();
         self.poll_import_parse();
 
@@ -2421,6 +2810,7 @@ impl eframe::App for UiApp {
         self.draw_editor(ui);
         self.draw_edit_dialog(ui);
         self.draw_delete_confirm(ui);
+        self.poll_import_error();
         self.draw_import_dialog(ui);
         self.draw_settings_dialog(ui);
         self.draw_export_window(ui);

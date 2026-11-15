@@ -48,6 +48,11 @@ impl Tray {
     }
 
     /// 按当前条目重建菜单（条目增删/改名/开关变化时调用），返回菜单项 id → entry id 映射
+    /// 隐藏到托盘期间的工具提示（✕ 首次隐藏提示「左键唤回」，UE 审计 #15）
+    pub fn set_tooltip(&self, tip: &str) {
+        let _ = self._icon.set_tooltip(Some(tip));
+    }
+
     pub fn rebuild_menu(&self, app: &App) -> std::collections::HashMap<String, String> {
         let st = app.read_state();
         let mut id_map = std::collections::HashMap::new();

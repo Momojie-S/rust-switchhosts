@@ -10,7 +10,8 @@
 
 use egui::{
     Context, CornerRadius, FontData, FontFamily, FontId, FontInsert, FontPriority,
-    InsertFontFamily, Style, TextStyle, Theme, Ui, Vec2, Visuals, WidgetText, style::Selection,
+    InsertFontFamily, Sense, Style, TextStyle, Theme, Ui, Vec2, Visuals, WidgetText,
+    style::Selection,
 };
 use log::{info, warn};
 use std::sync::OnceLock;
@@ -70,6 +71,8 @@ pub struct Palette {
     pub panel_bg: Color32,
     pub input_bg: Color32,
     pub hover_bg: Color32,
+    /// 按下态（Fluent Subtle Tertiary 档：hover 再深一档，§8.2 交互反馈）
+    pub pressed_bg: Color32,
     /// Win11 ListView 选中底（accent 淡底，§8.2；随 accent 派生的定值）
     pub selected_bg: Color32,
     pub border_default: Color32,
@@ -107,6 +110,7 @@ pub const DARK: Palette = Palette {
     panel_bg: rgb(0x1D, 0x1F, 0x22),
     input_bg: rgb(0x13, 0x14, 0x16),
     hover_bg: rgb(0x26, 0x28, 0x2C),
+    pressed_bg: rgb(0x2C, 0x2F, 0x33),
     // accent #0078D4 以 ~30% 叠加在 panel_bg 上的近似值（Win11 ListView 淡底）
     selected_bg: rgb(0x1B, 0x33, 0x45),
     border_default: rgb(0x2C, 0x2F, 0x33),
@@ -133,6 +137,7 @@ pub const LIGHT: Palette = Palette {
     panel_bg: rgb(0xFF, 0xFF, 0xFF),
     input_bg: rgb(0xFF, 0xFF, 0xFF),
     hover_bg: rgb(0xEC, 0xEE, 0xF0),
+    pressed_bg: rgb(0xE2, 0xE4, 0xE8),
     // accent #005FB8 以 ~14% 叠加在白面板上的近似值
     selected_bg: rgb(0xDD, 0xEB, 0xF8),
     border_default: rgb(0xE1, 0xE3, 0xE6),
@@ -300,12 +305,16 @@ fn build_style(theme: Theme) -> Style {
     w.hovered.bg_stroke = egui::Stroke::new(1.0, p.border_default);
     w.hovered.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
     w.hovered.corner_radius = CornerRadius::same(4);
-    // active：按下/选中态 + 聚焦描边（TextEdit 聚焦走 selection.stroke）
-    w.active.weak_bg_fill = p.selected_bg;
-    w.active.bg_fill = p.selected_bg;
+    // active：按下态（pressed_bg=hover 深一档，Fluent Subtle Tertiary；选中/聚焦
+    // 淡底走 selected_bg/selection.stroke，不混用同一档）
+    w.active.weak_bg_fill = p.pressed_bg;
+    w.active.bg_fill = p.pressed_bg;
     w.active.bg_stroke = egui::Stroke::new(1.0, p.border_focus);
     w.active.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
     w.active.corner_radius = CornerRadius::same(4);
+    // open：ComboBox 等展开态（未设置会回退 egui 默认灰，脱离 palette）；
+    // disabled 无独立档（0.37 走 Visuals::disable() 自动灰化）
+    w.open = w.hovered.clone();
 
     // 间距节奏（4px 网格；ui-style.md §2.3）
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
@@ -340,16 +349,53 @@ pub fn apply_preference(ctx: &Context, pref: egui::ThemePreference) {
     ctx.set_theme(pref);
 }
 
-/// 主按钮：accent 填充 + 反白文字（accent_fg，egui 无 primary 槽位，helper
-/// 落地 ui-style.md §2.1）。返回 Button 由调用方 `ui.add` / `ui.add_enabled`
-/// 落位（每帧构造，取色即时）
-pub fn primary_button(ui: &Ui, text: impl Into<WidgetText>) -> egui::Button<'static> {
+/// 实底按钮（保存/删除/确认导入等 primary/danger，§8.2）：自绘 hover/pressed——
+/// egui 0.37 显式 `.fill()` 会覆盖全局状态档（button.rs widget_style 后无条件
+/// frame.fill(fill)），hover/pressed 无反馈；本 helper 复刻 Button 尺寸
+/// （button_padding + Button 字阶）并做 Fluent 状态交替：hover 提亮 10%、
+/// pressed 压暗 12% + 下移 1px；disabled 压暗混底色（禁用不止视于 hover）
+pub fn filled_button(
+    ui: &mut Ui,
+    text: impl Into<WidgetText>,
+    fill: Color32,
+    enabled: bool,
+) -> egui::Response {
     let p = palette(ui.ctx().theme());
-    let text = egui::RichText::new(text.into().text()).color(p.accent_fg);
-    egui::Button::new(text)
-        .fill(p.accent)
-        .stroke(egui::Stroke::NONE)
-        .min_size(Vec2::ZERO)
+    let label: String = text.into().text().to_string();
+    let font_id = egui::FontId::proportional(ui.text_style_height(&TextStyle::Button));
+    let galley = ui.painter().layout_no_wrap(label, font_id, p.accent_fg);
+    let padding = ui.style().spacing.button_padding;
+    let size = galley.size() + 2.0 * padding;
+    let (rect, resp) = ui.allocate_exact_size(
+        size,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let (fill, dy) = if !enabled {
+        (mix_colors(fill, p.window_bg, 0.45), 0.0)
+    } else if resp.is_pointer_button_down_on() {
+        (mix_colors(fill, Color32::BLACK, 0.12), 1.0)
+    } else if resp.hovered() {
+        (mix_colors(fill, p.accent_fg, 0.10), 0.0)
+    } else {
+        (fill, 0.0)
+    };
+    let rect = rect.translate(Vec2::new(0.0, dy));
+    ui.painter_at(rect)
+        .rect_filled(rect, CornerRadius::same(4), fill);
+    ui.painter().galley(
+        egui::Pos2::new(
+            rect.left() + padding.x,
+            rect.center().y - 0.5 * galley.size().y,
+        ),
+        galley,
+        p.accent_fg,
+    );
+    resp.widget_info(|| egui::WidgetInfo::new(egui::Role::Button));
+    resp
 }
 
 /// MDL2 图标 → RichText（Proportional 族；§8.1 图标一律经此构造，禁止放进
@@ -376,7 +422,13 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
     let p = palette(ctx.theme());
     // 滑动动画：0 → 1（off → on）
     let t = ctx.animate_value_with_time(resp.id, if *on { 1.0 } else { 0.0 }, 0.12);
-    let bg = mix(p.border_focus, p.accent, t);
+    // hover 档（§8.2）：off 态底色 border_focus → hover_bg 提亮一档，on 态 accent 保持
+    let off_bg = if resp.hovered() {
+        p.hover_bg
+    } else {
+        p.border_focus
+    };
+    let bg = mix_colors(off_bg, p.accent, t);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(size.y as u8 / 2), bg);
     let knob_r = 6.0; // 12px 直径
@@ -396,8 +448,9 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
     resp
 }
 
-/// 两色线性插值（Color32 无内建 mix，手写 u8 插值）
-const fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+/// 两色线性插值（a 向 b 走 t∈[0,1]；Color32 无内建 mix，手写 u8 插值；
+/// 只支持不透明色——调用处 fill 均为实底）
+pub fn mix_colors(a: Color32, b: Color32, t: f32) -> Color32 {
     let lr = a.r() as f32 + (b.r() as f32 - a.r() as f32) * t;
     let lg = a.g() as f32 + (b.g() as f32 - a.g() as f32) * t;
     let lb = a.b() as f32 + (b.b() as f32 - a.b() as f32) * t;
@@ -507,7 +560,9 @@ mod tests {
         assert_eq!(d.visuals.error_fg_color, DARK.danger);
         assert_eq!(d.visuals.widgets.inactive.weak_bg_fill, DARK.panel_bg);
         assert_eq!(d.visuals.widgets.hovered.weak_bg_fill, DARK.hover_bg);
-        assert_eq!(d.visuals.widgets.active.weak_bg_fill, DARK.selected_bg);
+        // active = 按下态（pressed_bg），选中淡底走 selected_bg 不混用
+        assert_eq!(d.visuals.widgets.active.weak_bg_fill, DARK.pressed_bg);
+        assert_eq!(d.visuals.widgets.open, d.visuals.widgets.hovered);
         assert_eq!(
             d.visuals.widgets.inactive.fg_stroke.color,
             DARK.text_primary

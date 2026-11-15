@@ -431,18 +431,34 @@ impl App {
             .ok_or_else(|| format!("条目不存在: {id}"))
     }
 
-    /// 原子设值：在写锁内按当前状态计算新 on（flip = 取反，toggle = 显式设值）
+    /// 原子设值：在写锁内按当前状态计算新 on（flip = 取反，toggle = 显式设值）；
+    /// 失败回滚内存 on 到原值并尽力回写 config——杜绝「UI 开关亮着 hosts 却没写」
+    /// 的 UI/现实脱节（2026-11-15 UE 审计 #23）
     async fn set_entry_on_and_apply(
         &self,
         id: &str,
         compute: impl FnOnce(bool) -> bool,
     ) -> std::result::Result<apply::ApplyReport, String> {
-        {
+        let original = {
             let mut st = self.write_state();
             let e = Self::find_entry(&mut st, id)?;
+            let original = e.on;
             e.on = compute(e.on);
+            original
+        };
+        match self.finish_write("config 保存失败").await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                {
+                    let mut st = self.write_state();
+                    if let Ok(e2) = Self::find_entry(&mut st, id) {
+                        e2.on = original;
+                    }
+                }
+                let _ = self.persist().await;
+                Err(e)
+            }
         }
-        self.finish_write("config 保存失败").await
     }
 
     /// MCP set_entry_enabled：显式设值（幂等）

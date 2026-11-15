@@ -278,6 +278,25 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
 - **分段选择器**：新建条目的类型选择、设置弹窗的主题三选（local|remote /
   深色|浅色|跟随系统），同款组件复用；无图标语义的段（主题三选）为纯文本，
   不强加图标（`seg_button` 的 `glyph: Option<char>`）
+- **交互状态档（2026-11-15 用户拍板「悬浮必须看得见」+ Fluent 2 调研落地）**：
+  任何可交互控件 hover 必须有可见反馈、pressed 比 hover 再深一档——
+  `hover_bg`（浅 #ECEEF0 / 深 #26282C）→ `pressed_bg`（浅 #E2E4E8 / 深 #2C2F33，
+  新 token）；egui 0.37 显式 `.fill()` 会覆盖全局状态档，accent/danger 实底按钮
+  一律走自绘 `filled_button`（hover 提亮 10% / pressed 压暗 12% + 下移 1px）；
+  `frame(false)` 按钮零反馈——图标钮 `icon_button` 自绘（hover 底 0.08s 淡入 +
+  pressed 下移 1px，Fluent Bare-Minimum Fade 83ms 取整）；全局 `w.active` 档 =
+  pressed_bg（不再混用 selected_bg）、`w.open` = hovered（ComboBox 展开态不回退
+  egui 默认灰）；ToggleSwitch off 态 hover 底提亮为 hover_bg
+- **键盘可达（egui 0.37 Sense::click 含 FOCUSABLE，自绘控件焦点会隐形）**：
+  自绘控件 `has_focus()` 画 1.5px accent 圆角描边（`paint_focus_ring`）；resize
+  手柄/标题栏拖拽区用 `Sense::CLICK | Sense::DRAG`（不含 FOCUSABLE，防死焦点污染
+  Tab 序）；Enter = 保存（✏ 标题框）/ 删除确认 / 导入确认；Esc = 清过滤框 /
+  关弹窗 / 关导出窗
+- **tooltip 规范**：纯图标按钮必带、有自明文字的不加；✕ 例外必须说明
+  「隐藏到托盘（不退出）」；行开关显示当前态（「已生效，点击停用」）
+- **设置弹窗开关行 = 整块可点**（Win11 设置行惯例）：`flat_text_button`
+  （hover 淡入底 + pressed 下移），不是 `Label::sense(click)`（只有文字矩形可点
+  且 hover 零反馈）
 - 圆角：控件 4px / 浮层（弹窗）8px；`hyperlink_color`=accent
 
 ### 8.3 无边框自绘标题栏（用户拍板「要无边框」）
@@ -372,6 +391,22 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
 
 ### 8.5 交互定稿
 
+- **反馈闭环（2026-11-15 UE 双审计 24 项摩擦点修复定稿，治「以为坏了/点了没反应」）**：
+  - remote「立即刷新」：进行中 Spinner 占位防重连点；完成 → 状态栏蓝字
+    「刷新完成：内容已更新 / 与缓存一致」，失败红字
+  - ✏ 保存失败**留在弹窗**（in-flight 禁保存钮显示「保存中…」，结果回传
+    `edit_save_result`，对齐删除弹窗模式）；新建 remote 保存成功立即首拉
+    （不等 30s 定时循环），未拉取时编辑区显示「等待首次拉取…」
+  - 开关 flip 失败：state 层回滚 `on` 到原值并回写 config（UI ≠ hosts 脱节治理），
+    行右缘 3s danger 红条警示；local 编辑稿删回原文 → 「…（编辑中）」徽章立即
+    转为「✓ 已生效」（不卡死）
+  - 状态栏错误 = 10s 新鲜期（`ErrorSink` 写入打时间戳，旧错误永驻误导新操作）；
+    导入文件级错误（>10MB/非 UTF-8/非归档 JSON）弹 Modal「导入失败」而非只进
+    状态栏；「可疑行:N」悬停显示含义
+  - 首启自动 apply：存在 on=true 条目且本会话从未 apply → 首帧补一次（条目全亮
+    而 hosts 未写 = 用户以为已生效，直击核心价值①）
+  - ✕ 隐藏到托盘：隐藏期间托盘 tooltip = 「已驻留托盘，左键图标唤回窗口」，
+    唤回还原；✕ 悬停提示「隐藏到托盘（不退出）」
 - **删除（用户拍板「行内图标按钮，不用右键」）**：🗑 点击 → 确认弹窗「删除条目？
   删除后不可恢复」[取消/删除] → 物理删除（persist + apply 移出区块）；persist/apply
   失败 → 红字留在确认弹窗 + 状态栏详情（AGENTS §4.4，不静默）。误删兜底 =
