@@ -10,7 +10,7 @@
 
 use egui::{
     Context, CornerRadius, FontData, FontFamily, FontId, FontInsert, FontPriority,
-    InsertFontFamily, Sense, Style, TextStyle, Theme, Ui, Vec2, Visuals, WidgetText,
+    InsertFontFamily, Sense, Style, TextStyle, Theme, Ui, Vec2, Visuals, WidgetText, emath::Rect,
     style::Selection,
 };
 use log::{info, warn};
@@ -398,6 +398,7 @@ pub fn filled_button(
         galley,
         p.accent_fg,
     );
+    paint_focus_ring(ui, &resp, rect, 4);
     resp.widget_info(|| egui::WidgetInfo::new(egui::Role::Button));
     resp
 }
@@ -442,6 +443,7 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
         t,
     );
     painter.circle_filled(egui::pos2(knob_x, rect.center().y), knob_r, p.accent_fg);
+    paint_focus_ring(ui, &resp, rect, 10);
     resp.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::CheckBox,
@@ -451,6 +453,20 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
         )
     });
     resp
+}
+
+/// 键盘焦点环（§8.2 可达性）：Tab 聚焦的自绘控件画 1.5px accent 圆角描边——
+/// Space/Enter 实际可触发（Sense::click 含 FOCUSABLE），无环则焦点全隐形。
+/// 定义在 theme.rs（唯一依赖 palette），ui.rs 各自绘控件共用
+pub fn paint_focus_ring(ui: &Ui, resp: &egui::Response, rect: Rect, radius: u8) {
+    if resp.has_focus() {
+        ui.painter_at(rect).rect_stroke(
+            rect,
+            CornerRadius::same(radius),
+            egui::Stroke::new(1.5, palette(ui.ctx().theme()).accent),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 /// 两色线性插值（a 向 b 走 t∈[0,1]；Color32 无内建 mix，手写 u8 插值；

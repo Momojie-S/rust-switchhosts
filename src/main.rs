@@ -156,6 +156,9 @@ fn run() -> Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("rust-switchhosts")
             .with_inner_size([1080.0, 720.0]) // ui-style.md §8.1
+            // 最小尺寸下限（R3 P2#9）：左列 300 + 编辑区最小可读宽；矮窗会裁掉
+            // 设置弹窗底部卡片
+            .with_min_inner_size([760.0, 560.0])
             .with_decorations(false), // 自绘无边框标题栏（ui-style.md §8.3，用户拍板）
         ..Default::default()
     };
