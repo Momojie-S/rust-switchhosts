@@ -255,6 +255,13 @@ pub struct UiApp {
     tray_dirty_flag: Arc<StdMutex<bool>>,
     /// flip 失败的条目（id + 时刻；行内 3s 红边警示，UE 审计 #23）
     flip_failed: Arc<StdMutex<Option<(String, std::time::Instant)>>>,
+    /// 冲突模态动作进行中（覆盖重写/导入异步期禁用按钮，防双发）
+    conflict_in_flight: bool,
+    /// 冲突模态动作失败红字（async 经 conflict_result 回传；pending 清除即复位）
+    conflict_action_error: Option<String>,
+    /// 冲突模态动作结果回传（Some=错误文案；成功时 pending 由 state 层收敛清除，
+    /// 模态自动消失，无需回传）
+    conflict_result: Arc<StdMutex<Option<String>>>,
     /// 左侧列表过滤框（大小写不敏感子串：标题/内容/url；仅作用于条目行 §8.4）
     filter: String,
     /// 全局热键触发标志（win.rs 线程置位，logic() swap 消费）
@@ -413,6 +420,9 @@ impl UiApp {
             refreshing: Arc::new(StdMutex::new(std::collections::HashSet::new())),
             tray_dirty_flag: Arc::new(StdMutex::new(false)),
             flip_failed: Arc::new(StdMutex::new(None)),
+            conflict_in_flight: false,
+            conflict_action_error: None,
+            conflict_result: Arc::new(StdMutex::new(None)),
             filter: String::new(),
             hotkey_flag,
             window_visible: true,
@@ -476,7 +486,10 @@ impl UiApp {
         let status = self.edit_status.clone();
         let id = id.to_string();
         self.spawn(async move {
-            let outcome = match app.set_entry_content(&id, text).await {
+            let outcome = match app
+                .set_entry_content(&id, text, crate::apply::ConflictPolicy::Ask)
+                .await
+            {
                 Ok(report) if report.ok => EditStatus::Applied,
                 Ok(report) => {
                     err.set(format!(
@@ -525,13 +538,25 @@ impl UiApp {
                     let app = self.app.clone();
                     let err = self.last_error.clone();
                     self.spawn(async move {
-                        let (_, failed) = crate::remote::refresh_all(&app, &app.client).await;
-                        if !failed.is_empty() {
-                            let msg = failed
-                                .iter()
-                                .map(|(id, e)| format!("{id}: {e}"))
-                                .collect::<Vec<_>>()
-                                .join("；");
+                        let result = crate::remote::refresh_all(
+                            &app,
+                            &app.client,
+                            crate::apply::ConflictPolicy::Ask,
+                        )
+                        .await;
+                        // apply 段失败不再被吞（r5b-plan §2.3 决议 4）
+                        let mut problems: Vec<String> = result
+                            .refreshed
+                            .iter()
+                            .filter_map(|(id, apply_err)| {
+                                apply_err.as_ref().map(|e| format!("{id}: 缓存已更新但未应用: {e}"))
+                            })
+                            .collect();
+                        for (id, e) in &result.failed {
+                            problems.push(format!("{id}: {e}"));
+                        }
+                        if !problems.is_empty() {
+                            let msg = problems.join("；");
                             err.set(format!("托盘「刷新全部」部分失败：{msg}"));
                         }
                     });
@@ -741,10 +766,23 @@ impl UiApp {
                         let app = self.app.clone();
                         let err2 = self.last_error.clone();
                         self.spawn(async move {
-                            if let Err(e) =
-                                crate::remote::refresh_entry_and_apply(&app, &app.client, &id).await
+                            match crate::remote::refresh_entry_and_apply(
+                                &app,
+                                &app.client,
+                                &id,
+                                crate::apply::ConflictPolicy::Ask,
+                            )
+                            .await
                             {
-                                err2.set(format!("首次拉取失败: {e}"));
+                                Err(e) => err2.set(format!("首次拉取失败: {e}")),
+                                // apply 段失败不再被吞（r5b-plan §2.3 决议 4）
+                                Ok(outcome) => {
+                                    if let Some(apply_err) = outcome.apply_error {
+                                        err2.set(format!(
+                                            "首次拉取完成，但系统 hosts 未应用：{apply_err}"
+                                        ));
+                                    }
+                                }
                             }
                         });
                     }
@@ -765,6 +803,15 @@ impl UiApp {
         if let Some(id) = id {
             self.selected_id = Some(id);
             self.show_system_hosts = false;
+        }
+    }
+
+    /// 冲突模态动作结果消费（async → UI）：失败红字留模态、按钮恢复；成功时
+    /// pending_conflict 已由 state 层收敛清除，模态随之消失（r5b-plan §2.4）
+    fn poll_conflict_result(&mut self) {
+        if let Some(e) = self.conflict_result.lock().expect("conflict_result").take() {
+            self.conflict_in_flight = false;
+            self.conflict_action_error = Some(e);
         }
     }
 
@@ -1785,22 +1832,34 @@ impl UiApp {
                 let info = self.last_info.clone();
                 let refreshing = self.refreshing.clone();
                 self.spawn(async move {
-                    let result =
-                        crate::remote::refresh_entry_and_apply(&app, &app.client, &id).await;
+                    let result = crate::remote::refresh_entry_and_apply(
+                        &app,
+                        &app.client,
+                        &id,
+                        crate::apply::ConflictPolicy::Ask,
+                    )
+                    .await;
                     refreshing.lock().expect("refreshing").remove(&id);
                     match result {
-                        Ok(_) => {
-                            let changed = before
-                                .map(|b| {
-                                    b != app
-                                        .read_state()
-                                        .entries
-                                        .iter()
-                                        .find(|e| e.id == id)
-                                        .map(|e| e.content.clone())
-                                        .unwrap_or_default()
-                                })
-                                .unwrap_or(true);
+                        Ok(outcome) => {
+                            // apply 段失败不再被吞（r5b-plan §2.3 决议 4）：缓存已更新
+                            // 但 hosts 未应用（冲突待处理等）必须显式可见
+                            if let Some(apply_err) = outcome.apply_error {
+                                err.set(format!("刷新完成，但系统 hosts 未应用：{apply_err}"));
+                                return;
+                            }
+                            let changed = outcome.changed
+                                || before
+                                    .map(|b| {
+                                        b != app
+                                            .read_state()
+                                            .entries
+                                            .iter()
+                                            .find(|e| e.id == id)
+                                            .map(|e| e.content.clone())
+                                            .unwrap_or_default()
+                                    })
+                                    .unwrap_or(true);
                             *info.lock().expect("last_info") = Some(if changed {
                                 "刷新完成：内容已更新".into()
                             } else {
@@ -1990,6 +2049,22 @@ impl UiApp {
                     ui.colored_label(p.warning, format!("· 重名:{dup_n}"))
                         .on_hover_text(tip);
                 }
+                // 区块外部修改冲突段（r5b-plan §2.4）：写入已暂缓的常驻可见态
+                let conflict_pending = st.pending_conflict.is_some();
+                let conflict_dismissed = st.conflict_dismissed;
+                if conflict_pending {
+                    ui.colored_label(
+                        p.warning,
+                        if conflict_dismissed {
+                            "· hosts 待处理 ⚠（已暂缓）"
+                        } else {
+                            "· hosts 待处理 ⚠"
+                        },
+                    )
+                    .on_hover_text(
+                        "系统 hosts 托管区块被外部修改，写入已暂缓；点行尾「处理冲突」选择覆盖重写或导入为条目",
+                    );
+                }
                 ui.separator();
                 match (&st.mcp_status.error, st.mcp_status.running) {
                     (Some(err), _) => {
@@ -2028,20 +2103,33 @@ impl UiApp {
                             "{t}\n\n回退兜底：滚动备份 hosts.bak / hosts.bak-first 在 %APPDATA%\\rust-switchhosts\\"
                         ));
                     // 重试应用（R5 UE #2）：apply 失败不再死路——环境性失败（杀软
-                    // 锁文件等）修好后可手动重触发，不必「随便改点东西」
+                    // 锁文件等）修好后可手动重触发，不必「随便改点东西」。
+                    // 冲突未决态下盲目重试只会再吃一次跳写失败 → 改为重开冲突模态
+                    //（r5b-plan §2.4：状态栏联动）
                     if icon_button(ui, icon::REFRESH, 12.0, "重新应用（重试写入系统 hosts）")
                         .clicked()
                     {
-                        let app = self.app.clone();
-                        let err = self.last_error.clone();
-                        self.spawn(async move {
-                            let r = app.apply_now().await;
-                            if !r.ok {
-                                if let Some(e) = r.error {
-                                    err.set(format!("重试 apply 失败: {e}"));
+                        if conflict_pending {
+                            self.app.write_state().conflict_dismissed = false;
+                        } else {
+                            let app = self.app.clone();
+                            let err = self.last_error.clone();
+                            self.spawn(async move {
+                                let r = app.apply_now().await;
+                                if !r.ok {
+                                    if let Some(e) = r.error {
+                                        err.set(format!("重试 apply 失败: {e}"));
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        }
+                    }
+                }
+                // 冲突处理入口（r5b-plan §2.4）：模态被「暂不处理」关掉后从这里重开
+                if conflict_pending {
+                    ui.separator();
+                    if ui.button("处理冲突").clicked() {
+                        self.app.write_state().conflict_dismissed = false;
                     }
                 }
                 if let Some(t) = post_cmd_fail {
@@ -2277,7 +2365,10 @@ impl UiApp {
                 let u = (kind == EntryKind::Remote).then_some(url);
                 let i = (kind == EntryKind::Remote).then_some(interval).flatten();
                 self.spawn(async move {
-                    let r = match app.update_entry(&id, t, u, i).await {
+                    let r = match app
+                        .update_entry(&id, t, u, i, crate::apply::ConflictPolicy::Ask)
+                        .await
+                    {
                         Ok(_) => Some((id, None)),
                         Err(e) => Some((id, Some(e.to_string()))),
                     };
@@ -2292,8 +2383,14 @@ impl UiApp {
                     None
                 };
                 self.spawn(async move {
-                    let r = match app.add_entry(title, kind, None, u, interval, true).await {
-                        Ok(entry) => Some((entry.id, None)),
+                    let r = match app
+                        .add_entry(
+                            title, kind, None, u, interval, true,
+                            crate::apply::ConflictPolicy::Ask,
+                        )
+                        .await
+                    {
+                        Ok((entry, _)) => Some((entry.id, None)),
                         Err(e) => Some((String::new(), Some(e.to_string()))),
                     };
                     *result.lock().expect("edit_save_result") = r;
@@ -2358,7 +2455,7 @@ impl UiApp {
             let result = self.delete_result.clone();
             let id = d.id.clone();
             self.spawn(async move {
-                match app.delete_entry(&id).await {
+                match app.delete_entry(&id, crate::apply::ConflictPolicy::Ask).await {
                     Ok(_) => {
                         *result.lock().expect("delete_result") = Some((id, None));
                     }
@@ -2381,6 +2478,135 @@ impl UiApp {
         if let Some(e) = self.import_error.lock().expect("import_error").take() {
             self.import_error_ui = Some(e);
         }
+    }
+
+    // -- 系统 hosts 区块外部修改冲突（r5b-plan §2.4）--------------------------
+
+    /// 冲突模态（三选）：覆盖重写（accent 主钮）/ 导入为条目 / 暂不处理。
+    /// Esc 与点击模态外部 = 暂不处理（dismissed，防每帧重弹；状态栏
+    /// 「hosts 待处理 ⚠」常驻、「处理冲突」钮可重开）。
+    /// 按钮只触发动作，**不清 pending**——清置由 state 层「实际写盘成功」统一
+    /// 收敛（单一收敛点，防窗口期被另一 Ask apply 重新置位）
+    fn draw_conflict_modal(&mut self, ui: &mut egui::Ui) {
+        let Some(info) = self.app.read_state().pending_conflict.clone() else {
+            // 已收敛/解决 → 复位动作态
+            self.conflict_in_flight = false;
+            self.conflict_action_error = None;
+            return;
+        };
+        if self.app.read_state().conflict_dismissed {
+            return; // 暂不处理态：不自动弹
+        }
+        let p = theme::palette(ui.ctx().theme());
+        let mut action = 0u8; // 1=覆盖重写 2=导入为条目 3=暂不处理
+        let res = egui::Modal::new(Id::unique("conflict-modal")).show(ui.ctx(), |ui| {
+            ui.set_min_width(560.0);
+            ui.set_max_width(640.0); // 双夹防 Area 默认宽（§8.5）
+
+            ui.heading("系统 hosts 区块被外部修改");
+            ui.separator();
+            ui.label("本工具上次写入的托管区块与磁盘当前内容不一致（可能被手工编辑或其他工具改写），继续应用会覆盖这些修改。");
+            ui.weak("区块完整内容亦可在「系统 hosts」视图查看；选择覆盖时，原内容会先存入滚动备份 hosts.bak。");
+            egui::ScrollArea::vertical()
+                .max_height(180.0)
+                .id_salt("conflict-disk-preview")
+                .show(ui, |ui| match &info.disk_block {
+                    Some(b) => Self::draw_hosts_code_view(ui, b),
+                    None => {
+                        ui.colored_label(p.warning, "（托管区块标记已不存在——整块被外部移除）");
+                    }
+                });
+            if let Some(e) = &self.conflict_action_error {
+                ui.colored_label(p.danger, format!("操作失败：{e}"));
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    if theme::filled_button(ui, "覆盖重写", p.accent, !self.conflict_in_flight)
+                        .clicked()
+                    {
+                        action = 1;
+                    }
+                    if ui
+                        .add_enabled(!self.conflict_in_flight, egui::Button::new("导入为条目"))
+                        .clicked()
+                    {
+                        action = 2;
+                    }
+                    if ui
+                        .add_enabled(!self.conflict_in_flight, egui::Button::new("暂不处理"))
+                        .clicked()
+                    {
+                        action = 3;
+                    }
+                });
+            });
+        });
+        if res.should_close() && action == 0 && !self.conflict_in_flight {
+            action = 3; // Esc / 点击模态外部 = 暂不处理
+        }
+        match action {
+            1 => self.conflict_overwrite(),
+            2 => self.conflict_import(info.disk_block.as_deref()),
+            3 => self.app.write_state().conflict_dismissed = true,
+            _ => {}
+        }
+    }
+
+    /// 覆盖重写：Overwrite apply（备份先行，外部内容进 hosts.bak）。成功由
+    /// state 层收敛清除 pending；失败红字留模态（按钮恢复可点）
+    fn conflict_overwrite(&mut self) {
+        if self.conflict_in_flight {
+            return;
+        }
+        self.conflict_in_flight = true;
+        self.conflict_action_error = None;
+        let app = self.app.clone();
+        let slot = self.conflict_result.clone();
+        self.spawn(async move {
+            let report = app
+                .apply_now_policy(crate::apply::ConflictPolicy::Overwrite)
+                .await;
+            if !report.ok {
+                *slot.lock().expect("conflict_result") =
+                    Some(report.error.unwrap_or_else(|| "未知错误".into()));
+            }
+        });
+    }
+
+    /// 导入为条目：磁盘区块剥标记行后逐字成为新 local 条目（on=true），走
+    /// resolve_conflict_import（Overwrite 单次落盘）；成功自动选中（§8.5）
+    fn conflict_import(&mut self, disk_block: Option<&str>) {
+        if self.conflict_in_flight {
+            return;
+        }
+        let Some(disk) = disk_block else {
+            // 标记整块被删：无内容可导入——显式回告，不静默
+            self.conflict_action_error = Some(
+                "区块标记已不存在，没有可导入的内容；请选择「覆盖重写」，或在「系统 hosts」视图手工查看当前文件".into(),
+            );
+            return;
+        };
+        self.conflict_in_flight = true;
+        self.conflict_action_error = None;
+        let content = crate::hosts::strip_all_marker_lines(disk);
+        let title = format!(
+            "导入自系统 hosts {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        let app = self.app.clone();
+        let slot = self.conflict_result.clone();
+        let pending = self.pending_select.clone();
+        self.spawn(async move {
+            match app.resolve_conflict_import(title, content).await {
+                Ok((_, entry_id)) => {
+                    *pending.lock().expect("pending_select") = Some(entry_id);
+                }
+                Err(e) => {
+                    *slot.lock().expect("conflict_result") = Some(e);
+                }
+            }
+        });
     }
 
     /// 导入文件级错误弹窗（UE 审计 #10：>10MB/非 UTF-8/非归档 JSON 只进状态栏 =
@@ -2468,7 +2694,10 @@ impl UiApp {
             let info = self.last_info.clone();
             let entries = parse.entries.clone();
             self.spawn(async move {
-                match app.import_entries(entries).await {
+                match app
+                    .import_entries(entries, crate::apply::ConflictPolicy::Ask)
+                    .await
+                {
                     Ok(report) if report.ok => {
                         *info.lock().expect("last_info") = Some("导入完成并已应用".to_string());
                     }
@@ -3359,6 +3588,7 @@ impl eframe::App for UiApp {
         self.poll_edit_save_result();
         self.poll_pending_select();
         self.poll_import_parse();
+        self.poll_conflict_result();
 
         // 系统 hosts 缓存失效（R3 P2#7）：apply 成功且时间戳前进（GUI flip/编辑/
         // 导入与 MCP apply_hosts 都汇 apply_now，一处比对全覆盖）→ 缓存回 Unloaded，
@@ -3434,6 +3664,7 @@ impl eframe::App for UiApp {
         self.draw_editor(ui);
         self.draw_edit_dialog(ui);
         self.draw_delete_confirm(ui);
+        self.draw_conflict_modal(ui);
         self.poll_import_error();
         self.draw_import_dialog(ui);
         self.draw_import_error(ui);

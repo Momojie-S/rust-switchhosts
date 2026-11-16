@@ -251,6 +251,18 @@ fn tool_err(msg: String) -> Value {
     json!({ "error": msg })
 }
 
+/// 冲突覆写回告（r5b-plan §2.3）：MCP 恒 Overwrite，检出区块外部修改并覆写成功
+/// 时在响应 text 加 `external_block_overwritten` 字段——不静默（AGENTS.md §4.4），
+/// 调用方 LLM 可据实告知「原区块内容已被覆盖，hosts.bak 可回退」
+fn with_external_flag(mut v: Value, report: &crate::apply::ApplyReport) -> Value {
+    if report.external_overwritten {
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert("external_block_overwritten".into(), json!(true));
+        }
+    }
+    v
+}
+
 /// 参数 schema 校验：反序列化失败 → -32602（mcp-api.md §4 schema 级）
 fn args_as<T: for<'de> Deserialize<'de>>(arguments: Map<String, Value>) -> Result<T, RpcError> {
     serde_json::from_value(Value::Object(arguments))
@@ -342,16 +354,25 @@ async fn dispatch_tool(
         }
         "set_entry_enabled" => {
             let a: EnableArgs = args_as(arguments)?;
-            let report = ctx.app.toggle_entry(&a.id, a.enabled).await.map_err(terr)?;
+            // MCP 路径恒 Overwrite（r5b-plan §2.3：调用方无法应答模态，覆写有
+            // 备份兜底且响应显式回告）
+            let report = ctx
+                .app
+                .toggle_entry(&a.id, a.enabled, crate::apply::ConflictPolicy::Overwrite)
+                .await
+                .map_err(terr)?;
             if !report.ok {
                 return Err(terr(report.error.unwrap_or_else(|| "apply 失败".into())));
             }
-            Ok(json!({
-                "id": a.id,
-                "on": a.enabled,
-                "applied": true,
-                "applied_at_ms": crate::state::now_ms(),
-            }))
+            Ok(with_external_flag(
+                json!({
+                    "id": a.id,
+                    "on": a.enabled,
+                    "applied": true,
+                    "applied_at_ms": crate::state::now_ms(),
+                }),
+                &report,
+            ))
         }
         "get_entry_content" => {
             let a: IdArgs = args_as(arguments)?;
@@ -370,13 +391,13 @@ async fn dispatch_tool(
             let a: ContentArgs = args_as(arguments)?;
             let report = ctx
                 .app
-                .set_entry_content(&a.id, a.content)
+                .set_entry_content(&a.id, a.content, crate::apply::ConflictPolicy::Overwrite)
                 .await
                 .map_err(terr)?;
             if !report.ok {
                 return Err(terr(report.error.unwrap_or_else(|| "apply 失败".into())));
             }
-            Ok(json!({ "id": a.id, "applied": true }))
+            Ok(with_external_flag(json!({ "id": a.id, "applied": true }), &report))
         }
         "add_entry" => {
             let a: AddArgs = args_as(arguments)?;
@@ -385,7 +406,7 @@ async fn dispatch_tool(
                 "remote" => EntryKind::Remote,
                 other => return Err(terr(format!("kind 必须是 local|remote，收到 {other:?}"))),
             };
-            let entry = ctx
+            let (entry, report) = ctx
                 .app
                 .add_entry(
                     a.title,
@@ -394,18 +415,26 @@ async fn dispatch_tool(
                     a.url,
                     a.refresh_interval_sec,
                     false,
+                    crate::apply::ConflictPolicy::Overwrite,
                 )
                 .await
                 .map_err(terr)?;
-            Ok(json!({ "id": entry.id, "on": entry.on }))
+            Ok(with_external_flag(
+                json!({ "id": entry.id, "on": entry.on }),
+                &report,
+            ))
         }
         "delete_entry" => {
             let a: IdArgs = args_as(arguments)?;
-            let report = ctx.app.delete_entry(&a.id).await.map_err(terr)?;
+            let report = ctx
+                .app
+                .delete_entry(&a.id, crate::apply::ConflictPolicy::Overwrite)
+                .await
+                .map_err(terr)?;
             if !report.ok {
                 return Err(terr(report.error.unwrap_or_else(|| "apply 失败".into())));
             }
-            Ok(json!({ "deleted": true }))
+            Ok(with_external_flag(json!({ "deleted": true }), &report))
         }
         "resolve_hostnames" => {
             let a: ResolveArgs = args_as(arguments)?;
@@ -450,26 +479,51 @@ async fn dispatch_tool(
             let a: UpdateArgs = args_as(arguments)?;
             let report = ctx
                 .app
-                .update_entry(&a.id, a.title, a.url, a.refresh_interval_sec)
+                .update_entry(
+                    &a.id,
+                    a.title,
+                    a.url,
+                    a.refresh_interval_sec,
+                    crate::apply::ConflictPolicy::Overwrite,
+                )
                 .await
                 .map_err(terr)?;
             if !report.ok {
                 return Err(terr(report.error.unwrap_or_else(|| "apply 失败".into())));
             }
-            Ok(json!({ "id": a.id, "applied": true }))
+            Ok(with_external_flag(json!({ "id": a.id, "applied": true }), &report))
         }
         "refresh_remote" => {
             let a: RefreshArgs = args_as(arguments)?;
             let client = ctx.client.clone();
             // 带 id 与无 id 两条路径都要在内容变化时 apply（评审 P0 修复：
-            // 原带 id 分支漏 apply，config 与系统 hosts 脱节）
-            let (refreshed, failed) = match &a.id {
-                Some(id) => match remote::refresh_entry_and_apply(&ctx.app, &client, id).await {
-                    Ok(()) => (vec![id.clone()], vec![]),
-                    Err(e) => (vec![], vec![(id.clone(), e)]),
-                },
-                None => remote::refresh_all(&ctx.app, &client).await,
-            };
+            // 原带 id 分支漏 apply，config 与系统 hosts 脱节）；MCP 恒 Overwrite。
+            // apply 段失败不再被吞（r5b-plan §2.3 决议 4）：缓存已更新但未应用的
+            // 条目移入 failed，让调用方 LLM 看到真实状态
+            let mut refreshed = Vec::new();
+            let mut failed: Vec<(String, String)> = Vec::new();
+            match &a.id {
+                Some(id) => {
+                    match remote::refresh_entry_and_apply(&ctx.app, &client, id, crate::apply::ConflictPolicy::Overwrite).await
+                    {
+                        Ok(outcome) => match outcome.apply_error {
+                            None => refreshed.push(id.clone()),
+                            Some(e) => failed.push((id.clone(), format!("缓存已更新但未应用: {e}"))),
+                        },
+                        Err(e) => failed.push((id.clone(), e)),
+                    }
+                }
+                None => {
+                    let result = remote::refresh_all(&ctx.app, &client, crate::apply::ConflictPolicy::Overwrite).await;
+                    for (id, apply_err) in result.refreshed {
+                        match apply_err {
+                            None => refreshed.push(id),
+                            Some(e) => failed.push((id, format!("缓存已更新但未应用: {e}"))),
+                        }
+                    }
+                    failed.extend(result.failed);
+                }
+            }
             if !failed.is_empty() {
                 let failed_json: Vec<Value> = failed
                     .iter()
@@ -496,16 +550,24 @@ async fn dispatch_tool(
             }))
         }
         "apply_hosts" => {
-            let report = ctx.app.apply_now().await;
+            // MCP 恒 Overwrite（r5b-plan §2.3）：冲突照常覆写并以
+            // external_block_overwritten 显式回告
+            let report = ctx
+                .app
+                .apply_now_policy(crate::apply::ConflictPolicy::Overwrite)
+                .await;
             if !report.ok {
                 return Err(terr(report.error.unwrap_or_else(|| "apply 失败".into())));
             }
-            Ok(json!({
-                "bytes_written": report.bytes_written,
-                "backup_path": report.backup_path,
-                "legacy_stripped": report.legacy_stripped,
-                "invalid_lines": report.invalid_lines,
-            }))
+            Ok(with_external_flag(
+                json!({
+                    "bytes_written": report.bytes_written,
+                    "backup_path": report.backup_path,
+                    "legacy_stripped": report.legacy_stripped,
+                    "invalid_lines": report.invalid_lines,
+                }),
+                &report,
+            ))
         }
         // 官方规范将 Unknown tools 归为 Protocol Errors（工具未执行，不产生
         // isError 结果）：走 -32602 而非 isError（mcp-api.md §4，2026-11-14 修订）
@@ -1834,6 +1896,62 @@ mod tests {
         // ping
         let (_, v) = call(&r, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).await;
         assert_eq!(v["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn t_conflict_mcp_overwrite() {
+        // MCP 恒 Overwrite（r5b-plan §2.3）：检出区块外部修改仍照常生效，响应带
+        // external_block_overwritten=true；不置 pending_conflict（无人应答模态）
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = test_app(vec![test_entry(
+            "a",
+            "dev",
+            EntryKind::Local,
+            true,
+            "1.1.1.1 dev.local",
+        )]);
+        app.apply_now().await; // 建快照
+        // 外部手改区块内一行
+        let hosts = testutil::read_hosts();
+        std::fs::write(
+            testutil::hosts_file(),
+            hosts.replace("1.1.1.1 dev.local", "9.9.9.9 hacked.local"),
+        )
+        .unwrap();
+
+        let router = router_for(&app);
+        // apply_hosts：冲突照常覆写 + 回告
+        let (code, v) = call_tool(&router, "apply_hosts", json!({})).await;
+        assert_eq!(code, StatusCode::OK);
+        let (is_err, payload) = tool_payload(&v);
+        assert!(!is_err);
+        assert_eq!(payload["external_block_overwritten"], json!(true));
+        assert!(
+            testutil::read_hosts().contains("1.1.1.1 dev.local"),
+            "区块恢复为本工具渲染内容"
+        );
+        // 写工具同样 Overwrite：外部注入行被覆写、开关照常生效、响应回告
+        let hosts2 = testutil::read_hosts();
+        std::fs::write(
+            testutil::hosts_file(),
+            hosts2.replace("# [dev] begin", "# [dev] begin\n9.9.9.9 injected.local"),
+        )
+        .unwrap();
+        let (_, v2) = call_tool(
+            &router,
+            "set_entry_enabled",
+            json!({"id": "a", "enabled": false}),
+        )
+        .await;
+        let (is_err2, payload2) = tool_payload(&v2);
+        assert!(!is_err2);
+        assert_eq!(payload2["external_block_overwritten"], json!(true));
+        let after = testutil::read_hosts();
+        assert!(!after.contains("injected.local"), "外部注入行被覆写");
+        assert!(!after.contains("dev.local"), "enabled=false 映射移出区块");
+        // Overwrite 路径不置 pending_conflict（模态是 GUI 专属）
+        assert!(app.read_state().pending_conflict.is_none());
     }
 
     #[tokio::test]

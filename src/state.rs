@@ -163,6 +163,17 @@ pub struct McpStatus {
     pub error: Option<String>,
 }
 
+/// 系统 hosts 区块外部修改冲突（r5b-plan §2.4）：GUI 模态的数据源。
+/// 运行时字段（pending_conflict / conflict_dismissed 均不入盘）——重启即清，
+/// 下次会话检测重跑、重新浮出，属预期
+#[derive(Debug, Clone)]
+pub struct ConflictInfo {
+    /// 磁盘当前区块（None = 标记整块被删）
+    pub disk_block: Option<String>,
+    /// 本进程上次写入的区块（置位路径恒 Some——无快照不判冲突）
+    pub expected_block: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct AppState {
     pub entries: Vec<Entry>,
@@ -175,6 +186,12 @@ pub struct AppState {
     /// 重算——描述本次 apply 投影的条目状态（非 hosts 实况，落后草稿 ≤800ms 防抖
     /// + apply 耗时），冲突跳写期间也随条目更新。运行时字段，不入盘
     pub dup_warnings: hosts::DuplicateReport,
+    /// 未决的区块外部修改冲突（Some = Ask 策略检出且未收敛）；实际写盘成功即
+    /// 清空（单一收敛点，r5b-plan §2.4）
+    pub pending_conflict: Option<ConflictInfo>,
+    /// 「暂不处理」后的静默标志：写盘继续跳过、模态不再自动弹出（状态栏
+    /// 「hosts 待处理 ⚠」常驻，按钮可重开模态）；重启即清
+    pub conflict_dismissed: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -229,6 +246,8 @@ impl App {
             },
             hotkey_error: None,
             dup_warnings: hosts::DuplicateReport::default(),
+            pending_conflict: None,
+            conflict_dismissed: false,
         };
         Self {
             state: Arc::new(RwLock::new(state)),
@@ -317,6 +336,9 @@ impl App {
     /// state（`set_entry_content_sync`），此处 persist_sync → gate 内同步 apply，
     /// 不留「config 新、hosts 旧一拍」窗口。`rendered_block()` 在 gate 内重取
     /// （自动生效「最新内容胜出」语义，评审 P2-4）。
+    /// 冲突策略 **Ask**（r5b-plan §2.3）：退出时无人应答模态——跳写不丢任何数据
+    /// （persist 先于 apply，编辑稿已落 config.json），hosts 保持外部版，下次启动
+    /// 首启自动 apply 再次检测并以模态浮出，比静默覆写外部修改更符合特性目标。
     /// 返回 (persist 结果, apply 错误)；调用方显式记录，不静默。
     pub fn flush_and_apply_sync(&self) -> (Result<()>, Option<String>) {
         let flush = self.read_state().settings.flush_dns_after_apply;
@@ -325,7 +347,11 @@ impl App {
         let persist_r = store::save(&self.snapshot_config());
         // gate 内重取渲染（而非锁外快照），杜绝旧 block 覆盖新 block
         let block = self.rendered_block();
-        let report = apply::apply_system_hosts(&block, flush);
+        let report = match apply::apply_system_hosts_checked(&block, flush, apply::ConflictPolicy::Ask)
+        {
+            apply::ApplyCheck::Applied(r) => r,
+            apply::ApplyCheck::Conflict { .. } => apply::ApplyReport::conflict_skipped(),
+        };
         let mut st = self.write_state();
         let post_cmd_error = st
             .apply_status
@@ -356,9 +382,21 @@ impl App {
 
     // -- apply ---------------------------------------------------------------
 
-    /// 渲染 + 合并 + 备份 + 原子写系统 hosts（+flushdns，视 settings）。
+    /// 渲染 + 合并 + 冲突检测 + 备份 + 原子写系统 hosts（+flushdns，视 settings）。
+    /// GUI 全路径默认 Ask（冲突跳写 + 置 pending_conflict 交模态二选一）；
+    /// MCP/模态解决路径用 [`Self::apply_now_policy`]（Overwrite）。
     /// 经 io_gate 与 persist 串行化。失败显式反馈（AGENTS.md §4.4）。
     pub async fn apply_now(&self) -> apply::ApplyReport {
+        self.apply_now_policy(apply::ConflictPolicy::Ask).await
+    }
+
+    /// 指定冲突策略的 apply（r5b-plan §2.3）：
+    /// - Ask + 检出冲突 → 跳写、`AppState.pending_conflict` 置位（dismissed 时
+    ///   同样跳写但 UI 不自动弹模态）、返回 ok=false 显式反馈
+    /// - Overwrite + 检出冲突 → 照常覆写（备份先行），`external_overwritten=true`
+    /// - **实际写盘成功 → 清 `pending_conflict` 与 `conflict_dismissed`**（单一
+    ///   收敛点，防模态按钮「先清后写」窗口期内被另一 Ask apply 重新置位）
+    pub async fn apply_now_policy(&self, policy: apply::ConflictPolicy) -> apply::ApplyReport {
         // 渲染与判重同源（同一份条目快照）；告警在 spawn_blocking 前同步落 state，
         // 冲突跳写期间也随条目更新（它描述条目投影而非写盘结果，r5b-plan §1.3）
         let (block, dup) = {
@@ -368,23 +406,45 @@ impl App {
         self.write_state().dup_warnings = dup;
         let flush = self.read_state().settings.flush_dns_after_apply;
         let gate = self.io_gate.clone();
-        let report = self
+        let (report, conflict) = self
             .tokio
             .spawn_blocking(move || {
                 let _g = gate.lock().unwrap_or_else(|p| p.into_inner());
-                apply::apply_system_hosts(&block, flush)
+                match apply::apply_system_hosts_checked(&block, flush, policy) {
+                    apply::ApplyCheck::Applied(r) => (r, None),
+                    apply::ApplyCheck::Conflict {
+                        disk_block,
+                        expected_block,
+                    } => (apply::ApplyReport::conflict_skipped(), Some((disk_block, expected_block))),
+                }
             })
             .await
-            .unwrap_or_else(|e| apply::ApplyReport {
-                ok: false,
-                bytes_written: 0,
-                backup_path: None,
-                legacy_stripped: false,
-                invalid_lines: 0,
-                error: Some(format!("apply 任务 join 失败: {e}")),
+            .unwrap_or_else(|e| {
+                (
+                    apply::ApplyReport {
+                        ok: false,
+                        bytes_written: 0,
+                        backup_path: None,
+                        legacy_stripped: false,
+                        invalid_lines: 0,
+                        error: Some(format!("apply 任务 join 失败: {e}")),
+                        external_overwritten: false,
+                    },
+                    None,
+                )
             });
         {
             let mut st = self.write_state();
+            // 冲突置位 / 成功收敛（见方法注释；真实失败不动 pending——模态错误槽承载）
+            if let Some((disk_block, expected_block)) = conflict {
+                st.pending_conflict = Some(ConflictInfo {
+                    disk_block,
+                    expected_block,
+                });
+            } else if report.ok {
+                st.pending_conflict = None;
+                st.conflict_dismissed = false;
+            }
             // post_cmd_error 保留上一轮值（post_cmd 异步执行，完成时单独更新此字段）
             let post_cmd_error = st
                 .apply_status
@@ -427,16 +487,18 @@ impl App {
         report
     }
 
-    /// 写操作公共尾段：persist（失败不阻断 apply）→ apply → 合并错误反馈
+    /// 写操作公共尾段：persist（失败不阻断 apply）→ apply（按调用方策略）→
+    /// 合并错误反馈。冲突跳写沿各操作既有失败语义返回 Err（r5b-plan §2.3）
     async fn finish_write(
         &self,
         persist_err_prefix: &str,
+        policy: apply::ConflictPolicy,
     ) -> std::result::Result<apply::ApplyReport, String> {
         let mut errs: Vec<String> = Vec::new();
         if let Err(e) = self.persist().await {
             errs.push(format!("{persist_err_prefix}: {e:#}"));
         }
-        let report = self.apply_now().await;
+        let report = self.apply_now_policy(policy).await;
         if !report.ok {
             errs.push(format!(
                 "apply 失败: {}",
@@ -466,11 +528,12 @@ impl App {
 
     /// 原子设值：在写锁内按当前状态计算新 on（flip = 取反，toggle = 显式设值）；
     /// 失败回滚内存 on 到原值并尽力回写 config——杜绝「UI 开关亮着 hosts 却没写」
-    /// 的 UI/现实脱节（2026-11-15 UE 审计 #23）
+    /// 的 UI/现实脱节（2026-11-15 UE 审计 #23）。冲突跳写同走此回滚（r5b-plan §2.3）
     async fn set_entry_on_and_apply(
         &self,
         id: &str,
         compute: impl FnOnce(bool) -> bool,
+        policy: apply::ConflictPolicy,
     ) -> std::result::Result<apply::ApplyReport, String> {
         let original = {
             let mut st = self.write_state();
@@ -479,7 +542,7 @@ impl App {
             e.on = compute(e.on);
             original
         };
-        match self.finish_write("config 保存失败").await {
+        match self.finish_write("config 保存失败", policy).await {
             Ok(r) => Ok(r),
             Err(e) => {
                 {
@@ -494,24 +557,31 @@ impl App {
         }
     }
 
-    /// MCP set_entry_enabled：显式设值（幂等）
+    /// MCP set_entry_enabled：显式设值（幂等）；MCP 路径恒 Overwrite
     pub async fn toggle_entry(
         &self,
         id: &str,
         on: bool,
+        policy: apply::ConflictPolicy,
     ) -> std::result::Result<apply::ApplyReport, String> {
-        self.set_entry_on_and_apply(id, |_| on).await
+        self.set_entry_on_and_apply(id, |_| on, policy).await
     }
 
-    /// 托盘/UI 开关：写锁内原子取反（评审修复：杜绝读-改-写竞态连点丢切换）
+    /// 托盘/UI 开关：写锁内原子取反（评审修复：杜绝读-改-写竞态连点丢切换）。
+    /// GUI 路径恒 Ask
     pub async fn flip_entry(&self, id: &str) -> std::result::Result<apply::ApplyReport, String> {
-        self.set_entry_on_and_apply(id, |cur| !cur).await
+        self.set_entry_on_and_apply(id, |cur| !cur, apply::ConflictPolicy::Ask)
+            .await
     }
 
+    /// local 正文写入（GUI 自动生效与 MCP set_entry_content 共用；策略由调用方定：
+    /// GUI=Ask、MCP=Overwrite）。冲突期**不回滚**——回滚会与 UI 草稿永久分叉，
+    /// 内容保留内存+config，冲突解决（覆盖重写）后自然收敛（r5b-plan §2.3）
     pub async fn set_entry_content(
         &self,
         id: &str,
         content: String,
+        policy: apply::ConflictPolicy,
     ) -> std::result::Result<apply::ApplyReport, String> {
         {
             let mut st = self.write_state();
@@ -521,7 +591,7 @@ impl App {
             }
             e.content = content;
         }
-        self.finish_write("config 保存失败").await
+        self.finish_write("config 保存失败", policy).await
     }
 
     /// 部分更新条目配置（GUI ✏ 配置弹窗与 MCP `update_entry` 共用；**仅传的字段
@@ -535,6 +605,7 @@ impl App {
         title: Option<String>,
         url: Option<String>,
         refresh_interval_sec: Option<u64>,
+        policy: apply::ConflictPolicy,
     ) -> std::result::Result<apply::ApplyReport, String> {
         if let Some(t) = &title {
             if t.trim().is_empty() {
@@ -570,7 +641,7 @@ impl App {
                 e.refresh_interval_sec = Some(sec);
             }
         }
-        self.finish_write("config 保存失败").await
+        self.finish_write("config 保存失败", policy).await
     }
 
     /// 新增条目。`on` 由调用方定：GUI ✏ 弹窗传 true（新建即生效，配合正文自动生效
@@ -585,7 +656,8 @@ impl App {
         url: Option<String>,
         refresh_interval_sec: Option<u64>,
         on: bool,
-    ) -> std::result::Result<Entry, String> {
+        policy: apply::ConflictPolicy,
+    ) -> std::result::Result<(Entry, apply::ApplyReport), String> {
         let title = title.trim().to_string();
         if title.is_empty() {
             return Err("标题不能为空".to_string());
@@ -617,15 +689,19 @@ impl App {
             let mut st = self.write_state();
             st.entries.push(entry.clone());
         }
-        self.finish_write("config 保存失败").await?;
-        Ok(entry)
+        // 返回 apply 报告：MCP 需要它的 external_overwritten 做覆写回告（r5b-plan §2.3）
+        let report = self.finish_write("config 保存失败", policy).await?;
+        Ok((entry, report))
     }
 
     /// 导入条目批量追加（ui-style.md §8.5）：预览确认后调用，batch append +
     /// **单次** persist+apply。条目已由 `store::parse_import` 校验与去冲突。
+    /// GUI 导入对话框恒 Ask；冲突模态「导入为条目」走
+    /// [`Self::resolve_conflict_import`]（Overwrite）
     pub async fn import_entries(
         &self,
         entries: Vec<Entry>,
+        policy: apply::ConflictPolicy,
     ) -> std::result::Result<apply::ApplyReport, String> {
         if entries.is_empty() {
             return Err("没有可导入的条目".to_string());
@@ -634,12 +710,50 @@ impl App {
             let mut st = self.write_state();
             st.entries.extend(entries.iter().cloned());
         }
-        self.finish_write("config 保存失败").await
+        self.finish_write("config 保存失败", policy).await
+    }
+
+    /// 冲突模态「导入为条目」（r5b-plan §2.4）：磁盘区块内容（调用方已剥标记行）
+    /// 成为新 local 条目（on=true）后，以 **Overwrite** 单次 persist+apply 落盘
+    /// （Ask 会再次检出同一冲突跳写）。返回 (报告, 新条目 id) 供 UI 自动选中；
+    /// 成功后 pending_conflict 经 apply_now_policy 的收敛规则清除
+    pub async fn resolve_conflict_import(
+        &self,
+        title: String,
+        content: String,
+    ) -> std::result::Result<(apply::ApplyReport, String), String> {
+        let entry = Entry {
+            id: uuid::Uuid::new_v4().to_string(),
+            title,
+            kind: EntryKind::Local,
+            on: true,
+            content,
+            url: None,
+            refresh_interval_sec: None,
+            last_refresh_ms: None,
+            last_refresh_error: None,
+            deleted_at_ms: None,
+        };
+        let entry_id = entry.id.clone();
+        {
+            let mut st = self.write_state();
+            st.entries.push(entry);
+        }
+        let report = self
+            .finish_write("config 保存失败", apply::ConflictPolicy::Overwrite)
+            .await?;
+        Ok((report, entry_id))
     }
 
     /// 删除条目：**物理删除，不可恢复**（v0.5 移除回收站，ui-style.md §8.7）。
     /// persist + apply（从渲染区块移出）。重复删除 → 「条目不存在」错误。
-    pub async fn delete_entry(&self, id: &str) -> std::result::Result<apply::ApplyReport, String> {
+    /// 冲突期删除**不回滚**（变更保留，显式报错；hosts 外部版里映射保留到冲突
+    /// 解决——已知发散态、模态常驻可见，r5b-plan §2.3 留痕）
+    pub async fn delete_entry(
+        &self,
+        id: &str,
+        policy: apply::ConflictPolicy,
+    ) -> std::result::Result<apply::ApplyReport, String> {
         {
             let mut st = self.write_state();
             let before = st.entries.len();
@@ -648,7 +762,7 @@ impl App {
                 return Err(format!("条目不存在: {id}"));
             }
         }
-        self.finish_write("config 保存失败").await
+        self.finish_write("config 保存失败", policy).await
     }
 
     /// settings 变更（**patch 语义**：仅真正变化的字段生效，防 UI 快照回写丢更新；
@@ -787,6 +901,11 @@ mod tests {
         }
     }
 
+    /// 测试默认走 GUI 同款 Ask 策略（冲突语义测试另用 Overwrite 断言）
+    fn ask() -> apply::ConflictPolicy {
+        apply::ConflictPolicy::Ask
+    }
+
     #[tokio::test]
     async fn t_rendered_block_filters_off() {
         let app = app_with(vec![
@@ -833,7 +952,7 @@ mod tests {
 
         // 非法 url → 拒绝且不改状态
         let err = app
-            .update_entry("r", None, Some("ftp://x".into()), None)
+            .update_entry("r", None, Some("ftp://x".into()), None, ask())
             .await
             .unwrap_err();
         assert!(err.contains("http"));
@@ -843,14 +962,14 @@ mod tests {
             "非法请求不得污染状态"
         );
         // 非法间隔 / 空标题 → 拒绝
-        assert!(app.update_entry("r", None, None, Some(30)).await.is_err());
+        assert!(app.update_entry("r", None, None, Some(30), ask()).await.is_err());
         assert!(
-            app.update_entry("r", Some("   ".into()), None, None)
+            app.update_entry("r", Some("   ".into()), None, None, ask())
                 .await
                 .is_err()
         );
         // 部分更新：只传 title → url/interval/last_refresh 不动（title 通吃 kind）
-        app.update_entry("r", Some("renamed".into()), None, None)
+        app.update_entry("r", Some("renamed".into()), None, None, ask())
             .await
             .unwrap();
         let st = app.read_state();
@@ -859,7 +978,7 @@ mod tests {
         assert_eq!(st.entries[0].last_refresh_ms, Some(1234));
         drop(st);
         // url 变更 → last_refresh_ms 清空（30s 补拉新地址语义）
-        app.update_entry("r", None, Some("https://y.test/h".into()), None)
+        app.update_entry("r", None, Some("https://y.test/h".into()), None, ask())
             .await
             .unwrap();
         let st = app.read_state();
@@ -870,7 +989,7 @@ mod tests {
         );
         drop(st);
         // url 未变（同值）→ last_refresh_ms 保留
-        app.update_entry("r", None, None, Some(120)).await.unwrap();
+        app.update_entry("r", None, None, Some(120), ask()).await.unwrap();
         let e0 = &app.read_state().entries[0];
         assert_eq!(e0.refresh_interval_sec, Some(120));
     }
@@ -882,14 +1001,14 @@ mod tests {
         let app = app_with(vec![local("l", "dev", false, "127.0.0.1 a")]);
         // local 条目传 url/interval → 拒绝
         assert!(
-            app.update_entry("l", None, Some("http://x.test".into()), None)
+            app.update_entry("l", None, Some("http://x.test".into()), None, ask())
                 .await
                 .unwrap_err()
                 .contains("remote")
         );
         // 不存在的条目
         assert!(
-            app.update_entry("nope", Some("t".into()), None, None)
+            app.update_entry("nope", Some("t".into()), None, None, ask())
                 .await
                 .is_err()
         );
@@ -901,7 +1020,7 @@ mod tests {
         let _g = testutil::io_lock();
         testutil::write_hosts("127.0.0.1 localhost\n");
         let app = app_with(vec![]);
-        let on_entry = app
+        let (on_entry, _) = app
             .add_entry(
                 "gui".into(),
                 EntryKind::Local,
@@ -909,6 +1028,7 @@ mod tests {
                 None,
                 None,
                 true,
+                ask(),
             )
             .await
             .unwrap();
@@ -917,7 +1037,7 @@ mod tests {
             testutil::read_hosts().contains("127.0.0.1 gui.local"),
             "on=true 新建即渲染进区块"
         );
-        let off_entry = app
+        let (off_entry, _) = app
             .add_entry(
                 "mcp".into(),
                 EntryKind::Local,
@@ -925,6 +1045,7 @@ mod tests {
                 None,
                 None,
                 false,
+                ask(),
             )
             .await
             .unwrap();
@@ -967,7 +1088,7 @@ mod tests {
         assert!(testutil::read_hosts().contains("127.0.0.1 dev.local"));
 
         // 删除 → hosts 区块移除、条目消失、签名不含它
-        app.delete_entry("a").await.unwrap();
+        app.delete_entry("a", ask()).await.unwrap();
         assert!(
             !testutil::read_hosts().contains("127.0.0.1 dev.local"),
             "删除后移出区块"
@@ -976,11 +1097,11 @@ mod tests {
         assert!(app.entries_signature().is_empty());
 
         // 重复删除 → 「条目不存在」
-        let err = app.delete_entry("a").await.unwrap_err();
+        let err = app.delete_entry("a", ask()).await.unwrap_err();
         assert!(err.contains("条目不存在"), "重复删除报错: {err}");
 
         // 不存在的条目
-        assert!(app.delete_entry("nope").await.is_err());
+        assert!(app.delete_entry("nope", ask()).await.is_err());
     }
 
     #[tokio::test]
@@ -993,13 +1114,13 @@ mod tests {
             local("i1", "imported-1", true, "127.0.0.1 i1.local"),
             local("i2", "imported-2", false, "127.0.0.1 i2.local"),
         ];
-        app.import_entries(batch).await.unwrap();
+        app.import_entries(batch, ask()).await.unwrap();
         let hosts = testutil::read_hosts();
         assert!(hosts.contains("127.0.0.1 i1.local"), "on=true 条目入区块");
         assert!(!hosts.contains("127.0.0.1 i2.local"));
         assert_eq!(app.read_state().entries.len(), 2);
         // 空批次 → 显式错误
-        assert!(app.import_entries(vec![]).await.is_err());
+        assert!(app.import_entries(vec![], ask()).await.is_err());
         // 不存在的条目操作依旧
         assert!(app.flip_entry("nope").await.is_err());
     }
@@ -1049,6 +1170,255 @@ mod tests {
         // 关掉一方 → 下一轮 apply 告警消失
         app.flip_entry("b").await.unwrap();
         assert!(app.read_state().dup_warnings.groups.is_empty(), "flip 后立即重算");
+    }
+
+    #[tokio::test]
+    async fn t_dup_conflict_skip_recomputes() {
+        // 冲突跳写期间告警仍随条目更新（dup_warnings 描述条目投影而非写盘结果，
+        // r5b-plan §1.3）：新增重复方 add_entry 虽 apply 失败但变更保留，参与者变 3
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![
+            local("a", "one", true, "1.1.1.1 clash.host"),
+            local("b", "two", true, "2.2.2.2 clash.host"),
+        ]);
+        app.apply_now().await;
+        // 外部手改区块内一行 → 后续 apply 全部冲突跳写
+        let hosts = testutil::read_hosts();
+        std::fs::write(
+            testutil::hosts_file(),
+            hosts.replace("1.1.1.1 clash.host", "9.9.9.9 hacked.local"),
+        )
+        .unwrap();
+        let err = app
+            .add_entry(
+                "three".into(),
+                EntryKind::Local,
+                Some("5.5.5.5 clash.host".into()),
+                None,
+                None,
+                true,
+                ask(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("外部修改"), "冲突期 add 显式报错: {err}");
+        let st = app.read_state();
+        assert_eq!(st.entries.len(), 3, "add 失败但变更保留（既有失败语义）");
+        assert_eq!(st.dup_warnings.groups.len(), 1);
+        assert_eq!(
+            st.dup_warnings.groups[0].participants.len(),
+            3,
+            "冲突跳写期间告警仍随条目更新"
+        );
+    }
+
+    // -- ④ 区块外部修改冲突检测（r5b-plan §2.5）------------------------------
+
+    /// 模拟外部写入者：直接改磁盘区块内一行（不经 write_hosts——快照不动）
+    fn hand_edit_host_line(old: &str, new: &str) {
+        let hosts = testutil::read_hosts();
+        let edited = hosts.replace(old, new);
+        assert_ne!(edited, hosts, "hand edit must change something");
+        std::fs::write(testutil::hosts_file(), edited).unwrap();
+    }
+
+    #[tokio::test]
+    async fn t_conflict_ask_skips_write() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("a", "dev", true, "1.1.1.1 dev.local")]);
+        app.apply_now().await; // 建快照
+        assert!(app.read_state().pending_conflict.is_none());
+
+        hand_edit_host_line("1.1.1.1 dev.local", "9.9.9.9 hacked.local");
+
+        // Ask：跳写、置位、磁盘保持手改版、ok=false 带说明
+        let report = app.apply_now().await;
+        assert!(!report.ok);
+        assert!(report.error.as_deref().unwrap().contains("外部修改"));
+        let pc = app.read_state().pending_conflict.clone().expect("应置位");
+        assert!(
+            pc.expected_block
+                .as_deref()
+                .unwrap()
+                .contains("# [dev] begin"),
+            "expected = 上次写入区块快照"
+        );
+        assert!(pc.disk_block.as_deref().unwrap().contains("hacked.local"));
+        assert!(
+            testutil::read_hosts().contains("hacked.local"),
+            "磁盘保持手改版"
+        );
+        // toggle 回滚（既有语义在冲突场景不回归，UE 审计 #23）
+        let err = app.flip_entry("a").await.unwrap_err();
+        assert!(err.contains("外部修改"));
+        assert!(app.read_state().entries[0].on, "flip 失败回滚 on=true");
+    }
+
+    #[tokio::test]
+    async fn t_conflict_overwrite_writes() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("a", "dev", true, "1.1.1.1 dev.local")]);
+        app.apply_now().await;
+        hand_edit_host_line("1.1.1.1 dev.local", "9.9.9.9 hacked.local");
+
+        let report = app.apply_now_policy(apply::ConflictPolicy::Overwrite).await;
+        assert!(report.ok);
+        assert!(report.external_overwritten, "覆写成功必须显式回告");
+        assert!(
+            !testutil::read_hosts().contains("hacked.local"),
+            "区块恢复为本工具渲染内容"
+        );
+        // 备份含手改版（兜底可回，AGENTS §4.2）
+        let bak =
+            std::fs::read_to_string(store::config_dir().join("hosts.bak")).unwrap();
+        assert!(bak.contains("hacked.local"));
+        // 收敛规则：写盘成功 → pending 清除；快照已更新 → 再 apply 无冲突
+        assert!(app.read_state().pending_conflict.is_none());
+        let r2 = app.apply_now_policy(apply::ConflictPolicy::Ask).await;
+        assert!(r2.ok);
+        assert!(app.read_state().pending_conflict.is_none());
+    }
+
+    #[tokio::test]
+    async fn t_conflict_outside_free() {
+        // 只改区块外内容 → 不判冲突，外部改动逐字保留（hosts-merge.md §3.5 边界）
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("a", "dev", true, "1.1.1.1 dev.local")]);
+        app.apply_now().await;
+        // 区块外（文件头）追加一行
+        let hosts = testutil::read_hosts();
+        std::fs::write(
+            testutil::hosts_file(),
+            format!("10.9.8.7 outside.host\n{hosts}"),
+        )
+        .unwrap();
+        let r = app.apply_now().await; // Ask
+        assert!(r.ok, "区块外改动不算冲突: {:?}", r.error);
+        assert!(app.read_state().pending_conflict.is_none());
+        assert!(
+            testutil::read_hosts().contains("10.9.8.7 outside.host"),
+            "外部改动逐字保留"
+        );
+    }
+
+    #[tokio::test]
+    async fn t_conflict_markers_deleted() {
+        // 磁盘标记整块被删（如外部还原 hosts 备份）→ extract=None vs 快照 Some 判冲突
+        //（否则 merge 会静默文末追加，恰是要防的事）
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("a", "dev", true, "1.1.1.1 dev.local")]);
+        app.apply_now().await;
+        std::fs::write(
+            testutil::hosts_file(),
+            "127.0.0.1 localhost\n9.9.9.9 restored.local\n",
+        )
+        .unwrap();
+        let r = app.apply_now().await;
+        assert!(!r.ok);
+        let pc = app
+            .read_state()
+            .pending_conflict
+            .clone()
+            .expect("标记被删也是冲突");
+        assert!(pc.disk_block.is_none());
+        assert!(pc.expected_block.is_some());
+    }
+
+    #[tokio::test]
+    async fn t_conflict_dismiss_then_clear_on_success() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("a", "dev", true, "1.1.1.1 dev.local")]);
+        app.apply_now().await;
+        hand_edit_host_line("1.1.1.1 dev.local", "9.9.9.9 hacked.local");
+        app.apply_now().await; // conflict pending
+        app.write_state().conflict_dismissed = true;
+
+        // dismissed：再 apply 仍跳写、dismissed 不被冲突路径清掉（幂等不重弹）
+        let r = app.apply_now().await;
+        assert!(!r.ok);
+        {
+            let st = app.read_state();
+            assert!(st.pending_conflict.is_some());
+            assert!(st.conflict_dismissed, "冲突跳写不清 dismissed");
+        }
+        // 覆盖重写成功 → pending 与 dismissed 一并清除（单一收敛规则）
+        let r2 = app.apply_now_policy(apply::ConflictPolicy::Overwrite).await;
+        assert!(r2.ok);
+        let st = app.read_state();
+        assert!(st.pending_conflict.is_none() && !st.conflict_dismissed);
+    }
+
+    #[tokio::test]
+    async fn t_conflict_import_resolves() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("a", "dev", false, "1.1.1.1 dev.local")]);
+        app.apply_now().await; // 空体区块建快照
+        hand_edit_host_line("# --- RUST_SWITCHHOSTS_CONTENT_END ---", "9.9.9.9 hacked.local\n# --- RUST_SWITCHHOSTS_CONTENT_END ---");
+        let r = app.apply_now().await;
+        assert!(!r.ok);
+        let disk = app
+            .read_state()
+            .pending_conflict
+            .as_ref()
+            .unwrap()
+            .disk_block
+            .clone()
+            .expect("区块被手改应含内容");
+
+        let title = "导入自系统 hosts 测试";
+        let content = crate::hosts::strip_all_marker_lines(&disk);
+        let (report, _) = app
+            .resolve_conflict_import(title.into(), content)
+            .await
+            .unwrap();
+        assert!(report.ok);
+        let st = app.read_state();
+        assert!(st.pending_conflict.is_none(), "导入成功收敛清除");
+        let imported = st
+            .entries
+            .iter()
+            .find(|e| e.title == title)
+            .expect("新条目存在");
+        assert!(imported.on && imported.content.contains("9.9.9.9 hacked.local"));
+        assert!(
+            !imported.content.contains("RUST_SWITCHHOSTS_CONTENT"),
+            "标记行已剥"
+        );
+        let hosts = testutil::read_hosts();
+        assert!(
+            hosts.contains("# [导入自系统 hosts 测试] begin"),
+            "导入条目按本工具条目渲染进区块"
+        );
+        assert!(hosts.contains("9.9.9.9 hacked.local"), "外部映射经条目保留");
+    }
+
+    #[tokio::test]
+    async fn t_conflict_quit_ask_skips_write() {
+        // 退出 flush 冲突跳写：persist 先行不丢编辑稿，hosts 保持外部版（r5b-plan §2.3）
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("a", "dev", true, "1.1.1.1 dev.local")]);
+        app.apply_now().await;
+        hand_edit_host_line("1.1.1.1 dev.local", "9.9.9.9 hacked.local");
+        app.set_entry_content_sync("a", "8.8.8.8 dev.local".into()); // 编辑稿入 state
+
+        let (persist_r, apply_err) = app.flush_and_apply_sync();
+        assert!(persist_r.is_ok());
+        assert!(apply_err.unwrap().contains("外部修改"), "退出冲突跳写显式上抛");
+        assert!(
+            testutil::read_hosts().contains("hacked.local"),
+            "hosts 保持外部版"
+        );
+        // 编辑稿已 persist 进 config.json（跳写不丢数据）
+        let cfg = std::fs::read_to_string(store::config_path()).unwrap();
+        assert!(cfg.contains("8.8.8.8 dev.local"));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 //! AGENTS.md §4.4「写操作成功后自动 apply」的适用边界：刷新属内容同步，
 //! 以「输出会变化」为 apply 条件）。
 
+use crate::apply::ConflictPolicy;
 use crate::state::{App, EntryKind};
 use anyhow::Context;
 use log::{info, warn};
@@ -12,6 +13,15 @@ use std::time::Duration;
 
 /// 拉取响应大小上限（防止异常响应吃爆内存）
 const MAX_CONTENT_BYTES: usize = 10 * 1024 * 1024;
+
+/// 单条刷新结果（r5b-plan §2.3 决议 4）：apply 段失败不再被吞——手动刷新据此
+/// 区分「缓存已更新」与「缓存已更新；系统 hosts 未应用（冲突待处理等）」
+#[derive(Debug, Clone)]
+pub struct RefreshOutcome {
+    pub changed: bool,
+    /// apply 失败原因（含冲突跳写）；None = 已应用（或内容无变化无需 apply）
+    pub apply_error: Option<String>,
+}
 
 /// 拉取客户端：rustls TLS，超时 30s（design.md §5）
 pub fn new_client() -> reqwest::Client {
@@ -107,25 +117,41 @@ pub async fn refresh_one(app: &App, client: &reqwest::Client, id: &str) -> Resul
     Ok(changed)
 }
 
-/// 刷新单个条目并在内容变化时 apply（MCP refresh_remote 带 id、UI「立即刷新」、首轮导入共用）
+/// 刷新单个条目并在内容变化时 apply（MCP refresh_remote 带 id、UI「立即刷新」、
+/// 首轮导入共用）。冲突策略由调用方定：GUI=Ask（冲突交模态）、MCP=Overwrite。
+/// apply 失败（含冲突跳写）经 `RefreshOutcome.apply_error` 显式回传，不再静默。
 pub async fn refresh_entry_and_apply(
     app: &App,
     client: &reqwest::Client,
     id: &str,
-) -> Result<(), String> {
+    policy: ConflictPolicy,
+) -> Result<RefreshOutcome, String> {
     let changed = refresh_one(app, client, id).await?;
-    if changed {
-        app.apply_now().await;
+    if !changed {
+        return Ok(RefreshOutcome {
+            changed,
+            apply_error: None,
+        });
     }
-    Ok(())
+    let report = app.apply_now_policy(policy).await;
+    Ok(RefreshOutcome {
+        changed,
+        apply_error: report.error,
+    })
 }
 
-/// 刷新全部 remote 条目；返回 (刷新成功 id, (id, 失败原因))。内容变化的条目
-/// 统一触发一次 apply。
-pub async fn refresh_all(
-    app: &App,
-    client: &reqwest::Client,
-) -> (Vec<String>, Vec<(String, String)>) {
+/// 全量刷新结果：refreshed 携带各自的 apply 段结果（Some = 缓存已更新但未应用）
+#[derive(Debug, Clone)]
+pub struct RefreshAllResult {
+    /// 拉取成功条目（id, apply 错误 None=已应用 / Some=未应用原因）
+    pub refreshed: Vec<(String, Option<String>)>,
+    /// 拉取失败：(id, 原因)
+    pub failed: Vec<(String, String)>,
+}
+
+/// 刷新全部 remote 条目；内容变化的条目统一触发**一次** apply（策略由调用方定），
+/// apply 失败并入每个 refreshed 条目的 apply_error（r5b-plan §2.3 决议 4）。
+pub async fn refresh_all(app: &App, client: &reqwest::Client, policy: ConflictPolicy) -> RefreshAllResult {
     let ids: Vec<String> = {
         let st = app.read_state();
         st.entries
@@ -142,15 +168,24 @@ pub async fn refresh_all(
         match refresh_one(app, client, &id).await {
             Ok(changed) => {
                 any_changed |= changed;
-                refreshed.push(id);
+                refreshed.push((id, None));
             }
             Err(e) => failed.push((id, e)),
         }
     }
     if any_changed {
-        app.apply_now().await;
+        let report = app.apply_now_policy(policy).await;
+        if !report.ok {
+            // apply 失败显式落到每个成功拉取的条目上（缓存已更新、hosts 未应用）
+            let msg = report
+                .error
+                .unwrap_or_else(|| "未知错误".to_string());
+            for entry in refreshed.iter_mut() {
+                entry.1 = Some(msg.clone());
+            }
+        }
     }
-    (refreshed, failed)
+    RefreshAllResult { refreshed, failed }
 }
 
 /// 定时刷新循环：每 30s 检查一轮，到期条目（[`is_due`]）逐个拉取；
@@ -193,7 +228,11 @@ async fn tick_once(app: &App, client: &reqwest::Client) -> anyhow::Result<()> {
         }
     }
     if any_changed {
-        app.apply_now().await;
+        let report = app.apply_now().await; // 后台循环 GUI 侧 Ask：冲突置位交模态
+        if !report.ok {
+            warn!("定时刷新轮的 apply 失败（缓存已更新，hosts 未应用）: {}",
+                report.error.unwrap_or_default());
+        }
     } else {
         app.waker.wake(); // last_refresh_ms 变了，刷新 UI 时间显示
     }

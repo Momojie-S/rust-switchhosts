@@ -117,6 +117,33 @@ fn sanitize_block_lines(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// 提取自有标记区块区域（r5b-plan §2.2，冲突检测用）：成对标记取
+/// [START..=END] 含标记行全文；无任何自有标记 → None；有 START 无 END →
+/// START 到文件尾。换行统一归一为 `\n` 再比较——换行风格差异不算外部修改
+/// （merge 落盘本就会按原文件主风格统一，语义无损）。快照与磁盘两侧同函数
+/// 提取后比较：`Some ≠ None` 判冲突（标记整块被删也是外部修改——否则 merge
+/// 会静默文末追加，恰是要防的事）
+pub fn extract_managed_block(content: &str) -> Option<String> {
+    let normalized = content.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let start = lines.iter().position(|l| is_marker(l, MANAGED_START))?;
+    let end = lines[start + 1..]
+        .iter()
+        .position(|l| is_marker(l, MANAGED_END))
+        .map(|p| p + start + 1);
+    let last = end.unwrap_or(lines.len().saturating_sub(1));
+    Some(lines[start..=last].join("\n"))
+}
+
+/// 剥离四类标记整行（公开版，供冲突模态「导入为条目」处理磁盘区块：
+/// 区块内容剥标记行后逐字成为新条目正文，`# [x] begin/end` 等注释行保留）
+pub fn strip_all_marker_lines(text: &str) -> String {
+    text.lines()
+        .filter(|l| !is_any_marker(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// 合并：把渲染好的区块落进原 hosts 文本（hosts-merge.md §3）。
 ///
 /// 实现为「掩码标记」两段式：先在原始行序列上标记要删除的行区间（自有区块、
@@ -923,5 +950,29 @@ mod tests {
         let r = find_duplicate_hostnames(&[dup("a", "A", &a), dup("b", "B", &b)]);
         assert_eq!(r.groups.len(), 50, "5000 组重复截断到上限");
         assert_eq!(r.truncated, 4950);
+    }
+
+    // -- 区块提取（r5b-plan §2.2，冲突检测用）---------------------------------
+
+    #[test]
+    fn t_extract_block() {
+        // 成对提取：含标记行全文；换行风格归一（\r\n → \n）
+        let content = "before\r\n# --- RUST_SWITCHHOSTS_CONTENT_START ---\r\n# [x] begin (local)\r\n1.1.1.1 x.host\r\n# [x] end\r\n# --- RUST_SWITCHHOSTS_CONTENT_END ---\r\nafter";
+        let b = extract_managed_block(content).unwrap();
+        assert!(b.starts_with(MANAGED_START));
+        assert!(b.ends_with(MANAGED_END));
+        assert!(b.contains("1.1.1.1 x.host"));
+        assert!(!b.contains("before") && !b.contains("after"));
+        assert_eq!(b, extract_managed_block(&content.replace("\r\n", "\n")).unwrap(), "换行风格不影响提取结果");
+        // 无标记 → None
+        assert_eq!(extract_managed_block("127.0.0.1 localhost\n"), None);
+        // 空文件 → None
+        assert_eq!(extract_managed_block(""), None);
+        // 有 START 无 END → START 至文件尾
+        let partial = "head\n# --- RUST_SWITCHHOSTS_CONTENT_START ---\nbody\n";
+        let b2 = extract_managed_block(partial).unwrap();
+        assert!(b2.starts_with(MANAGED_START));
+        assert!(b2.contains("body"));
+        assert!(!b2.contains("head"));
     }
 }

@@ -67,7 +67,14 @@ fn run() -> Result<()> {
             let a = app.clone();
             let h = a.tokio.clone();
             h.spawn(async move {
-                if let Err(e) = remote::refresh_entry_and_apply(&a, &a.client, &id).await {
+                if let Err(e) = remote::refresh_entry_and_apply(
+                    &a,
+                    &a.client,
+                    &id,
+                    crate::apply::ConflictPolicy::Ask,
+                )
+                .await
+                {
                     log::warn!("首轮刷新条目 {id} 失败: {e}");
                 }
             });

@@ -52,6 +52,7 @@
 | UI 主题 | **Fluent 2 / Windows 11 原生设计语言**（2026-11-15 v0.5 定稿，ui-style.md §8，用户拍板）：Segoe UI + MDL2 图标（系统字体运行时加载，Inter/Material 兜底）、accent `#0078D4`、Win11 ListView 选中式、Fluent ToggleSwitch、**自绘无边框标题栏**（用户明确「要无边框」，失去系统 resize/Snap 的取舍已接受）；深浅/跟随系统三选热切换保留（`settings.theme`）；Mica/Acrylic 材质仍不做 |
 | 回收站 | **移除**（2026-11-15 v0.5，用户拍板「不要回收站」）：删除 = 确认后物理删除（不可恢复）；MCP 12→11（restore_entry 移除、delete_entry 硬删、update_remote_settings→update_entry 部分更新）；`deleted_at_ms` 字段退役（仅 serde 兼容读取 + 加载清理）；误删兜底 = hosts.bak 滚动备份（ui-style.md §8.5） |
 | 导入 | 双格式自动识别 + 追加合并（2026-11-15 v0.5）：纯 hosts 文本 → 1 条 local 条目（业界通用格式）；本工具归档 JSON → 逐条追加（id 冲突重生成 UUID）；均预览确认，**不覆盖现有条目、不动 settings**；MCP 不暴露（ui-style.md §8.5） |
+| 区块外部修改冲突 | 检测（快照 `hosts.last` 落盘逐字节比对，2026-11-16 R5b 用户确认遗留清单）+ **GUI=Ask**（跳写 + 模态三选：覆盖重写/导入为条目/暂不处理）+ **MCP/模态解决=Overwrite**（备份先行、响应显式回告）+ 退出 flush=Ask；真首跑无快照为唯一盲写窗口（已接受残余风险）；冲突期操作沿用既有 apply 失败语义、实际写盘成功统一收敛清除——细则见 hosts-merge.md §5.3 与 docs/r5b-plan.md §2 |
 
 ## 4. 架构总览
 
@@ -174,6 +175,10 @@ cargo（1.100+）默认对未使用依赖告警，构建时留意清理，作为
   URL / 刷新间隔预设下拉 / 上次刷新只读；保存 = `update_entry`/`add_entry` 持久化
   + apply；新建后自动选中
 - **🗑 行内删除**：确认「删除后不可恢复」→ 物理删除（无右键菜单）
+- **冲突模态**（R5b，r5b-plan §2.4）：检出区块外部修改时弹出（Esc/点外部=暂不处理）——
+  覆盖重写（accent 主钮）/ 导入为条目（磁盘区块剥标记成新 local 条目并自动选中）/
+  暂不处理（dismissed；状态栏「hosts 待处理 ⚠」常驻 +「处理冲突」钮重开，
+  「重新应用」钮在冲突态改重开模态）；模态内失败红字留窗、按钮防双发
 - 右侧编辑区（随选中条目切换）：
   - local：行号 + 可编辑正文，**停顿 ~800ms 自动 persist+apply（无保存按钮）**，
     标题行状态徽章 …/✓/✗，切换/关窗前强制落盘

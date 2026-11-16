@@ -36,9 +36,12 @@ pub fn hosts_file() -> PathBuf {
     test_root().join("hosts")
 }
 
-/// 覆写测试 hosts 文件内容
+/// 覆写测试 hosts 文件内容。快照文件（hosts.last）是 hosts 的衍生物，
+/// 随本次覆写一并删除——每个测试从「无快照」基线出发，互不继承冲突状态
+/// （首个 apply 建快照，后续 apply 正常比对）
 pub fn write_hosts(content: &str) {
     std::fs::write(hosts_file(), content).expect("覆写测试 hosts 失败");
+    let _ = std::fs::remove_file(crate::store::config_dir().join("hosts.last"));
 }
 
 pub fn read_hosts() -> String {

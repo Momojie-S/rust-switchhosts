@@ -414,3 +414,12 @@ pub enum StartupLoad {
 | 12 | 可行性 E | resolve.rs 空输入返回空 Vec，「至少 1 个」校验留 mcp 层 |
 | 13 | 红队 G / 建议改 | r5b-plan 来源句去仓外引用；③ 内联警示条目级上限 3 组；② 草稿优先/面板 id 键控/TITLE_RESERVE 预算；冲突态「重新应用」钮改重开模态 |
 | 14 | 可行性 建议 | hosts_snapshot 只存区块文本（含于决议 6 落盘设计）；快照文件损坏降级 None 并留痕 |
+
+### 8.1 实现期偏离回写（2026-11-16 实现④时定案）
+
+| 偏离 | 说明 |
+|---|---|
+| 快照收口 apply 层 | 决议 1/2 的「ApplyReport.merged_content 回传 + state 层存快照」简化为：快照读写全在 apply.rs 内（gate 内调用），state 层零快照管道——`merged_content` 字段不需要了，ApplyReport 只增 `external_overwritten` |
+| ConflictInfo 去掉 at_ms | 模态与状态栏均不展示检测时刻，无消费者即不留字段 |
+| add_entry 返回 (Entry, ApplyReport) | MCP add_entry 的 `external_block_overwritten` 回告需要本调用的报告；GUI 调用点解构忽略 |
+| 策略参数直达 | MCP 六写工具与 refresh 双路径直接传 Overwrite（非评审设想的「Ask 跳写后二次覆写」——那会让 GUI 模态闪现一帧）；flush_and_apply_sync 与 GUI 全路径保持 Ask |

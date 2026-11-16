@@ -1,6 +1,10 @@
-//! 写系统 hosts：备份 → 原子写 → flushdns（唯一允许写系统 hosts 的路径，
+//! 写系统 hosts：冲突检测 → 备份 → 原子写 → flushdns（唯一允许写系统 hosts 的路径，
 //! hosts-merge.md §5）。阻塞式函数，调用方负责放到 spawn_blocking，
 //! 并由 state 层的 io_gate 保证进程内串行。
+//!
+//! 冲突检测（r5b-plan §2）：磁盘上自有标记区块 ≠ 上次成功写入的区块（快照文件
+//! `%APPDATA%\rust-switchhosts\hosts.last`）= 外部修改。快照的读、写与写盘全部
+//! 在 io_gate 内完成（本模块仅被 gate 内调用），并发 apply 不会读到交叉态。
 
 use crate::hosts;
 use crate::store;
@@ -14,6 +18,27 @@ use std::process::Command;
 /// `CREATE_NO_WINDOW`：GUI 进程 spawn 控制台程序时避免闪黑窗
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 冲突处理策略（r5b-plan §2.3）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    /// GUI 路径：检出冲突即跳过写盘、置 pending_conflict 由模态二选一
+    Ask,
+    /// MCP 写工具/模态解决路径：检出冲突仍照常覆写（备份先行），以
+    /// `external_overwritten` 显式回告（不静默）
+    Overwrite,
+}
+
+/// checked 写盘结果：Applied（含失败报告）或 Conflict（仅 Ask 策略产生，
+/// 此时不备份不写盘，外部内容原样留在磁盘）
+#[derive(Debug)]
+pub enum ApplyCheck {
+    Applied(ApplyReport),
+    Conflict {
+        disk_block: Option<String>,
+        expected_block: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ApplyReport {
     pub ok: bool,
@@ -23,6 +48,9 @@ pub struct ApplyReport {
     /// 合并后全文的可疑行数（feature-pack-v0.2.md §2.8，提示性统计不阻断）
     pub invalid_lines: usize,
     pub error: Option<String>,
+    /// 本次写入前检出区块外部修改且策略为 Overwrite（覆写成功）。MCP 响应映射为
+    /// `external_block_overwritten` 显式回告；GUI 不单独展示（模态/状态栏已承载）
+    pub external_overwritten: bool,
 }
 
 impl ApplyReport {
@@ -34,19 +62,106 @@ impl ApplyReport {
             legacy_stripped: false,
             invalid_lines: 0,
             error: Some(err),
+            external_overwritten: false,
+        }
+    }
+
+    /// Ask 策略检出冲突的跳写报告（ok=false 显式反馈，AGENTS.md §4.4：
+    /// 不是静默失败——冲突模态/状态栏「待处理」段同步可见）
+    pub fn conflict_skipped() -> Self {
+        Self::fail("系统 hosts 区块存在外部修改，待确认处理（见冲突弹窗或状态栏）".into())
+    }
+}
+
+/// 冲突检测快照路径（config_dir 可被测试重定向；r5b-plan §2.2）
+fn snapshot_path() -> PathBuf {
+    store::config_dir().join("hosts.last")
+}
+
+/// 读快照：缺失/空 → None（真首跑或降级）；其他读失败 → None + 日志留痕
+/// （检测降级为「本会话不判冲突」，写盘成功后重建快照）
+fn load_snapshot() -> Option<String> {
+    match fs::read_to_string(snapshot_path()) {
+        Ok(s) => {
+            let s = s.trim_end_matches(['\n', '\r']).to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            warn!("读冲突检测快照失败（本会话检测降级，写盘成功后重建）: {e}");
+            None
         }
     }
 }
 
-/// 完整写盘流程（hosts-merge.md §5）。任何一步失败都以 ok=false 显式上抛。
-pub fn apply_system_hosts(rendered_block: &str, flush_dns: bool) -> ApplyReport {
-    match apply_inner(rendered_block, flush_dns) {
-        Ok(r) => r,
-        Err(e) => ApplyReport::fail(format!("{e:#}")),
+/// 原子写快照（tmp + rename）；失败仅日志——检测降级，不影响本次写盘结果
+fn save_snapshot(block: &str) {
+    let path = snapshot_path();
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if let Err(e) = fs::create_dir_all(dir) {
+        warn!("创建快照目录失败: {e}");
+        return;
+    }
+    let tmp = dir.join(format!("hosts.last-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let r = fs::write(&tmp, block).and_then(|_| fs::rename(&tmp, &path));
+    if let Err(e) = r {
+        let _ = fs::remove_file(&tmp);
+        warn!("写冲突检测快照失败（下次 apply 检测降级）: {e}");
     }
 }
 
-fn apply_inner(rendered_block: &str, flush_dns: bool) -> Result<ApplyReport> {
+/// checked 写盘流程（hosts-merge.md §5 + r5b-plan §2）。任何一步失败都以
+/// ok=false 显式上抛；Ask 策略检出冲突返回 [`ApplyCheck::Conflict`]。
+pub fn apply_system_hosts_checked(
+    rendered_block: &str,
+    flush_dns: bool,
+    policy: ConflictPolicy,
+) -> ApplyCheck {
+    match apply_inner_checked(rendered_block, flush_dns, policy) {
+        Ok(flow) => match flow {
+            ApplyFlow::Done(r) => ApplyCheck::Applied(r),
+            ApplyFlow::Conflict {
+                disk_block,
+                expected_block,
+            } => ApplyCheck::Conflict {
+                disk_block,
+                expected_block,
+            },
+        },
+        Err(e) => ApplyCheck::Applied(ApplyReport::fail(format!("{e:#}"))),
+    }
+}
+
+/// 兼容包装（Overwrite 策略）：既有测试与退出路径沿用；Overwrite 不产生
+/// Conflict（由构造保证）
+pub fn apply_system_hosts(rendered_block: &str, flush_dns: bool) -> ApplyReport {
+    match apply_system_hosts_checked(rendered_block, flush_dns, ConflictPolicy::Overwrite) {
+        ApplyCheck::Applied(r) => r,
+        ApplyCheck::Conflict { .. } => {
+            unreachable!("Overwrite 策略不产生 Conflict")
+        }
+    }
+}
+
+enum ApplyFlow {
+    Done(ApplyReport),
+    Conflict {
+        disk_block: Option<String>,
+        expected_block: Option<String>,
+    },
+}
+
+fn apply_inner_checked(
+    rendered_block: &str,
+    flush_dns: bool,
+    policy: ConflictPolicy,
+) -> Result<ApplyFlow> {
     let hosts_path = store::hosts_path();
 
     // 1. 读系统 hosts。严格 UTF-8 解码——失败则显式报错（备份照做、不回写损坏，
@@ -60,7 +175,33 @@ fn apply_inner(rendered_block: &str, flush_dns: bool) -> Result<ApplyReport> {
         )
     })?;
 
-    // 2. 渲染 + 合并（纯函数）；顺带统计合并后全文可疑行数（提示性）
+    // 2. 冲突检测（读盘成功后、备份与写盘前；r5b-plan §2.2）。比较对象 =
+    //    上次成功写入的区块快照（两侧同 extract_managed_block 提取后比较）；
+    //    expected=None（真首跑）不判冲突——唯一的盲写窗口，留痕为已接受残余风险
+    let disk_block = hosts::extract_managed_block(&original);
+    let expected = load_snapshot();
+    let mut external_overwritten = false;
+    if expected.is_some() && disk_block != expected {
+        match policy {
+            ConflictPolicy::Ask => {
+                info!(
+                    "检出系统 hosts 区块外部修改，Ask 策略跳过写盘（待 GUI 模态处理）"
+                );
+                return Ok(ApplyFlow::Conflict {
+                    disk_block,
+                    expected_block: expected,
+                });
+            }
+            ConflictPolicy::Overwrite => {
+                warn!(
+                    "检出系统 hosts 区块外部修改，Overwrite 策略照常覆写（原内容进本次备份）"
+                );
+                external_overwritten = true;
+            }
+        }
+    }
+
+    // 3. 渲染 + 合并（纯函数）；顺带统计合并后全文可疑行数（提示性）
     let merged = hosts::merge_hosts(&original, rendered_block);
     let invalid_lines = hosts::count_suspicious_lines(&merged.content);
     if invalid_lines > 0 {
@@ -70,7 +211,7 @@ fn apply_inner(rendered_block: &str, flush_dns: bool) -> Result<ApplyReport> {
         );
     }
 
-    // 3. 备份（写盘前必做；备份失败必须阻断写 hosts）：滚动 hosts.bak；首次额外固定 hosts.bak-first
+    // 4. 备份（写盘前必做；备份失败必须阻断写 hosts）：滚动 hosts.bak；首次额外固定 hosts.bak-first
     let backup_dir = store::config_dir();
     fs::create_dir_all(&backup_dir)
         .with_context(|| format!("创建备份目录失败: {}", backup_dir.display()))?;
@@ -86,7 +227,7 @@ fn apply_inner(rendered_block: &str, flush_dns: bool) -> Result<ApplyReport> {
         let _ = fs::write(&bak_first, &raw);
     }
 
-    // 4. 原子写：hosts 同目录临时文件（同卷）→ fs::rename 直接替换目标
+    // 5. 原子写：hosts 同目录临时文件（同卷）→ fs::rename 直接替换目标
     //    （Windows 语义 = MoveFileExW REPLACE_EXISTING，无「系统短暂无 hosts」窗口）。
     //    文件名带随机后缀防并发残留误用；失败清理 tmp。
     let tmp: PathBuf = hosts_path.with_extension(format!(
@@ -101,25 +242,32 @@ fn apply_inner(rendered_block: &str, flush_dns: bool) -> Result<ApplyReport> {
             .with_context(|| format!("rename 到系统 hosts 失败: {}", hosts_path.display()));
     }
 
-    // 5. flushdns：失败记录日志不阻断（hosts-merge.md §5.5）
+    // 6. flushdns：失败记录日志不阻断（hosts-merge.md §5.5）
     if flush_dns {
         flush_dns_now();
     }
 
+    // 7. 快照更新（仅实际写盘成功后；Conflict 跳写不动快照，r5b-plan §2.2）
+    save_snapshot(
+        &hosts::extract_managed_block(&merged.content).unwrap_or_default(),
+    );
+
     info!(
-        "apply 完成：{} 字节，legacy_stripped={}，invalid_lines={}",
+        "apply 完成：{} 字节，legacy_stripped={}，invalid_lines={}，external_overwritten={}",
         merged.content.len(),
         merged.legacy_stripped,
-        invalid_lines
+        invalid_lines,
+        external_overwritten
     );
-    Ok(ApplyReport {
+    Ok(ApplyFlow::Done(ApplyReport {
         ok: true,
         bytes_written: merged.content.len() as u64,
         backup_path: Some(bak.display().to_string()),
         legacy_stripped: merged.legacy_stripped,
         invalid_lines,
         error: None,
-    })
+        external_overwritten,
+    }))
 }
 
 /// 执行 `ipconfig /flushdns`（CREATE_NO_WINDOW 静默执行）；失败只记日志
@@ -298,5 +446,63 @@ mod tests {
         // 5. 无效命令名 → cmd 报错非零退出（error 路径不 panic）
         let err = run_post_apply_cmd("definitely-not-a-real-command-xyz").await;
         assert!(err.is_some());
+    }
+
+    // -- 冲突检测（r5b-plan §2.5：快照文件回路与读失败边界）-------------------
+
+    fn snapshot_file() -> std::path::PathBuf {
+        store::config_dir().join("hosts.last")
+    }
+
+    #[tokio::test]
+    async fn t_snapshot_roundtrip() {
+        let _g = testutil::io_lock();
+        // 首跑（write_hosts 已清快照）→ 正常写 + 快照文件建立
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        assert!(!snapshot_file().exists(), "基线无快照");
+        let block = hosts::render_block(&[]);
+        let r = apply_system_hosts_checked(&block, false, ConflictPolicy::Ask);
+        let ApplyCheck::Applied(report) = &r else {
+            panic!("无快照首跑不得判冲突");
+        };
+        assert!(report.ok);
+        assert!(!report.external_overwritten);
+        assert!(snapshot_file().exists(), "写盘成功后建立快照");
+        // 同内容再 apply（Ask）→ 无冲突、幂等（gate 内读快照的顺序回归）
+        let r2 = apply_system_hosts_checked(&block, false, ConflictPolicy::Ask);
+        let ApplyCheck::Applied(report2) = &r2 else {
+            panic!("同内容再 apply 不得判冲突");
+        };
+        assert!(report2.ok && !report2.external_overwritten);
+        // 快照内容 = 提取后的区块文本（非全文）
+        let disk = std::fs::read_to_string(testutil::hosts_file()).unwrap();
+        let snap = std::fs::read_to_string(snapshot_file()).unwrap();
+        assert_eq!(
+            snap,
+            hosts::extract_managed_block(&disk).unwrap(),
+            "快照应为区块文本而非全文"
+        );
+    }
+
+    #[tokio::test]
+    async fn t_conflict_read_failure() {
+        let _g = testutil::io_lock();
+        // 快照存在 + 磁盘读失败 → ok=false、快照不动、不产生 Conflict
+        //（沿用既有失败路径；r5b-plan §2.5）
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let block = hosts::render_block(&[]);
+        let r = apply_system_hosts_checked(&block, false, ConflictPolicy::Ask);
+        assert!(matches!(r, ApplyCheck::Applied(ref rep) if rep.ok), "先正常写建快照");
+        std::fs::remove_file(testutil::hosts_file()).unwrap();
+        let r2 = apply_system_hosts_checked(&block, false, ConflictPolicy::Ask);
+        let ApplyCheck::Applied(report) = &r2 else {
+            panic!("读失败走失败路径，不产生 Conflict");
+        };
+        assert!(!report.ok);
+        assert!(report.error.as_deref().unwrap().contains("读取系统 hosts 失败"));
+        // 快照未被失败路径改动
+        assert!(snapshot_file().exists());
+        // 还原 hosts，避免污染并行测试
+        testutil::write_hosts("127.0.0.1 localhost\n");
     }
 }

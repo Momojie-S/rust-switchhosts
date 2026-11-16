@@ -47,6 +47,13 @@
 > idempotentHint 改 false）；`list_entries` 移除 `include_deleted`；
 > `update_remote_settings` 扩展为 `update_entry`（部分更新：title 通吃两种 kind，
 > url/interval 仅 remote）；软删守卫段落随之移除（不存在已删状态）。
+> 2026-11-16（R5b，r5b-plan §2.3）：**区块外部修改冲突语义**——MCP 全部写工具与
+> `apply_hosts` 恒 Overwrite：检出系统 hosts 托管区块被外部修改（≠ 上次写入快照）
+> 时照常覆写（备份先行，原内容进 hosts.bak），成功响应加
+> `external_block_overwritten: true` 字段显式回告（GUI 侧为 Ask：跳写 + 模态三选，
+> 见 hosts-merge.md §5.3）。`refresh_remote` 的 apply 段失败不再被吞：缓存已更新
+> 但未应用的条目移入 `failed`（error 前缀「缓存已更新但未应用」），isError=true
+> 语义不变。`resolve_hostnames` 实现移至共享模块 `resolve.rs`（契约零改动）。
 > **Breaking change 提示**：工具更名与参数移除对持有旧 tools/list 缓存的调用方
 > 不兼容（旧名 `update_remote_settings` / 已移除参数 → -32602）——调用方须重新
 > `tools/list` 刷新。
@@ -55,7 +62,7 @@
 
 ## 3. 工具清单（tools/list 的 inputSchema 按此表生成）
 
-所有写操作（标注 ✍）成功后自动触发 apply（render + merge + 备份 + 原子写 + flushdns，见 hosts-merge.md §5）；apply 失败 → `isError=true` 并在 text 中带 `ApplyReport.error`。
+所有写操作（标注 ✍）成功后自动触发 apply（render + merge + 冲突检测 + 备份 + 原子写 + flushdns，见 hosts-merge.md §5）；apply 失败 → `isError=true` 并在 text 中带 `ApplyReport.error`。MCP 路径冲突恒 Overwrite，覆写成功的响应带 `external_block_overwritten: true`（§2 变更注记，2026-11-16）。
 
 ### 3.0 官方规范对齐（2026-11-14 修订）
 
@@ -152,3 +159,4 @@ curl -s http://127.0.0.1:17877/mcp -H 'Content-Type: application/json' -d '{"jso
 | t_notification_202 | notifications → 202 空 body |
 | t_parse_error | 非 JSON → -32700；非对象/缺 method → -32600；未知方法 → -32601；ping |
 | t_get_405_delete_405 | GET/DELETE /mcp → 405 |
+| t_conflict_mcp_overwrite | 区块外部修改冲突：apply_hosts/set_entry_enabled 照常生效 + `external_block_overwritten: true`、外部注入行被覆写、不置 pending_conflict（r5b-plan §2.5） |

@@ -70,14 +70,18 @@
 
 ## 5. 写盘流程（`apply.rs`，唯一允许写系统 hosts 的路径）
 
-1. 读系统 hosts（`C:\Windows\System32\drivers\etc\hosts`）
-2. `render_block` + `merge_hosts`
-3. **备份**（写盘前必做）：
+1. 读系统 hosts（`C:\Windows\System32\drivers\etc\hosts`），严格 UTF-8 解码
+2. **冲突检测**（r5b-plan §2.2/§5.3，2026-11-16 R5b 新增）：磁盘自有区块 ≠ 上次
+   成功写入的区块快照 = 外部修改，按策略 Ask/Overwrite 分道（见 §5.3）
+3. `render_block` + `merge_hosts`
+4. **备份**（写盘前必做）：
    - 滚动备份 `%APPDATA%\rust-switchhosts\hosts.bak`（每次写前覆盖）
    - 首次写额外固定 `%APPDATA%\rust-switchhosts\hosts.bak-first`（存在则不再覆盖）
-4. **原子写**：临时文件写在 hosts **同目录**（`drivers\etc\` 下——同卷才能 rename），文件名带随机后缀（`hosts.rust-switchhosts-<uuid>.tmp`，防并发残留误用）→ `fs::rename` **直接替换**目标（Windows 语义为 MoveFileExW REPLACE_EXISTING，不存在「系统短暂无 hosts」窗口）。**进程内并发**由调用方（state 层）的写管线锁串行化——单实例 mutex 只防跨进程，进程内的 apply/persist 并发必须由 `App` 持有的互斥锁保证（2026-11-14 评审修正：原「单实例保证无并发写」论证不覆盖进程内）。
-5. **flushdns**：`ipconfig /flushdns`（仅当 `settings.flush_dns_after_apply`；以 CREATE_NO_WINDOW 后台执行，避免 GUI 进程闪控制台窗口；失败记录日志不阻断）
-6. 返回 `ApplyReport { ok, bytes_written, backup_path, legacy_stripped, invalid_lines, error }`；**失败必须显式上抛**（UI 状态栏 + MCP isError），禁止静默
+5. **原子写**：临时文件写在 hosts **同目录**（`drivers\etc\` 下——同卷才能 rename），文件名带随机后缀（`hosts.rust-switchhosts-<uuid>.tmp`，防并发残留误用）→ `fs::rename` **直接替换**目标（Windows 语义为 MoveFileExW REPLACE_EXISTING，不存在「系统短暂无 hosts」窗口）。**进程内并发**由调用方（state 层）的写管线锁串行化——单实例 mutex 只防跨进程，进程内的 apply/persist 并发必须由 `App` 持有的互斥锁保证（2026-11-14 评审修正：原「单实例保证无并发写」论证不覆盖进程内）。
+6. **flushdns**：`ipconfig /flushdns`（仅当 `settings.flush_dns_after_apply`；以 CREATE_NO_WINDOW 后台执行，避免 GUI 进程闪控制台窗口；失败记录日志不阻断）
+7. **快照更新**：仅实际写盘成功后，把本次落盘内容的自有区块提取文本原子写入
+   `hosts.last`；冲突跳写与一切失败路径不动快照
+8. 返回 `ApplyReport { ok, bytes_written, backup_path, legacy_stripped, invalid_lines, error, external_overwritten }`；**失败必须显式上抛**（UI 状态栏 + MCP isError），禁止静默
 
 ### 5.1 可疑行统计 `invalid_lines`（feature-pack-v0.2.md §2.8）
 
@@ -91,7 +95,6 @@
 编码：读入严格按 UTF-8 解码——**解码失败时 apply 显式失败**（备份照做、hosts 不写、错误上抛），不做 lossy 兜底回写（lossy 会把非 UTF-8 字节永久替换为 U+FFFD，违反区块外逐字节保留）。hosts 文件实际以 ASCII 为主；写出 UTF-8 无 BOM。
 
 ### 5.2 跨条目重复主机名警告（r5b-plan §1，纯提示）
-
 - **定义**：同一主机名（lowercase 精确匹配，不去尾点）出现在 ≥2 个**启用**条目；
   hosts 对同名先到先得，条目序在前者实际生效——告警只揭示「谁压谁」，不改行为、
   不阻断写盘、不清理内容（与 §5.1 可疑行同构，宽容解析原则不变）
@@ -106,6 +109,40 @@
   list_entries/get_entry_content 自查）
 - 实现：`hosts.rs::find_duplicate_hostnames` 纯函数（单测 t_dup_*）；行解析走
   §5.1 同源的 `parse_host_line` 单点（与可疑行统计判据一致，防漂移）
+
+### 5.3 区块外部修改冲突检测（r5b-plan §2，2026-11-16 R5b 新增）
+
+- **真冲突定义**：磁盘上自有标记区块（`extract_managed_block` 提取，含标记行、
+  换行归一为 `\n`）≠ 上次成功写入的区块快照。区块外变化不算（§3.5 天然保真）；
+  `Some ≠ None` 判冲突（标记整块被删也是外部修改——否则 merge 会静默文末追加）。
+  单实例 mutex 保证跨进程无本工具第二写者，故区块内任何与快照不符的差异都判
+  为外部修改（逐字节比较，无 diff 库）
+- **快照**：`%APPDATA%\rust-switchhosts\hosts.last`（落盘持久，tmp+rename 原子写）。
+  读、写与写盘全在 io_gate 内收口于 apply 层——并发 apply 不会读到交叉态；
+  快照缺失/损坏 → 本会话检测降级（日志留痕），写盘成功后重建。**真首跑（无快照
+  文件）是唯一的盲写窗口**——已接受残余风险（无历史可比）；落盘持久化使「改
+  hosts 后重启/自启后的首次 apply」照常检出冲突，不再有跨会话盲写
+- **双端策略**：
+
+  | 路径 | 策略 | 冲突时 |
+  |---|---|---|
+  | GUI 全部 apply（apply_now 默认） | Ask | 跳写 + `pending_conflict` 置位 + ok=false 显式反馈 → UI 模态三选（覆盖重写/导入为条目/暂不处理） |
+  | MCP 全部写工具与 apply_hosts | Overwrite | 照常覆写（备份先行），响应 `external_block_overwritten: true` 显式回告 |
+  | 托盘「退出」最终 flush | Ask（跳写） | persist 先行不丢数据；hosts 保持外部版，下次启动首启自动 apply 再检测浮出模态 |
+
+- **冲突期操作语义 = 沿用各操作既有 apply 失败语义**（不新造回滚）：开关回滚
+  （UE 审计 #23）；local 编辑内容保留内存+config 不回滚（回滚会与草稿永久分叉）；
+  delete/add/update/import 变更保留 + 显式报错（冲突期删除的条目，其映射在
+  hosts 外部版保留到冲突解决——模态常驻可见的已知发散态，非无提示发散）；
+  remote 刷新 apply 段失败显式回传（手动刷新区分「已更新/未应用」、MCP 移入
+  failed 列表）。**实际写盘成功 → 统一清 pending_conflict 与 dismissed**（单一
+  收敛点，防模态按钮清早了被并发 Ask apply 重新置位）
+- **「暂不处理」**：dismissed 标志——写盘继续跳过、模态不自动弹，状态栏
+  「hosts 待处理 ⚠」常驻 +「处理冲突」钮重开；重启即清（下会话检测重跑重新浮出）
+- 实现：`apply.rs::apply_system_hosts_checked(block, flush, policy) -> ApplyCheck`；
+  `apply_system_hosts` 保留为 Overwrite 兼容包装。单测 t_extract_block /
+  t_snapshot_roundtrip / t_conflict_* / t_dup_conflict_skip_recomputes（state.rs +
+  apply.rs + mcp.rs::t_conflict_mcp_overwrite）
 
 ## 6. 单元测试清单（hosts.rs，必须全绿）
 
@@ -147,3 +184,20 @@
 | t_dup_scale_smoke | 5000 行 ×2 条目规模冒烟（防 O(n²)） |
 
 另（state.rs）：t_dup_state_lifecycle（apply 后告警有值/关一方后消失）。
+
+**2026-11-16 R5b 补充用例**（冲突检测，hosts.rs/apply.rs/state.rs/mcp.rs）：
+
+| 测试 | 场景 |
+|---|---|
+| t_extract_block | 成对提取含标记全文；换行归一；无标记/空文件 → None；单 START → 至 EOF |
+| t_snapshot_roundtrip | 首跑建快照文件；同内容再 apply（Ask）无冲突幂等；快照=区块文本 |
+| t_conflict_read_failure | 磁盘读失败且快照存在 → 走失败路径不产生 Conflict、快照不动 |
+| t_conflict_ask_skips_write | 区块内手改 → Ask 跳写、置位、磁盘保持手改版、flip 回滚不回归 |
+| t_conflict_overwrite_writes | 同场景 Overwrite 覆写成功、备份含手改版、pending 清除、快照更新 |
+| t_conflict_outside_free | 只改区块外 → 不判冲突、外部改动逐字保留 |
+| t_conflict_markers_deleted | 标记整块被删（None vs Some）→ 判冲突 |
+| t_conflict_dismiss_then_clear_on_success | dismissed 不被冲突路径清掉；覆盖成功一并清除 |
+| t_conflict_import_resolves | 导入分支：新条目剥标记、on=true、区块重写、pending 清除 |
+| t_conflict_quit_ask_skips_write | 退出 flush 冲突跳写、config 已 persist、hosts 保持外部版 |
+| t_dup_conflict_skip_recomputes | 冲突跳写期间 dup_warnings 仍随条目更新 |
+| t_conflict_mcp_overwrite（mcp.rs） | apply_hosts/set_entry_enabled 冲突照常生效 + external_block_overwritten、不置 pending |
