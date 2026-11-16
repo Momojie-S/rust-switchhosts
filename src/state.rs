@@ -171,6 +171,10 @@ pub struct AppState {
     pub mcp_status: McpStatus,
     /// 全局热键注册失败原因（Some = 注册失败，UI 状态栏显示；成功注册/停用清空）
     pub hotkey_error: Option<String>,
+    /// 跨条目重复主机名告警（r5b-plan §1.3）：apply_now 渲染前随同一份条目快照
+    /// 重算——描述本次 apply 投影的条目状态（非 hosts 实况，落后草稿 ≤800ms 防抖
+    /// + apply 耗时），冲突跳写期间也随条目更新。运行时字段，不入盘
+    pub dup_warnings: hosts::DuplicateReport,
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +228,7 @@ impl App {
                 error: None,
             },
             hotkey_error: None,
+            dup_warnings: hosts::DuplicateReport::default(),
         };
         Self {
             state: Arc::new(RwLock::new(state)),
@@ -246,11 +251,10 @@ impl App {
 
     // -- 渲染 ---------------------------------------------------------------
 
-    /// 渲染当前 on=true 条目为自有区块文本（hosts-merge.md §2）
-    pub fn rendered_block(&self) -> String {
-        let st = self.read_state();
-        let entries: Vec<hosts::RenderEntry<'_>> = st
-            .entries
+    /// 渲染 + 判重（r5b-plan §1.3 同源要求）：同一份条目快照产出区块文本与
+    /// 跨条目重名报告，避免「告警描述的内容」与「落盘内容」不一致
+    fn render_and_scan(entries: &[Entry]) -> (String, hosts::DuplicateReport) {
+        let on: Vec<hosts::RenderEntry<'_>> = entries
             .iter()
             .filter(|e| e.on)
             .map(|e| hosts::RenderEntry {
@@ -264,7 +268,25 @@ impl App {
                 content: &e.content,
             })
             .collect();
-        hosts::render_block(&entries)
+        let dup: Vec<hosts::DupEntry<'_>> = entries
+            .iter()
+            .filter(|e| e.on)
+            .map(|e| hosts::DupEntry {
+                id: &e.id,
+                title: &e.title,
+                content: &e.content,
+            })
+            .collect();
+        (
+            hosts::render_block(&on),
+            hosts::find_duplicate_hostnames(&dup),
+        )
+    }
+
+    /// 渲染当前 on=true 条目为自有区块文本（hosts-merge.md §2）
+    pub fn rendered_block(&self) -> String {
+        let st = self.read_state();
+        Self::render_and_scan(&st.entries).0
     }
 
     // -- 持久化 -------------------------------------------------------------
@@ -337,7 +359,13 @@ impl App {
     /// 渲染 + 合并 + 备份 + 原子写系统 hosts（+flushdns，视 settings）。
     /// 经 io_gate 与 persist 串行化。失败显式反馈（AGENTS.md §4.4）。
     pub async fn apply_now(&self) -> apply::ApplyReport {
-        let block = self.rendered_block();
+        // 渲染与判重同源（同一份条目快照）；告警在 spawn_blocking 前同步落 state，
+        // 冲突跳写期间也随条目更新（它描述条目投影而非写盘结果，r5b-plan §1.3）
+        let (block, dup) = {
+            let st = self.read_state();
+            Self::render_and_scan(&st.entries)
+        };
+        self.write_state().dup_warnings = dup;
         let flush = self.read_state().settings.flush_dns_after_apply;
         let gate = self.io_gate.clone();
         let report = self
@@ -997,6 +1025,30 @@ mod tests {
         let before = got.clone();
         app.update_settings(before).await.unwrap();
         assert_eq!(app.read_state().settings.theme, ThemePref::System);
+    }
+
+    #[tokio::test]
+    async fn t_dup_state_lifecycle() {
+        // apply_now 后 dup_warnings 有值；关掉一方条目再 apply → 组消失（r5b-plan §1.5）
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![
+            local("a", "one", true, "1.1.1.1 clash.host"),
+            local("b", "two", true, "2.2.2.2 clash.host"),
+        ]);
+        assert!(app.read_state().dup_warnings.groups.is_empty(), "初始空报告");
+        app.apply_now().await;
+        {
+            let st = app.read_state();
+            let groups = &st.dup_warnings.groups;
+            assert_eq!(groups.len(), 1, "apply 后告警随投影更新");
+            assert_eq!(groups[0].hostname, "clash.host");
+            assert_eq!(groups[0].participants.len(), 2);
+            assert_eq!(groups[0].participants[0].entry_id, "a", "参与者按条目序");
+        }
+        // 关掉一方 → 下一轮 apply 告警消失
+        app.flip_entry("b").await.unwrap();
+        assert!(app.read_state().dup_warnings.groups.is_empty(), "flip 后立即重算");
     }
 
     #[test]

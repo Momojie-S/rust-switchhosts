@@ -305,6 +305,65 @@ fn fmt_ms(ms: i64) -> String {
         .unwrap_or_else(|| "从未".to_string())
 }
 
+/// 重名段 hover 明细（r5b-plan §1.4）：首个参与者 = 条目序在前 = 实际生效者
+fn dup_tooltip(report: &crate::hosts::DuplicateReport) -> String {
+    let mut tip = String::new();
+    for g in &report.groups {
+        let Some(p0) = g.participants.first() else {
+            continue;
+        };
+        let mut line = format!("{} — 生效:「{}」({})", g.hostname, p0.title, p0.ip);
+        for p in &g.participants[1..] {
+            line.push_str(&format!("；被压:「{}」({})", p.title, p.ip));
+        }
+        tip.push_str(&line);
+        tip.push('\n');
+    }
+    if report.truncated > 0 {
+        tip.push_str(&format!("…另有 {} 组未列出", report.truncated));
+    }
+    tip.trim_end().to_string()
+}
+
+/// 编辑区标题行下的跨条目重名内联文案（r5b-plan §1.4；条目级 >3 组只列前 3，
+/// 完整明细走状态栏 hover）。None = 本条目不参与任何重复组
+fn dup_warning_line(report: &crate::hosts::DuplicateReport, entry_id: &str) -> Option<String> {
+    let mut mine: Vec<&crate::hosts::DuplicateGroup> = report
+        .groups
+        .iter()
+        .filter(|g| g.participants.iter().any(|p| p.entry_id == entry_id))
+        .collect();
+    if mine.is_empty() {
+        return None;
+    }
+    const MAX_SHOW: usize = 3;
+    let total = mine.len();
+    mine.truncate(MAX_SHOW);
+    let mut parts: Vec<String> = Vec::new();
+    for g in mine {
+        let p0 = &g.participants[0];
+        if p0.entry_id == entry_id {
+            let others: Vec<String> = g.participants[1..]
+                .iter()
+                .map(|p| format!("「{}」", p.title))
+                .collect();
+            parts.push(format!(
+                "{}（本条目生效，压制 {}）",
+                g.hostname,
+                others.join("、")
+            ));
+        } else {
+            parts.push(format!("{}（被「{}」压制）", g.hostname, p0.title));
+        }
+    }
+    let mut s = format!("跨条目重名：{}", parts.join("、"));
+    if total > MAX_SHOW {
+        s.push_str(&format!("…等 {total} 组"));
+    }
+    s.push_str("——列表顺序在前者生效");
+    Some(s)
+}
+
 /// 导入文件读取的跨任务通道（rfd/读文件在 spawn_blocking，解析在 UI 线程持锁做，
 /// 需要 existing_ids）
 static IMPORT_PENDING: StdMutex<Option<(String, String)>> = StdMutex::new(None);
@@ -1545,6 +1604,10 @@ impl UiApp {
             ui.weak(format!("{lines} 行 · {bytes} B"));
         });
         ui.separator();
+        // 跨条目重名内联警示（r5b-plan §1.4，内容区顶部）
+        if let Some(w) = dup_warning_line(&self.app.read_state().dup_warnings, &entry.id) {
+            ui.colored_label(p.warning, format!("⚠ {w}"));
+        }
 
         let mut changed_this_frame = false;
         // 无独立 footer：ScrollArea 占满标题行下全部剩余（滚动到底 = 内容底）
@@ -1690,6 +1753,10 @@ impl UiApp {
                     .size(12.0)
                     .color(p.text_muted),
             );
+        }
+        // 跨条目重名内联警示（r5b-plan §1.4，内容区顶部，与 local 编辑器同位）
+        if let Some(w) = dup_warning_line(&self.app.read_state().dup_warnings, &entry.id) {
+            ui.colored_label(p.warning, format!("⚠ {w}"));
         }
 
         // 无独立 footer：ScrollArea 占满标题行下全部剩余（滚动到底 = 内容底）
@@ -1914,6 +1981,14 @@ impl UiApp {
                     None => {
                         ui.colored_label(p.text_muted, "尚未应用过");
                     }
+                }
+                // 跨条目重名段（r5b-plan §1.4）：描述条目投影，独立于 apply 成败；
+                // 与「可疑行」同款交互（>0 才出现、悬停解释）
+                let dup_n = st.dup_warnings.groups.len() + st.dup_warnings.truncated;
+                if dup_n > 0 {
+                    let tip = dup_tooltip(&st.dup_warnings);
+                    ui.colored_label(p.warning, format!("· 重名:{dup_n}"))
+                        .on_hover_text(tip);
                 }
                 ui.separator();
                 match (&st.mcp_status.error, st.mcp_status.running) {

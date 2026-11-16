@@ -125,42 +125,136 @@ fn sanitize_block_lines(text: &str) -> Vec<String> {
 ///
 /// 幂等：对已合并文件按相同条目再次合并，输出不变（t_idempotent 验证）。
 /// 可疑行统计（feature-pack-v0.2.md §2.8）：不符合 `<IP> + 1..n 个主机名`
-/// 格式的非注释非空行数。统计对象 = 调用方给定全文（apply 侧传合并后落盘
+/// 格式的**非注释非空**行数。统计对象 = 调用方给定全文（apply 侧传合并后落盘
 /// 全文）。纯提示性计数，不改行为、不阻断（宽容解析原则不变）。
+/// 空行/注释行不是「可疑」（它们本就不参与映射），在计数处预过滤——
+/// parse_host_line 对它们的 None 与「解析失败的病行」共用，语义区分留在消费侧。
 pub fn count_suspicious_lines(content: &str) -> usize {
     content
         .lines()
-        .filter(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                return false;
-            }
-            // 行尾 # 注释容忍：`1.2.3.4 host # 说明` 是合法 hosts 行
-            let body = line.split('#').next().unwrap_or("").trim();
-            if body.is_empty() {
-                return false;
-            }
-            !is_valid_hosts_entry(body)
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#') && parse_host_line(l).is_none()
         })
         .count()
 }
 
-/// `IP 主机名...` 格式校验：IP 用 std 解析（v4/v6），主机名 ASCII [A-Za-z0-9._-]
-fn is_valid_hosts_entry(body: &str) -> bool {
-    let mut parts = body.split_whitespace();
-    let Some(ip) = parts.next() else {
-        return false;
-    };
-    if ip.parse::<std::net::Ipv4Addr>().is_err() && ip.parse::<std::net::Ipv6Addr>().is_err() {
-        return false;
+/// 行解析单点（r5b-plan §0.1）：剥行尾 `#` 注释 → 空白切分 → 首词须合法 IP
+/// （v4/v6，std 解析）→ 其余词须全为合法主机名（ASCII [A-Za-z0-9._-]）。
+/// 注释行 / 空行 / 非法行 → None。
+/// `count_suspicious_lines` / `find_duplicate_hostnames` / `parse_mappings`
+/// 三处全走它，判据不漂移；主机名按原文返回（大小写归一是消费方的职责）。
+pub fn parse_host_line(line: &str) -> Option<(std::net::IpAddr, Vec<String>)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
     }
-    let hosts: Vec<&str> = parts.collect();
-    !hosts.is_empty()
-        && hosts.iter().all(|h| {
-            !h.is_empty()
-                && h.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+    // 行尾 # 注释容忍：`1.2.3.4 host # 说明` 是合法 hosts 行
+    let body = trimmed.split('#').next().unwrap_or("").trim();
+    if body.is_empty() {
+        return None;
+    }
+    let mut parts = body.split_whitespace();
+    let ip: std::net::IpAddr = parts.next()?.parse().ok()?;
+    let mut hosts = Vec::new();
+    for h in parts {
+        if !h.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        {
+            return None;
+        }
+        hosts.push(h.to_string());
+    }
+    if hosts.is_empty() {
+        return None;
+    }
+    Some((ip, hosts))
+}
+
+// ---------------------------------------------------------------------------
+// 跨条目重复主机名检测（r5b-plan §1：纯提示，与可疑行统计同构——不改行为、
+// 不阻断、不清理内容；hosts 对同名先到先得，告警只揭示「谁压谁」）
+// ---------------------------------------------------------------------------
+
+/// 判重输入投影（启用条目；调用方过滤 on=true——不进区块就不参与解析）
+pub struct DupEntry<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub content: &'a str,
+}
+
+/// 判重报告（Default = 无重复；上限 50 组防病态远端订阅刷屏）
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DuplicateReport {
+    /// 按主机名字典序（key 已 lowercase）排序
+    pub groups: Vec<DuplicateGroup>,
+    /// 超出上限未列出的组数（UI 显示「+N」）
+    pub truncated: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DuplicateGroup {
+    /// 归一化（小写）形态
+    pub hostname: String,
+    /// 参与条目，**按条目列表顺序**——顺序即写入区块顺序，首个为实际生效者
+    pub participants: Vec<DupParticipant>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DupParticipant {
+    pub entry_id: String,
+    pub title: String,
+    pub ip: String,
+}
+
+/// 跨条目重复主机名检测（r5b-plan §1.2）：
+/// - 只报出现在 ≥2 个启用条目的主机名（条目内重复不报——同源数据自身问题，
+///   语义与跨条目一致、单独告警收益低，留痕）
+/// - 主机名 lowercase 精确匹配，不去尾点（`foo.com.` 与 `foo.com` 在 Windows
+///   hosts 是不同名字）；同一 IP 重复也算（先到先得仍是谁压谁）
+/// - 每参与者取该条目内该主机名首个映射 IP；无效行跳过（可疑行统计已单独提示）
+pub fn find_duplicate_hostnames(entries: &[DupEntry<'_>]) -> DuplicateReport {
+    const MAX_GROUPS: usize = 50;
+    // hostname(lowercase) -> [(条目序, 首个映射 IP)]；列表天然按条目序增长
+    let mut seen: std::collections::HashMap<String, Vec<(usize, String)>> =
+        std::collections::HashMap::new();
+    for (idx, e) in entries.iter().enumerate() {
+        for line in e.content.lines() {
+            let Some((ip, hosts)) = parse_host_line(line) else {
+                continue;
+            };
+            for h in hosts {
+                let key = h.to_ascii_lowercase();
+                let list = seen.entry(key).or_default();
+                // 同条目内同主机名只记首个映射 IP（条目内重复不参与判重）
+                if !list.iter().any(|(i, _)| *i == idx) {
+                    list.push((idx, ip.to_string()));
+                }
+            }
+        }
+    }
+    let mut dup: Vec<(String, Vec<(usize, String)>)> = seen
+        .into_iter()
+        .filter(|(_, list)| list.len() >= 2)
+        .collect();
+    dup.sort_by(|a, b| a.0.cmp(&b.0));
+    let truncated = dup.len().saturating_sub(MAX_GROUPS);
+    dup.truncate(MAX_GROUPS);
+    let groups = dup
+        .into_iter()
+        .map(|(hostname, list)| DuplicateGroup {
+            hostname,
+            participants: list
+                .into_iter()
+                .map(|(idx, ip)| DupParticipant {
+                    entry_id: entries[idx].id.to_string(),
+                    title: entries[idx].title.to_string(),
+                    ip,
+                })
+                .collect(),
         })
+        .collect();
+    DuplicateReport { groups, truncated }
 }
 
 pub fn merge_hosts(original: &str, rendered_block: &str) -> MergeResult {
@@ -697,5 +791,137 @@ mod tests {
         assert!(r.content.starts_with("prefix\n"));
         assert!(r.content.contains("127.0.0.1 dev.local"));
         assert_eq!(r.content.matches(MANAGED_START).count(), 1);
+    }
+
+    // -- 跨条目重复主机名检测（r5b-plan §1.5）------------------------------
+
+    fn dup<'a>(id: &'a str, title: &'a str, content: &'a str) -> DupEntry<'a> {
+        DupEntry { id, title, content }
+    }
+
+    #[test]
+    fn t_parse_host_line() {
+        // 合法形态：v4/v6、多主机名、tab、行尾注释、首尾空白
+        let (ip, hosts) = parse_host_line("  1.2.3.4\tA.Example.com b # 注释").unwrap();
+        assert_eq!(ip.to_string(), "1.2.3.4");
+        assert_eq!(hosts, vec!["A.Example.com".to_string(), "b".to_string()]);
+        let (ip, hosts) = parse_host_line("::1 localhost").unwrap();
+        assert_eq!(ip.to_string(), "::1");
+        assert_eq!(hosts, vec!["localhost".to_string()]);
+        // 非法形态：注释行/空行/非法 IP/缺主机名/缺 IP/非法字符
+        assert!(parse_host_line("# 全行注释").is_none());
+        assert!(parse_host_line("").is_none());
+        assert!(parse_host_line("   ").is_none());
+        assert!(parse_host_line("300.1.2.3 host").is_none());
+        assert!(parse_host_line("1.2.3.4").is_none());
+        assert!(parse_host_line("1.2.3.4 # 只有注释").is_none());
+        assert!(parse_host_line("localhost only").is_none());
+        assert!(parse_host_line("1.2.3.4 bad!host x.y").is_none());
+    }
+
+    #[test]
+    fn t_dup_none() {
+        let r = find_duplicate_hostnames(&[
+            dup("a", "A", "127.0.0.1 a.local\n1.2.3.4 b.local"),
+            dup("b", "B", "127.0.0.1 c.local"),
+        ]);
+        assert_eq!(r, DuplicateReport::default());
+        // 空输入
+        assert_eq!(find_duplicate_hostnames(&[]), DuplicateReport::default());
+    }
+
+    #[test]
+    fn t_dup_two_entries() {
+        // 两启用条目同名不同 IP → 1 组，参与者按条目序，首个即生效者
+        let r = find_duplicate_hostnames(&[
+            dup("a", "first", "5.5.5.5 same.host"),
+            dup("b", "second", "6.6.6.6 same.host"),
+        ]);
+        assert_eq!(r.groups.len(), 1);
+        assert_eq!(r.truncated, 0);
+        let g = &r.groups[0];
+        assert_eq!(g.hostname, "same.host");
+        assert_eq!(g.participants.len(), 2);
+        assert_eq!(g.participants[0].entry_id, "a");
+        assert_eq!(g.participants[0].ip, "5.5.5.5");
+        assert_eq!(g.participants[1].entry_id, "b");
+        assert_eq!(g.participants[1].ip, "6.6.6.6");
+    }
+
+    #[test]
+    fn t_dup_case_insensitive() {
+        // 大小写判重，hostname 输出小写；主机名按原文返回由本函数归一
+        let r = find_duplicate_hostnames(&[
+            dup("a", "A", "1.1.1.1 Foo.Com"),
+            dup("b", "B", "2.2.2.2 foo.com"),
+        ]);
+        assert_eq!(r.groups.len(), 1);
+        assert_eq!(r.groups[0].hostname, "foo.com");
+    }
+
+    #[test]
+    fn t_dup_comments_and_invalid() {
+        // 注释行/行尾注释保留合法部分；非法 IP 行/非法字符主机名行剔除
+        let r = find_duplicate_hostnames(&[
+            dup("a", "A", "# 3.3.3.3 cmt.host\n1.1.1.1 keep.host # 行尾\n9.9.9.9 bad!host\n300.1.2.3 skip.host"),
+            dup("b", "B", "2.2.2.2 keep.host"),
+        ]);
+        assert_eq!(r.groups.len(), 1);
+        assert_eq!(r.groups[0].hostname, "keep.host");
+        assert_eq!(r.groups[0].participants.len(), 2);
+    }
+
+    #[test]
+    fn t_dup_within_entry_ignored() {
+        // 单条目内同主机名两行 → 不报；跨条目时取首行 IP 为参与者值
+        let only = find_duplicate_hostnames(&[dup("a", "A", "1.1.1.1 x.host\n2.2.2.2 x.host")]);
+        assert_eq!(only, DuplicateReport::default());
+        let r = find_duplicate_hostnames(&[
+            dup("a", "A", "1.1.1.1 x.host\n2.2.2.2 x.host"),
+            dup("b", "B", "3.3.3.3 x.host"),
+        ]);
+        assert_eq!(r.groups.len(), 1);
+        assert_eq!(r.groups[0].participants.len(), 2);
+        assert_eq!(r.groups[0].participants[0].ip, "1.1.1.1", "同条目取首个映射 IP");
+        assert_eq!(r.groups[0].participants[1].ip, "3.3.3.3");
+    }
+
+    #[test]
+    fn t_dup_same_ip_still_reported() {
+        let r = find_duplicate_hostnames(&[
+            dup("a", "A", "1.1.1.1 same.ip.host"),
+            dup("b", "B", "1.1.1.1 same.ip.host"),
+        ]);
+        assert_eq!(r.groups.len(), 1, "同 IP 跨条目重复也报（先到先得仍是谁压谁）");
+    }
+
+    #[test]
+    fn t_dup_truncate_cap() {
+        // 60 编号组 + base.host = 61 组 → groups=50、truncated=11；组按 hostname 字典序取前 50
+        let mut a = String::from("1.1.1.1 base.host\n");
+        let mut b = String::from("2.2.2.2 base.host\n");
+        for i in 0..60 {
+            a.push_str(&format!("1.1.1.1 h{i:03}.dup\n"));
+            b.push_str(&format!("2.2.2.2 h{i:03}.dup\n"));
+        }
+        let r = find_duplicate_hostnames(&[dup("a", "A", &a), dup("b", "B", &b)]);
+        assert_eq!(r.groups.len(), 50);
+        assert_eq!(r.truncated, 11);
+        assert_eq!(r.groups[0].hostname, "base.host");
+        assert_eq!(r.groups[1].hostname, "h000.dup");
+    }
+
+    #[test]
+    fn t_dup_scale_smoke() {
+        // 5000 行合成正文 ×2 条目 → 正确聚合、无 panic（规模护栏，防 O(n²) 实现）
+        let mut a = String::new();
+        let mut b = String::new();
+        for i in 0..5000 {
+            a.push_str(&format!("10.0.0.{} scale{i}.host\n", i % 250 + 1));
+            b.push_str(&format!("10.1.0.{} scale{i}.host\n", i % 250 + 1));
+        }
+        let r = find_duplicate_hostnames(&[dup("a", "A", &a), dup("b", "B", &b)]);
+        assert_eq!(r.groups.len(), 50, "5000 组重复截断到上限");
+        assert_eq!(r.truncated, 4950);
     }
 }

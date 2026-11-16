@@ -90,6 +90,23 @@
 
 编码：读入严格按 UTF-8 解码——**解码失败时 apply 显式失败**（备份照做、hosts 不写、错误上抛），不做 lossy 兜底回写（lossy 会把非 UTF-8 字节永久替换为 U+FFFD，违反区块外逐字节保留）。hosts 文件实际以 ASCII 为主；写出 UTF-8 无 BOM。
 
+### 5.2 跨条目重复主机名警告（r5b-plan §1，纯提示）
+
+- **定义**：同一主机名（lowercase 精确匹配，不去尾点）出现在 ≥2 个**启用**条目；
+  hosts 对同名先到先得，条目序在前者实际生效——告警只揭示「谁压谁」，不改行为、
+  不阻断写盘、不清理内容（与 §5.1 可疑行同构，宽容解析原则不变）
+- **边界**：条目内重复行不报（同源数据自身问题，留痕）；无效行跳过（可疑行统计
+  已单独提示）；同一 IP 的重复也报（先到先得仍是谁压谁）；上限 50 组，超出计
+  `truncated`
+- **计算点**：`apply_now` 渲染前与 `render_block` 用同一份条目快照重算，结果存
+  `AppState.dup_warnings`（运行时字段）。告警描述**本次 apply 投影的条目状态**，
+  非 hosts 实况，落后 local 草稿 ≤800ms 防抖 + apply 耗时；不做独立失效机制
+- **透出点**：UI 状态栏「重名:N」段（>0 才出现，悬停明细）+ 编辑区标题行下内联
+  警示（参与条目视角，条目级 >3 组只列前 3）；**不进 MCP 与 /health**（调用方可经
+  list_entries/get_entry_content 自查）
+- 实现：`hosts.rs::find_duplicate_hostnames` 纯函数（单测 t_dup_*）；行解析走
+  §5.1 同源的 `parse_host_line` 单点（与可疑行统计判据一致，防漂移）
+
 ## 6. 单元测试清单（hosts.rs，必须全绿）
 
 | 测试 | 场景 |
@@ -119,3 +136,14 @@
 | t_mixed_eol | 混合换行（含孤立 \r）→ 含 \r\n 即整体 CRLF，区块外内容逐行保真 |
 | t_legacy_no_end_before_managed | legacy START（无 END）在自有区块之前 → 剥到 EOF 追加新区块 |
 | t_count_suspicious_lines | 可疑行统计：合法行（v4/v6/多主机名/tab/行尾 # 注释/注释行/空行）=0；非法 IP/缺主机名/缺 IP/非法字符各计 1；混合计数 |
+| t_parse_host_line | 行解析单点：v4/v6/多主机名/tab/行尾注释/空白容忍合法；注释行/空行/非法 IP/缺主机名/非法字符 → None（可疑行统计与判重共用判据，r5b-plan §0.1） |
+| t_dup_none | 无重复/空输入 → 空报告 |
+| t_dup_two_entries | 两启用条目同名 → 1 组，参与者按条目序、首个为生效者 |
+| t_dup_case_insensitive | 大小写判重、hostname 归一小写 |
+| t_dup_comments_and_invalid | 注释行/行尾注释保留合法部分；非法 IP/非法字符行剔除 |
+| t_dup_within_entry_ignored | 条目内重复不报、参与者取首个映射 IP |
+| t_dup_same_ip_still_reported | 同 IP 跨条目重复也报 |
+| t_dup_truncate_cap | 61 组 → groups=50、truncated=11，按 hostname 字典序取前 50 |
+| t_dup_scale_smoke | 5000 行 ×2 条目规模冒烟（防 O(n²)） |
+
+另（state.rs）：t_dup_state_lifecycle（apply 后告警有值/关一方后消失）。
