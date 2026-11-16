@@ -426,9 +426,10 @@ pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
     let p = palette(ctx.theme());
     // 滑动动画：0 → 1（off → on）
     let t = ctx.animate_value_with_time(resp.id, if *on { 1.0 } else { 0.0 }, 0.12);
-    // hover 档（§8.2）：off 态底色 border_focus → hover_bg 提亮一档，on 态 accent 保持
+    // hover 档（§8.2）：off 态 rest=border_focus，hover 加深一档（两主题同向；
+    // 深色下 hover_bg 比 rest 更暗会互相抵消，不能用 hover_bg），on 态 accent 保持
     let off_bg = if resp.hovered() {
-        p.hover_bg
+        mix_colors(p.border_focus, Color32::BLACK, 0.14)
     } else {
         p.border_focus
     };

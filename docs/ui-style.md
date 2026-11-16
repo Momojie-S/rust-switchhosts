@@ -205,7 +205,11 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
   过滤框（圆角、内嵌搜索图标）；条目行 = `[类型图标][标题]···[拨动开关]`
 - **编辑区**：顶部工具行（类型图标 + 标题 heading；右侧 dirty 提示/保存/刷新）；
   中央内容；底部小字「N 行 · X B」（对齐原生 SwitchHosts 的 9 lines · 212 B）
-- 窗口底部应用状态栏保留（AGENTS §4.4 显式反馈面），视觉压缩为小字
+- 窗口底部应用状态栏保留（AGENTS §4.4 显式反馈面），视觉压缩为小字。
+  **段间 separator 规则（2026-11-16 用户反馈「MCP 和提权之间有未知空隙」定稿）**：
+  separator 跟随其段——段恒有内容（提权 ✓/✗）则前置 separator 无条件画；
+  段可选（热键错误仅失败时出现）则 separator 放进 `if let` 与内容同进退；
+  禁止无条件画一排 separator 再拼内容（热键缺席时两条相邻 separator 夹出空档）
 
 ### 7.2 新控件（theme.rs）
 
@@ -286,7 +290,9 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
   `frame(false)` 按钮零反馈——图标钮 `icon_button` 自绘（hover 底 0.08s 淡入 +
   pressed 下移 1px，Fluent Bare-Minimum Fade 83ms 取整）；全局 `w.active` 档 =
   pressed_bg（不再混用 selected_bg）、`w.open` = hovered（ComboBox 展开态不回退
-  egui 默认灰）；ToggleSwitch off 态 hover 底提亮为 hover_bg
+  egui 默认灰）；ToggleSwitch off 态 hover = rest（border_focus）加深 14% 黑
+  ——两主题同向加深；不能用 hover_bg（深色下它比 rest 更暗，hover 反而消失）
+- **seg_button 高度 28**（=控件行 interact_size），25 会与同段下拉/输入框错位
 - **键盘可达（egui 0.37 Sense::click 含 FOCUSABLE，自绘控件焦点会隐形）**：
   自绘控件 `has_focus()` 画 1.5px accent 圆角描边（`paint_focus_ring`）；resize
   手柄/标题栏拖拽区用 `Sense::CLICK | Sense::DRAG`（不含 FOCUSABLE，防死焦点污染
@@ -387,7 +393,12 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
   且顶部补偿 TextEdit frame `inner_margin.y`；接受横向滚动时行号滚出视野。
   **remote/系统 hosts 只读视图维持逐行 Label 方案（无 TextEdit 无错位面），
   不要套用此方案**
-- 编辑区 footer「N 行 · X B」保留（§7 引入，实机验收 OK）
+- ~~编辑区 footer「N 行 · X B」保留~~ **2026-11-16 撤销（用户反馈「滚动条到不了底」
+  根因）：独立 footer 与 ScrollArea 的高度账目差（-28 hack）永远差几像素——治本 =
+  footer 删除，「N 行 · X B」并入标题行**（RTL：`… [行数·字节][icon][标题][徽章] [↻]`，
+  图标与行数间 `add_space(8)`）；ScrollArea 直接占满标题行以下全部剩余高度；
+  刷新中 Spinner 用 26×26 `allocate_exact_size`+`ui.put` 占位（与 icon_button
+  命中区等尺寸，行高不跳）
 
 ### 8.5 交互定稿
 
@@ -461,7 +472,10 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
   即时生效（沿用 settings patch 语义）；✕/Esc/点外部关闭
 - **Win11 设置页风格（2026-11-15 用户反馈：内容必须做成 Fluent 卡片）**：
   弹窗页底 = window_bg（哑光页底），组卡片 = panel_bg 满宽（8px 圆角 + 1px 描边 +
-  12px 内距），组标题小字在卡片外；每行 = 左标签右控件（RTL 布局贴右缘）；标题下
+  12px 内距），组标题小字在卡片外；**每行 = label 左列（140px 对齐列）+ 控件贴右缘**
+  （2026-11-16 修订：纯 RTL 把标签吸在控件旁、左侧大片空白，非 Win11 设置页样式；
+  实现 = 外层 horizontal + `top_down(Align::LEFT)` 140px 标签列 + 嵌套
+  `right_to_left(Align::Center)` 控件区）；标题下
   固定一行「更改即时保存并生效」小字，行内不再重复「（即时生效）」注解；必要行为
   说明（后置命令/热重启）以 11px 次要色置于行下
 - **Modal 宽度收敛（2026-11-15 实测踩坑，勿回退）**：`egui::Modal` 是 Area——内容
@@ -482,7 +496,7 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
 | 外观 | 界面字号 | 预设下拉 80/100/125/150/175/200%（非预设显示「自定义 N%」） |
 | hosts 写入 | 写入后自动刷新 DNS | 开关 |
 | hosts 写入 | apply 后置命令 | 文本输入（唯一保留的自由输入，命令本义） |
-| MCP server（组标题右侧常驻状态徽章 `:17877 运行中`/已停止/错误（见状态栏）） | 启动 MCP server | 开关（变更热重启） |
+| MCP server（组标题右侧常驻状态徽章 `:17877 运行中`/已停止/错误；徽章三态均带 tooltip，错误态就地显示详情不逼用户去状态栏） | 启动 MCP server | 开关（变更热重启） |
 | MCP server | 端口 | 数字输入（变更热重启） |
 | 系统 | 开机自启 | 开关（schtasks 同步，失败红字提示） |
 | 系统 | 全局热键 Alt+Shift+S | 开关（注册失败 → 状态栏显式） |

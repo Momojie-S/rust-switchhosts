@@ -1037,7 +1037,9 @@ impl UiApp {
 
                 // 底部设置行让位：ScrollArea 限高（4=行前间距 34=设置行高 8=行后间距，
                 // 与下方 add_space(4)+fixed_list_row+add_space(8) 共用同一账目）
-                let scroll_h = (ui.available_height() - 4.0 - 34.0 - 8.0).max(60.0);
+                // 账目：ScrollArea 收尾自带 item_spacing.y=8 + add_space(4) 行前距 = 12，
+                // 加设置行 34（布局审计：原 -4-34-8 漏算收尾尾距，行底贴死面板）
+                let scroll_h = (ui.available_height() - 12.0 - 34.0).max(60.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .max_height(scroll_h)
@@ -1059,7 +1061,7 @@ impl UiApp {
                 if set_resp.clicked() {
                     self.show_settings = true;
                 }
-                ui.add_space(8.0);
+                // 行尾距由行前距对称预留（原 add_space(8) 落在面板外永不渲染）
             });
     }
 
@@ -1126,13 +1128,18 @@ impl UiApp {
                     EntryKind::Local => icon::PAGE,
                 };
                 ui.label(icon_label(glyph, "", 13.0).color(p.text_secondary));
-                ui.label(
-                    egui::RichText::new(&entry.title)
-                        .size(14.0)
-                        .color(p.text_primary),
+                // 标题截断（horizontal 非 wrap 默认 Extend：长标题把动作区推出
+                // 行矩形，开关/编辑/删除被裁不可点——2026-11-16 布局审计 #1）
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&entry.title)
+                            .size(14.0)
+                            .color(p.text_primary),
+                    )
+                    .truncate(),
                 );
-                // 右侧动作区：✏ 🗑 开关（行内容短，spacer 右对齐安全）
-                let actions_w = 26.0 + 26.0 + 46.0 + 6.0 + 10.0;
+                // 右侧动作区：✏(26)+间距8+🗑(26)+间距8+开关(40)+右内缩10
+                let actions_w = 26.0 + 8.0 + 26.0 + 8.0 + 40.0 + 10.0;
                 ui.add_space((ui.available_width() - actions_w).max(0.0));
                 if icon_button(ui, icon::EDIT, 14.0, "编辑配置").clicked() {
                     edit_clicked = true;
@@ -1371,11 +1378,24 @@ impl UiApp {
             drop(status_map);
             ui.separator();
             ui.weak("正文自动生效，无需保存");
+            // 行数字节并入标题行（同 remote/系统 hosts：消除 footer 账目 hack，
+            // 2026-11-16 用户反馈「滚动条到不了底」）
+            let draft_text = self
+                .drafts
+                .get(&entry.id)
+                .map(|d| d.text.clone())
+                .unwrap_or_else(|| entry.content.clone());
+            ui.weak(format!(
+                "{} 行 · {} B",
+                draft_text.lines().count(),
+                draft_text.len()
+            ));
         });
         ui.separator();
 
         let mut changed_this_frame = false;
-        let edit_height = (ui.available_height() - 28.0).max(120.0);
+        // 无独立 footer：ScrollArea 占满标题行下全部剩余（滚动到底 = 内容底）
+        let edit_height = ui.available_height().max(120.0);
         let text_id = Id::unique(("local-edit", entry.id.as_str()));
         egui::ScrollArea::both()
             .auto_shrink(false)
@@ -1435,14 +1455,6 @@ impl UiApp {
                     }
                 });
             });
-        Self::draw_editor_footer(
-            ui,
-            &self
-                .drafts
-                .get(&entry.id)
-                .map(|d| d.text.clone())
-                .unwrap_or_default(),
-        );
 
         if changed_this_frame {
             // 用户已输入：外部变更跟随失效（base 语义）——以当前输入为准
@@ -1473,7 +1485,11 @@ impl UiApp {
                 .expect("refreshing")
                 .contains(&entry.id)
             {
-                ui.add(egui::Spinner::new().size(14.0))
+                // 26×26 与 icon_button 命中区等尺寸占位（ui.put 固定矩形），
+                // 刷新开始/结束行高不跳（布局审计 #2-7）
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::hover());
+                ui.put(rect, egui::Spinner::new().size(14.0))
                     .on_hover_text("正在刷新…");
             } else if icon_button(ui, icon::REFRESH, 14.0, "立即刷新（写入缓存）").clicked()
             {
@@ -1483,6 +1499,15 @@ impl UiApp {
             ui.add_space(4.0);
             ui.heading(&entry.title);
             ui.label(icon_label(icon::GLOBE, "", 15.0).color(p.text_secondary));
+            // add_space 隔开图标与行数（RTL 顺序：钮/徽章/标题/图标/间距/行数）
+            ui.add_space(8.0);
+            // 行数字节并入标题行（原独立 footer 与 ScrollArea 的 -28 账目 hack
+            // 让「滚动条到不了底」，2026-11-16 用户反馈）
+            ui.weak(format!(
+                "{} 行 · {} B",
+                entry.content.lines().count(),
+                entry.content.len()
+            ));
         });
         ui.separator();
         if entry.last_refresh_ms.is_none() {
@@ -1494,11 +1519,10 @@ impl UiApp {
             );
         }
 
+        // 无独立 footer：ScrollArea 占满标题行下全部剩余（滚动到底 = 内容底）
         egui::ScrollArea::vertical()
             .auto_shrink(false)
-            .max_height(ui.available_height() - 28.0)
             .show(ui, |ui| Self::draw_hosts_code_view(ui, &entry.content));
-        Self::draw_editor_footer(ui, &entry.content);
 
         if refresh_clicked {
             let id = entry.id.clone();
@@ -1552,22 +1576,6 @@ impl UiApp {
         }
     }
 
-    /// 编辑区底部小字「N 行 · X B」（§8.4）
-    fn draw_editor_footer(ui: &mut egui::Ui, content: &str) {
-        let p = theme::palette(ui.ctx().theme());
-        // 显式下移到底（egui 0.37 with_layout child 在部分容器内不渲染——绕过留痕）
-        ui.add_space((ui.available_height() - 20.0).max(0.0));
-        ui.label(
-            egui::RichText::new(format!(
-                "{} 行 · {} B",
-                content.lines().count(),
-                content.len()
-            ))
-            .size(12.0)
-            .color(p.text_muted),
-        );
-    }
-
     /// 只读高亮代码视图（§7.2 机制保留）：每行 [行号][语法高亮]。
     /// 行数上限护栏：>5000 行只渲染前 5000（remote 大订阅防卡帧）
     fn draw_hosts_code_view(ui: &mut egui::Ui, content: &str) {
@@ -1602,6 +1610,7 @@ impl UiApp {
     /// remote 编辑器标题行同构降噪（§8.4：只读徽章统一、刷新=纯图标钮全视图统一）
     fn draw_system_hosts_view(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui.ctx().theme());
+        let cache = self.system_hosts_cache.lock().expect("sys_hosts").clone();
         // RTL 布局：先加的在右——刷新钮贴右缘，标题组靠左（remote 标题行同款）
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
             if icon_button(ui, icon::REFRESH, 14.0, "重新读取系统 hosts").clicked() {
@@ -1611,10 +1620,19 @@ impl UiApp {
             ui.add_space(4.0);
             ui.heading("系统 hosts");
             ui.label(icon_label(icon::MONITOR, "", 15.0).color(p.text_secondary));
+            // add_space 隔开图标与行数（同 remote 标题行）
+            ui.add_space(8.0);
+            // 行数字节并入标题行（同 remote：消除 footer 账目 hack）
+            if let Some(content) = &cache {
+                ui.weak(format!(
+                    "{} 行 · {} B",
+                    content.lines().count(),
+                    content.len()
+                ));
+            }
         });
         ui.separator();
 
-        let cache = self.system_hosts_cache.lock().expect("sys_hosts").clone();
         match cache {
             None => {
                 self.load_system_hosts();
@@ -1623,11 +1641,10 @@ impl UiApp {
                 });
             }
             Some(content) => {
+                // 无独立 footer：ScrollArea 占满标题行下全部剩余（滚动到底 = 内容底）
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
-                    .max_height(ui.available_height() - 28.0) // 与 remote 视图同账目（同构）
                     .show(ui, |ui| Self::draw_hosts_code_view(ui, &content));
-                Self::draw_editor_footer(ui, &content);
             }
         }
     }
@@ -1692,10 +1709,14 @@ impl UiApp {
                         ui.colored_label(p.text_secondary, "MCP ✗ 已停用");
                     }
                 }
-                ui.separator();
+                // 热键段可选：separator 跟随内容（无条件画会在热键错误为 None 时
+                // 与下一段 separator 夹出「未知空隙」，2026-11-16 用户反馈）
                 if let Some(err) = &st.hotkey_error {
+                    ui.separator();
                     ui.colored_label(p.warning, format!("热键 ✗ {err}"));
                 }
+                // 提权段恒有内容（✓/✗ 二态），前置 separator 无条件；
+                // 热键段 separator 已随内容条件化，热键 None 时不会出现双线空隙
                 ui.separator();
                 if elevated {
                     ui.colored_label(p.success, "提权 ✓");
@@ -1734,7 +1755,10 @@ impl UiApp {
         };
         let mut save: Option<(String, EntryKind, String, Option<u64>)> = None;
         let res = egui::Modal::new(Id::unique("edit-dialog")).show(ui.ctx(), |ui| {
+            // 宽度双夹（§8.6 同款）：Modal 是 Area 首帧 max_rect=600×400 默认值，
+            // 只设 min 会被 RTL 底部按钮行锁死在 600px 宽（布局审计 #2-1）
             ui.set_min_width(420.0);
+            ui.set_max_width(420.0);
             ui.heading(modal_title);
             ui.separator();
             let mut save_clicked = false;
@@ -1932,6 +1956,8 @@ impl UiApp {
         let mut confirm = false;
         let res = egui::Modal::new(Id::unique("delete-confirm")).show(ui.ctx(), |ui| {
             ui.set_min_width(320.0);
+            ui.set_max_width(320.0); // 双夹防 Area 默认 600 宽锁死
+
             ui.heading("删除条目");
             ui.separator();
             ui.label(format!("确定删除「{}」？", d.title));
@@ -1997,6 +2023,8 @@ impl UiApp {
         let p = theme::palette(ui.ctx().theme());
         let res = egui::Modal::new(Id::unique("import-error")).show(ui.ctx(), |ui| {
             ui.set_min_width(360.0);
+            ui.set_max_width(360.0); // 双夹
+
             ui.heading("导入失败");
             ui.separator();
             ui.colored_label(p.danger, &e);
@@ -2022,6 +2050,8 @@ impl UiApp {
         let mut confirm = false;
         let res = egui::Modal::new(Id::unique("import-preview")).show(ui.ctx(), |ui| {
             ui.set_min_width(460.0);
+            ui.set_max_width(460.0); // 双夹
+
             ui.heading("确认导入");
             // Enter = 确认（无条目时不生效）
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !parse.entries.is_empty() {
@@ -2234,12 +2264,12 @@ impl UiApp {
         let mut immediate_scale: Option<f32> = None;
         let mut changed = false;
         if let Some((s, at)) = &mut self.pending_settings {
-            let mcp_status_text = {
+            let (mcp_status_text, mcp_err) = {
                 let st = self.app.read_state();
                 match (&st.mcp_status.error, st.mcp_status.running) {
-                    (Some(_), _) => "错误（见状态栏）".to_string(),
-                    (None, true) => format!(":{} 运行中", st.mcp_status.port),
-                    (None, false) => "已停止".to_string(),
+                    (Some(err), _) => ("错误".to_string(), Some(err.clone())),
+                    (None, true) => (format!(":{} 运行中", st.mcp_status.port), None),
+                    (None, false) => ("已停止".to_string(), None),
                 }
             };
             let elevated = self.elevated;
@@ -2273,61 +2303,79 @@ impl UiApp {
                 );
                 card_frame(ui.ctx().theme()).show(ui, |ui| {
                     ui.set_min_width(476.0); // 卡片满宽=弹窗内容500-卡片内距24
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        // RTL：先加的在右——分段选择器贴右缘，标签居左（§8.6/§8.2 组件复用）；
-                        // 值守卫：点已激活段不发起无谓保存（update_settings 虽 diff-aware，
-                        // UI 层就不发起）
-                        let click = seg_button(ui, "跟随系统", None, s.theme == ThemePref::System)
-                            .clicked();
-                        if click && s.theme != ThemePref::System {
-                            s.theme = ThemePref::System;
-                            changed = true;
-                            immediate_theme = Some(s.theme);
-                        }
-                        let click =
-                            seg_button(ui, "浅色", None, s.theme == ThemePref::Light).clicked();
-                        if click && s.theme != ThemePref::Light {
-                            s.theme = ThemePref::Light;
-                            changed = true;
-                            immediate_theme = Some(s.theme);
-                        }
-                        let click =
-                            seg_button(ui, "深色", None, s.theme == ThemePref::Dark).clicked();
-                        if click && s.theme != ThemePref::Dark {
-                            s.theme = ThemePref::Dark;
-                            changed = true;
-                            immediate_theme = Some(s.theme);
-                        }
-                        ui.label("界面配色");
+                    // 左标签右控件（Win11 设置行惯例，§8.6）：外层 LTR 标签贴左缘，
+                    // 内层嵌套 RTL 占据剩余宽——控件贴行右缘（纯 RTL 的「标签贴控件」
+                    // 右聚簇左侧大空白，布局审计 3-4）
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.set_min_width(140.0); // 标签列宽（对齐各行）
+                            ui.label("界面配色");
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // 值守卫：点已激活段不发起无谓保存（update_settings 虽 diff-aware，
+                            // UI 层就不发起）
+                            let click =
+                                seg_button(ui, "跟随系统", None, s.theme == ThemePref::System)
+                                    .clicked();
+                            if click && s.theme != ThemePref::System {
+                                s.theme = ThemePref::System;
+                                changed = true;
+                                immediate_theme = Some(s.theme);
+                            }
+                            let click =
+                                seg_button(ui, "浅色", None, s.theme == ThemePref::Light).clicked();
+                            if click && s.theme != ThemePref::Light {
+                                s.theme = ThemePref::Light;
+                                changed = true;
+                                immediate_theme = Some(s.theme);
+                            }
+                            let click =
+                                seg_button(ui, "深色", None, s.theme == ThemePref::Dark).clicked();
+                            if click && s.theme != ThemePref::Dark {
+                                s.theme = ThemePref::Dark;
+                                changed = true;
+                                immediate_theme = Some(s.theme);
+                            }
+                            // （标签已在外层画——原 RTL 行尾标签删除）
+                        });
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        // 预设下拉（§8.6）：80/100/125/150/175/200%，自定义兜底
-                        let preset = [0.8f32, 1.0, 1.25, 1.5, 1.75, 2.0];
-                        let is_custom = !preset.contains(&s.ui_font_scale);
-                        let pct = |v: f32| format!("{}%", (v * 100.0).round() as i32);
-                        let selected = if is_custom {
-                            format!("自定义 {}", pct(s.ui_font_scale))
-                        } else {
-                            pct(s.ui_font_scale)
-                        };
-                        egui::ComboBox::from_id_salt("font-scale-combo")
-                            .selected_text(selected)
-                            .width(160.0)
-                            .show_ui(ui, |ui| {
-                                if is_custom {
-                                    let cur = s.ui_font_scale;
-                                    let _ =
-                                        ui.selectable_label(true, format!("自定义 {}", pct(cur)));
-                                }
-                                for v in preset {
-                                    if ui.selectable_label(s.ui_font_scale == v, pct(v)).clicked() {
-                                        s.ui_font_scale = v;
-                                        changed = true;
-                                        immediate_scale = Some(v);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.set_min_width(140.0);
+                            ui.label("界面字号");
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // 预设下拉（§8.6）：80/100/125/150/175/200%，自定义兜底
+                            let preset = [0.8f32, 1.0, 1.25, 1.5, 1.75, 2.0];
+                            let is_custom = !preset.contains(&s.ui_font_scale);
+                            let pct = |v: f32| format!("{}%", (v * 100.0).round() as i32);
+                            let selected = if is_custom {
+                                format!("自定义 {}", pct(s.ui_font_scale))
+                            } else {
+                                pct(s.ui_font_scale)
+                            };
+                            egui::ComboBox::from_id_salt("font-scale-combo")
+                                .selected_text(selected)
+                                .width(160.0)
+                                .show_ui(ui, |ui| {
+                                    if is_custom {
+                                        let cur = s.ui_font_scale;
+                                        let _ = ui
+                                            .selectable_label(true, format!("自定义 {}", pct(cur)));
                                     }
-                                }
-                            });
-                        ui.label("界面字号");
+                                    for v in preset {
+                                        if ui
+                                            .selectable_label(s.ui_font_scale == v, pct(v))
+                                            .clicked()
+                                        {
+                                            s.ui_font_scale = v;
+                                            changed = true;
+                                            immediate_scale = Some(v);
+                                        }
+                                    }
+                                });
+                            // （标签已在外层画）
+                        });
                     });
                 });
 
@@ -2339,34 +2387,46 @@ impl UiApp {
                 );
                 card_frame(ui.ctx().theme()).show(ui, |ui| {
                     ui.set_min_width(476.0); // 卡片满宽=弹窗内容500-卡片内距24
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        // 开关行：开关贴右缘、标签居左（§8.6 表「开关」= ToggleSwitch）；
-                        // 整行可点（Win11 设置行惯例）——label 点击=翻转开关
-                        if theme::toggle_switch(ui, &mut s.flush_dns_after_apply).changed() {
-                            changed = true;
-                        }
-                        if flat_text_button(ui, "写入后自动刷新 DNS").clicked() {
-                            s.flush_dns_after_apply = !s.flush_dns_after_apply;
-                            changed = true;
-                        }
+                    // 开关行：左标签右开关（整块可点，Win11 惯例）
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.set_min_width(140.0);
+                            ui.label("写入后自动刷新 DNS");
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::toggle_switch(ui, &mut s.flush_dns_after_apply).changed() {
+                                changed = true;
+                            }
+                            if flat_text_button(ui, "启用").clicked() {
+                                s.flush_dns_after_apply = !s.flush_dns_after_apply;
+                                changed = true;
+                            }
+                        });
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        let mut buf = s.post_apply_cmd.clone().unwrap_or_default();
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut buf)
-                                .hint_text("如 taskkill /IM chrome.exe /F（可留空）")
-                                .desired_width(280.0),
-                        );
-                        if resp.changed() {
-                            let cmd = buf.trim();
-                            s.post_apply_cmd = if cmd.is_empty() {
-                                None
-                            } else {
-                                Some(cmd.to_string())
-                            };
-                            changed = true;
-                        }
-                        ui.label("apply 后置命令");
+                    // 后置命令行：标签左、输入框右（280 宽）
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.set_min_width(140.0);
+                            ui.label("apply 后置命令");
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut buf = s.post_apply_cmd.clone().unwrap_or_default();
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut buf)
+                                    .hint_text("如 taskkill /IM chrome.exe /F（可留空）")
+                                    .desired_width(280.0),
+                            );
+                            if resp.changed() {
+                                let cmd = buf.trim();
+                                s.post_apply_cmd = if cmd.is_empty() {
+                                    None
+                                } else {
+                                    Some(cmd.to_string())
+                                };
+                                changed = true;
+                            }
+                            // （标签已在外层画）
+                        });
                     });
                     ui.label(
                         egui::RichText::new("apply 成功后后台执行 cmd /C；失败在状态栏显式提示")
@@ -2382,35 +2442,59 @@ impl UiApp {
                             .size(12.0)
                             .color(p.text_secondary),
                     );
-                    ui.colored_label(
-                        if mcp_status_text.contains("运行中") {
+                    // 徽章三态 tooltip（UE #13）：错误详情就地可读，不逼用户去状态栏
+                    let badge = ui.colored_label(
+                        if let Some(_) = mcp_err {
+                            p.danger
+                        } else if mcp_status_text.contains("运行中") {
                             p.success
                         } else {
                             p.text_muted
                         },
-                        mcp_status_text,
+                        &mcp_status_text,
                     );
+                    if let Some(err) = &mcp_err {
+                        badge.on_hover_text(format!("{err}（状态栏同步显示，5s 自动重试）"));
+                    } else if mcp_status_text.contains("运行中") {
+                        badge.on_hover_text(format!(
+                            "HTTP JSON-RPC 已监听 127.0.0.1:{}，agent 经 /mcp 编程接入",
+                            self.app.read_state().mcp_status.port
+                        ));
+                    } else {
+                        badge.on_hover_text("设置开关未启用；启用后本机 agent 可编程读写 hosts");
+                    }
                 });
                 card_frame(ui.ctx().theme()).show(ui, |ui| {
                     ui.set_min_width(476.0); // 卡片满宽=弹窗内容500-卡片内距24
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        // 整行可点：label 点击=翻转开关（Win11 设置行惯例）
-                        if theme::toggle_switch(ui, &mut s.mcp_enabled).changed() {
-                            changed = true;
-                        }
-                        if flat_text_button(ui, "启动 MCP server（仅 127.0.0.1）").clicked() {
-                            s.mcp_enabled = !s.mcp_enabled;
-                            changed = true;
-                        }
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.set_min_width(140.0);
+                            ui.label("启动 MCP server（仅 127.0.0.1）");
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::toggle_switch(ui, &mut s.mcp_enabled).changed() {
+                                changed = true;
+                            }
+                            if flat_text_button(ui, "启用").clicked() {
+                                s.mcp_enabled = !s.mcp_enabled;
+                                changed = true;
+                            }
+                        });
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if ui
-                            .add(egui::DragValue::new(&mut s.mcp_port).range(1024..=65535))
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        ui.label("端口");
+                    // 端口行
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.set_min_width(140.0);
+                            ui.label("端口");
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(egui::DragValue::new(&mut s.mcp_port).range(1024..=65535))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
                     });
                     ui.label(
                         egui::RichText::new("改动端口即时热重启监听")
@@ -2427,24 +2511,35 @@ impl UiApp {
                 );
                 card_frame(ui.ctx().theme()).show(ui, |ui| {
                     ui.set_min_width(476.0); // 卡片满宽=弹窗内容500-卡片内距24
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        // 整行可点：label 点击=翻转开关（Win11 设置行惯例）
-                        if theme::toggle_switch(ui, &mut s.autostart).changed() {
-                            changed = true;
-                        }
-                        if flat_text_button(ui, "开机自启（schtasks）").clicked() {
-                            s.autostart = !s.autostart;
-                            changed = true;
-                        }
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.set_min_width(140.0);
+                            ui.label("开机自启（schtasks）");
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::toggle_switch(ui, &mut s.autostart).changed() {
+                                changed = true;
+                            }
+                            if flat_text_button(ui, "启用").clicked() {
+                                s.autostart = !s.autostart;
+                                changed = true;
+                            }
+                        });
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if theme::toggle_switch(ui, &mut s.hotkey_enabled).changed() {
-                            changed = true;
-                        }
-                        if flat_text_button(ui, "全局热键唤起 Alt+Shift+S").clicked() {
-                            s.hotkey_enabled = !s.hotkey_enabled;
-                            changed = true;
-                        }
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                            ui.set_min_width(140.0);
+                            ui.label("全局热键唤起 Alt+Shift+S");
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if theme::toggle_switch(ui, &mut s.hotkey_enabled).changed() {
+                                changed = true;
+                            }
+                            if flat_text_button(ui, "启用").clicked() {
+                                s.hotkey_enabled = !s.hotkey_enabled;
+                                changed = true;
+                            }
+                        });
                     });
                     if elevated {
                         ui.colored_label(p.success, "权限：管理员（可写系统 hosts）");
@@ -2699,7 +2794,7 @@ fn seg_button(ui: &mut egui::Ui, text: &str, glyph: Option<char>, active: bool) 
     let text_gal = ui.painter().layout_no_wrap(text.to_string(), font, color);
     let icon_w = if glyph.is_some() { 13.0 } else { 0.0 };
     let gap = if glyph.is_some() { 4.0 } else { 0.0 };
-    let size = egui::Vec2::new(icon_w + gap + text_gal.size().x + 24.0, 25.0);
+    let size = egui::Vec2::new(icon_w + gap + text_gal.size().x + 24.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let (fill, dy) = if active {
         if resp.is_pointer_button_down_on() {
@@ -2789,6 +2884,10 @@ impl eframe::App for UiApp {
                 self.flush_all_pending();
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                 self.window_visible = false;
+                // 与 ✕ 关闭分支同款：隐藏后托盘 tooltip 指路（否则托盘只显示
+                // 项目名，用户不知道程序还活着、左键可唤回）
+                self.tray
+                    .set_tooltip("rust-switchhosts — 已驻留托盘，左键图标或 Alt+Shift+S 唤回");
             } else {
                 self.show_window(ctx);
             }
@@ -2817,6 +2916,7 @@ impl eframe::App for UiApp {
         self.draw_delete_confirm(ui);
         self.poll_import_error();
         self.draw_import_dialog(ui);
+        self.draw_import_error(ui);
         self.draw_settings_dialog(ui);
         self.draw_export_window(ui);
     }
