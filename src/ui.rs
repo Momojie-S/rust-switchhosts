@@ -1146,7 +1146,6 @@ impl UiApp {
         let row_h = 34.0;
         let row_w = ui.available_width();
         let (rect, row_resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
-        theme::paint_focus_ring(ui, &row_resp, rect, 6);
         // 底色（选中 accent 淡底 / hover 灰）与左缘 3px accent 条
         if selected || row_resp.hovered() {
             ui.painter_at(rect).rect_filled(
@@ -1212,7 +1211,9 @@ impl UiApp {
                                 .color(p.text_primary),
                         )
                         .truncate(),
-                    );
+                    )
+                    // 截断/缺字形兜底：悬停看完整标题（R4 视觉 P1 tofu 行衍生）
+                    .on_hover_text(&entry.title);
                 });
                 ui.add_space((ui.available_width() - ACTIONS_W).max(0.0));
                 if icon_button(ui, icon::EDIT, 14.0, "编辑配置").clicked() {
@@ -1233,6 +1234,8 @@ impl UiApp {
                 ui.add_space(10.0);
             });
         });
+        // 焦点环最后画（R4 N1：画在底色前会被 hover/选中不透明填充盖住）
+        theme::paint_focus_ring(ui, &row_resp, rect, 6);
 
         // 交互（按钮/开关自身点击优先，行点击 = 选中）
         if switch_clicked {
@@ -1322,18 +1325,20 @@ impl UiApp {
         let err = self.last_error.clone();
         let app = self.app.clone();
         let at_slot = self.sys_hosts_cache_at.clone();
+        // 读前采样 apply 时间戳（R4 N3）：若在「读完成后」采样，落在读文件窗口
+        // 内的 apply 会让 cache_at 记到新值而正文是旧的 → 陈旧内容冻结到下次 apply；
+        // 读前采样则读中/读后的任何 apply 都使 at_ms 前进 → logic() 必判失效重读
+        let at_before = app
+            .read_state()
+            .apply_status
+            .as_ref()
+            .map(|a| a.at_ms)
+            .unwrap_or(0);
         self.spawn(async move {
             let r =
                 tokio::task::spawn_blocking(|| std::fs::read_to_string(crate::store::hosts_path()))
                     .await;
-            // 记录读取完成时的 apply 时间戳：之后 apply 成功且 at_ms 前进 → logic() 判失效
-            let at = app
-                .read_state()
-                .apply_status
-                .as_ref()
-                .map(|a| a.at_ms)
-                .unwrap_or(0);
-            at_slot.store(at, StdOrdering::SeqCst);
+            at_slot.store(at_before, StdOrdering::SeqCst);
             let mut c = cache.lock().expect("sys_hosts");
             match r {
                 Ok(Ok(s)) => {
@@ -1407,9 +1412,13 @@ impl UiApp {
         if f.is_empty() {
             return true;
         }
+        // 短路序 title→url→content（R4 N6b）：content 是大字段且 to_lowercase
+        // 每次分配——仅小字段未命中才算。彻底免分配需 entries 版本号驱动的
+        // 投影缓存（state 层加 rev + 写点埋点），条目量级小、收益不成比例，
+        // 权衡后不做（AGENTS §8 留痕）
         e.title.to_lowercase().contains(f)
-            || e.content.to_lowercase().contains(f)
             || e.url.as_deref().unwrap_or("").to_lowercase().contains(f)
+            || e.content.to_lowercase().contains(f)
     }
 
     // ------------------------------------------------------------------
@@ -1460,11 +1469,17 @@ impl UiApp {
             }
         }
 
-        // 标题行：图标 + 标题（truncate：长标题把右侧状态徽章顶出裁掉=R3 P2）+ 状态徽章
+        // 标题行：图标 + 标题 + 状态徽章。标题定宽截断（R4 N2：truncate 吃满
+        // 剩余宽会把右侧徽章/行数顶出裁掉——同条目行 P0 根因，先给右侧留够
+        // 状态徽章最长档「✗ 失败（详情见状态栏）」+行数+间距的定宽）
         ui.horizontal(|ui| {
             ui.label(icon_label(icon::PAGE, "", 15.0).color(p.text_secondary));
-            ui.add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate())
-                .on_hover_text(&entry.title);
+            const TITLE_RESERVE: f32 = 300.0;
+            let label_w = (ui.available_width() - TITLE_RESERVE).max(60.0);
+            ui.allocate_ui(egui::Vec2::new(label_w, 20.0), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate())
+                    .on_hover_text(&entry.title);
+            });
             let status_map = self.edit_status.lock().expect("edit_status");
             match status_map.get(&entry.id) {
                 Some(EditStatus::Pending) => {
@@ -1482,17 +1497,13 @@ impl UiApp {
             ui.separator();
             ui.weak("正文自动生效，无需保存");
             // 行数字节并入标题行（同 remote/系统 hosts：消除 footer 账目 hack，
-            // 2026-11-16 用户反馈「滚动条到不了底」）
-            let draft_text = self
+            // 2026-11-16 用户反馈「滚动条到不了底」）；借用计数不 clone 全文（R4 N6a）
+            let (lines, bytes) = self
                 .drafts
                 .get(&entry.id)
-                .map(|d| d.text.clone())
-                .unwrap_or_else(|| entry.content.clone());
-            ui.weak(format!(
-                "{} 行 · {} B",
-                draft_text.lines().count(),
-                draft_text.len()
-            ));
+                .map(|d| (d.text.lines().count(), d.text.len()))
+                .unwrap_or_else(|| (entry.content.lines().count(), entry.content.len()));
+            ui.weak(format!("{lines} 行 · {bytes} B"));
         });
         ui.separator();
 
@@ -1600,9 +1611,13 @@ impl UiApp {
             }
             readonly_badge(ui);
             ui.add_space(4.0);
-            // truncate（R3 P2#8）：RTL 行长标题把左侧「行数·字节」顶出左缘裁掉
-            ui.add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate())
-                .on_hover_text(&entry.title);
+            // 定宽截断（R4 N2）：RTL 行 truncate 吃满会把左侧图标/行数组顶出左缘
+            const TITLE_RESERVE: f32 = 140.0; // 图标 15 + 间距 8 + 行数 ~100 + 余量
+            let label_w = (ui.available_width() - TITLE_RESERVE).max(60.0);
+            ui.allocate_ui(egui::Vec2::new(label_w, 20.0), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate())
+                    .on_hover_text(&entry.title);
+            });
             ui.label(icon_label(icon::GLOBE, "", 15.0).color(p.text_secondary));
             // add_space 隔开图标与行数（RTL 顺序：钮/徽章/标题/图标/间距/行数）
             ui.add_space(8.0);
@@ -1801,6 +1816,18 @@ impl UiApp {
             let p = theme::palette(ui.ctx().theme());
             ui.horizontal(|ui| {
                 let st = app.read_state();
+                // 长错误详情先取出（drop 前借 st），统一画在行尾反馈区（R4 N5：
+                // 行首 Extend 段会把 MCP/提权段全顶出窗口——概览段恒短、详情段
+                // 归拢行尾 truncate）
+                let apply_fail =
+                    st.apply_status.as_ref().filter(|a| !a.ok).map(|a| {
+                        format!("✗ apply 失败: {}", a.error.as_deref().unwrap_or("未知错误"))
+                    });
+                let post_cmd_fail = st
+                    .apply_status
+                    .as_ref()
+                    .and_then(|a| a.post_cmd_error.clone())
+                    .map(|e| format!("后置命令 ✗ {e}"));
                 match &st.apply_status {
                     Some(a) if a.ok => {
                         let time = chrono::DateTime::from_timestamp_millis(a.at_ms)
@@ -1819,15 +1846,10 @@ impl UiApp {
                         ui.label(text).on_hover_text(
                             "可疑行 = 不符合「IP + 主机名」标准格式的行，已原样写入但不参与映射",
                         );
-                        if let Some(err) = &a.post_cmd_error {
-                            ui.colored_label(p.warning, format!("后置命令 ✗ {err}"));
-                        }
                     }
-                    Some(a) => {
-                        ui.colored_label(
-                            p.danger,
-                            format!("✗ apply 失败: {}", a.error.as_deref().unwrap_or("未知错误")),
-                        );
+                    // 失败态行首只放短标记（详情见行尾反馈区）
+                    Some(_) => {
+                        ui.colored_label(p.danger, "apply ✗");
                     }
                     None => {
                         ui.colored_label(p.text_muted, "尚未应用过");
@@ -1863,8 +1885,18 @@ impl UiApp {
                     ui.colored_label(p.warning, "未提权（写 hosts 会失败）");
                 }
                 drop(st);
-                // 错误仅 10s 新鲜期显示（旧错误永驻误导新操作，UE 审计 #22）；
-                // truncate + tooltip：错误链动辄上百字，Extend 会溢出窗口右缘成残句
+                // 行尾反馈区：长错误全 truncate + tooltip（R4 N5）
+                if let Some(t) = apply_fail {
+                    ui.separator();
+                    ui.add(egui::Label::new(egui::RichText::new(&t).color(p.danger)).truncate())
+                        .on_hover_text(&t);
+                }
+                if let Some(t) = post_cmd_fail {
+                    ui.separator();
+                    ui.add(egui::Label::new(egui::RichText::new(&t).color(p.warning)).truncate())
+                        .on_hover_text(&t);
+                }
+                // 错误仅 10s 新鲜期显示（旧错误永驻误导新操作，UE 审计 #22）
                 if let Some(err) = last_error.fresh() {
                     ui.separator();
                     ui.add(egui::Label::new(egui::RichText::new(&err).color(p.danger)).truncate())
@@ -1909,7 +1941,7 @@ impl UiApp {
 
             // 标题（Enter = 保存，UE 审计 #6：唯一文本输入的主提交键）
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.set_min_width(96.0);
                     ui.label("标题");
                 });
@@ -1928,7 +1960,7 @@ impl UiApp {
             });
             // 类型（新建可选；编辑只读徽章——创建后不可改，§8.5）
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.set_min_width(96.0);
                     ui.label("类型");
                 });
@@ -1971,7 +2003,7 @@ impl UiApp {
             // URL / 刷新间隔（仅 remote）
             if dlg.kind == EntryKind::Remote {
                 ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_min_width(96.0);
                         ui.label("URL");
                     });
@@ -1982,7 +2014,7 @@ impl UiApp {
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_min_width(96.0);
                         ui.label("刷新间隔");
                     });
@@ -2021,7 +2053,7 @@ impl UiApp {
                     .map(fmt_ms)
                     .unwrap_or_else(|| "从未".to_string());
                 ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_min_width(96.0);
                         ui.label("上次刷新");
                     });
@@ -2475,11 +2507,12 @@ impl UiApp {
                 ui.add_space(6.0);
 
                 // 内容体滚动（R3 P2#9：Modal 是 Area 无内建滚动，矮窗/大字号下
-                // 底部卡片够不着；高度 = 屏高 - 头部/状态栏/边距预留）
+                // 底部卡片够不着；高度 = 屏高 - 头部/状态栏/边距预留）。
+                // 贴内容（R4 N4：auto_shrink(false) 会让大屏下弹窗撑近全高、
+                // 内容下方大片空白）——超过 max_height 才出现滚动
                 let scroll_max_h =
                     (ui.ctx().input(|i| i.viewport_rect().height()) - 180.0).max(280.0);
                 egui::ScrollArea::vertical()
-                    .auto_shrink(false)
                     .max_height(scroll_max_h)
                     .show(ui, |ui| {
                         // 外观（Win11 设置样式：节标题 + 满宽卡片，行=左标签右控件）
@@ -2659,17 +2692,29 @@ impl UiApp {
                                     .size(12.0)
                                     .color(p.text_secondary),
                             );
-                            // 徽章三态 tooltip（UE #13）：错误详情就地可读，不逼用户去状态栏
-                            let badge = ui.colored_label(
-                                if let Some(_) = mcp_err {
-                                    p.danger
-                                } else if mcp_status_text.contains("运行中") {
-                                    p.success
-                                } else {
-                                    p.text_muted
-                                },
-                                &mcp_status_text,
-                            );
+                            // 徽章胶囊化（R4 视觉 P2-2：裸 colored_label 无徽章外形，
+                            // 与类型徽章同壳 faint 底 + 1px 描边；三态配色在文字色）
+                            // + 三态 tooltip（UE #13）：错误详情就地可读，不逼用户去状态栏
+                            let badge_color = if mcp_err.is_some() {
+                                p.danger
+                            } else if mcp_status_text.contains("运行中") {
+                                p.success
+                            } else {
+                                p.text_muted
+                            };
+                            let badge = egui::Frame::new()
+                                .fill(p.faint_bg)
+                                .stroke(egui::Stroke::new(1.0, p.border_default))
+                                .corner_radius(egui::CornerRadius::same(4))
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(&mcp_status_text)
+                                            .size(11.0)
+                                            .color(badge_color),
+                                    );
+                                })
+                                .response;
                             if let Some(err) = &mcp_err {
                                 badge
                                     .on_hover_text(format!("{err}（状态栏同步显示，5s 自动重试）"));
