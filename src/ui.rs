@@ -171,6 +171,9 @@ struct EditDialog {
 struct DeleteConfirm {
     id: String,
     title: String,
+    /// 确认框上下文摘要（R5 UE #7）：同名/相似标题不可分辨——类型 + URL 或
+    /// 行数一行说清「删的是哪个、删了会发生什么」
+    summary: String,
     in_flight: bool,
     error: Option<String>,
 }
@@ -654,15 +657,28 @@ impl UiApp {
                     self.edit_dialog = None;
                     // 新建 remote 立即首拉（UE 审计 #5：等定时循环最长 30s 空白 =
                     // 「点了保存没反应」）
-                    let is_remote = self
+                    let entry = self
                         .app
                         .read_state()
                         .entries
                         .iter()
                         .find(|e| e.id == id)
-                        .map(|e| e.kind == EntryKind::Remote)
-                        .unwrap_or(false);
-                    if is_remote {
+                        .cloned();
+                    let is_remote = entry.as_ref().map(|e| e.kind == EntryKind::Remote);
+                    // interval=Off 提示（R5 UE #4①）：默认关闭且无任何暗示，「永不
+                    // 自动更新」需要让用户在创建时就知道
+                    if is_remote == Some(true)
+                        && entry
+                            .as_ref()
+                            .and_then(|e| e.refresh_interval_sec)
+                            .is_none()
+                    {
+                        *self.last_info.lock().expect("last_info") = Some(
+                            "已创建（未开自动刷新：GitHub 换 IP 需手动 ↻，或在 ✏ 里开刷新间隔）"
+                                .into(),
+                        );
+                    }
+                    if is_remote == Some(true) {
                         let app = self.app.clone();
                         let err2 = self.last_error.clone();
                         self.spawn(async move {
@@ -1303,9 +1319,32 @@ impl UiApp {
         let Some(e) = self.current_entry(id) else {
             return;
         };
+        // 摘要（R5 UE #7）：remote 显示 URL，local 显示首条映射；附行数与生效态
+        let lines = e.content.lines().count();
+        let detail = match (&e.kind, &e.url) {
+            (EntryKind::Remote, Some(u)) => u.clone(),
+            _ => e
+                .content
+                .lines()
+                .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+                .unwrap_or("（空正文）")
+                .trim()
+                .to_string(),
+        };
+        let summary = format!(
+            "{} · {} · {lines} 行 · {}",
+            if e.kind == EntryKind::Remote {
+                "remote"
+            } else {
+                "local"
+            },
+            detail,
+            if e.on { "当前已生效" } else { "未生效" },
+        );
         self.delete_confirm = Some(DeleteConfirm {
             id: e.id.clone(),
             title: e.title.clone(),
+            summary,
             in_flight: false,
             error: None,
         });
@@ -1612,14 +1651,14 @@ impl UiApp {
             readonly_badge(ui);
             ui.add_space(4.0);
             // 定宽截断（R4 N2）：RTL 行 truncate 吃满会把左侧图标/行数组顶出左缘
-            const TITLE_RESERVE: f32 = 140.0; // 图标 15 + 间距 8 + 行数 ~100 + 余量
+            const TITLE_RESERVE: f32 = 220.0; // 图标 15 + 间距 + 行数 + 刷新时间 + 余量
             let label_w = (ui.available_width() - TITLE_RESERVE).max(60.0);
             ui.allocate_ui(egui::Vec2::new(label_w, 20.0), |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate())
                     .on_hover_text(&entry.title);
             });
             ui.label(icon_label(icon::GLOBE, "", 15.0).color(p.text_secondary));
-            // add_space 隔开图标与行数（RTL 顺序：钮/徽章/标题/图标/间距/行数）
+            // add_space 隔开图标与行数（RTL 顺序：钮/徽章/标题/图标/间距/行数/上次刷新）
             ui.add_space(8.0);
             // 行数字节并入标题行（原独立 footer 与 ScrollArea 的 -28 账目 hack
             // 让「滚动条到不了底」，2026-11-16 用户反馈）
@@ -1628,9 +1667,23 @@ impl UiApp {
                 entry.content.lines().count(),
                 entry.content.len()
             ));
+            // 上次刷新时间进标题行（R5 UE #4③：原藏在 ✏ 弹窗里，自动刷新是否
+            // 在正常跑用户不可见）
+            if let Some(ms) = entry.last_refresh_ms {
+                ui.weak(format!("· 刷新于 {}", fmt_ms(ms)));
+            }
         });
         ui.separator();
-        if entry.last_refresh_ms.is_none() {
+        if let Some(err) = &entry.last_refresh_error {
+            // 失败态内联（R5 UE #3）：「在失败中」与「从未尝试」可分辨——原判据
+            // 只看 last_refresh_ms，首拉失败无限期假死在「等待首次拉取…」
+            ui.colored_label(p.danger, format!("上次拉取失败：{err}"));
+            ui.label(
+                egui::RichText::new("每 30s 自动重试；URL 填错时点 ✏ 修改（改址后立即补拉）")
+                    .size(12.0)
+                    .color(p.text_secondary),
+            );
+        } else if entry.last_refresh_ms.is_none() {
             // 新建 remote 未拉取（UE 审计 #5）：空正文不再只是「0 行 · 0 B」
             ui.label(
                 egui::RichText::new("等待首次拉取…")
@@ -1742,7 +1795,14 @@ impl UiApp {
         };
         // RTL 布局：先加的在右——刷新钮贴右缘，标题组靠左（remote 标题行同款）
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-            if icon_button(ui, icon::REFRESH, 14.0, "重新读取系统 hosts").clicked() {
+            if icon_button(
+                ui,
+                icon::REFRESH,
+                14.0,
+                "重新读取系统 hosts\n\n误改回退备份：%APPDATA%\\rust-switchhosts\\hosts.bak（首次备份固定为 hosts.bak-first）",
+            )
+            .clicked()
+            {
                 self.load_system_hosts();
             }
             readonly_badge(ui);
@@ -1889,7 +1949,25 @@ impl UiApp {
                 if let Some(t) = apply_fail {
                     ui.separator();
                     ui.add(egui::Label::new(egui::RichText::new(&t).color(p.danger)).truncate())
-                        .on_hover_text(&t);
+                        .on_hover_text(format!(
+                            "{t}\n\n回退兜底：滚动备份 hosts.bak / hosts.bak-first 在 %APPDATA%\\rust-switchhosts\\"
+                        ));
+                    // 重试应用（R5 UE #2）：apply 失败不再死路——环境性失败（杀软
+                    // 锁文件等）修好后可手动重触发，不必「随便改点东西」
+                    if icon_button(ui, icon::REFRESH, 12.0, "重新应用（重试写入系统 hosts）")
+                        .clicked()
+                    {
+                        let app = self.app.clone();
+                        let err = self.last_error.clone();
+                        self.spawn(async move {
+                            let r = app.apply_now().await;
+                            if !r.ok {
+                                if let Some(e) = r.error {
+                                    err.set(format!("重试 apply 失败: {e}"));
+                                }
+                            }
+                        });
+                    }
                 }
                 if let Some(t) = post_cmd_fail {
                     ui.separator();
@@ -2167,11 +2245,21 @@ impl UiApp {
             ui.heading("删除条目");
             ui.separator();
             ui.label(format!("确定删除「{}」？", d.title));
+            // 上下文摘要（R5 UE #7）：同名/雷同标题可分辨；「当前已生效」同时
+            // 说明删除会立即改写系统 hosts
+            ui.weak(&d.summary);
             // Enter = 确认（与 Esc 取消对称；in-flight 期间吞掉防双发）
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !d.in_flight {
                 confirm = true;
             }
-            ui.colored_label(p.danger, "删除后不可恢复。");
+            ui.colored_label(
+                p.danger,
+                if d.summary.contains("当前已生效") {
+                    "删除后不可恢复，且会立即从系统 hosts 移除其映射。"
+                } else {
+                    "删除后不可恢复。"
+                },
+            );
             if let Some(err) = &d.error {
                 ui.colored_label(p.danger, format!("删除失败：{err}"));
             }

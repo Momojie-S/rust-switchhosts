@@ -70,9 +70,22 @@ pub async fn refresh_one(app: &App, client: &reqwest::Client, id: &str) -> Resul
         }
     };
 
-    let content = fetch_content(client, &url)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    let content = match fetch_content(client, &url).await {
+        Ok(c) => c,
+        Err(e) => {
+            // 失败原因落 entry（R5 UE #3）：UI 区分「从未尝试」与「在失败中」，
+            // 不再无限期假死在「等待首次拉取…」；成功拉取时清除（下方写点）
+            let msg = format!("{e:#}");
+            {
+                let mut st = app.write_state();
+                if let Some(e2) = st.entries.iter_mut().find(|e2| e2.id == id) {
+                    e2.last_refresh_error = Some(msg.clone());
+                }
+            }
+            app.waker.wake();
+            return Err(msg);
+        }
+    };
 
     let changed = {
         let mut st = app.write_state();
@@ -84,6 +97,7 @@ pub async fn refresh_one(app: &App, client: &reqwest::Client, id: &str) -> Resul
             e.content = content;
         }
         e.last_refresh_ms = Some(crate::state::now_ms());
+        e.last_refresh_error = None;
         changed
     };
     app.persist().await.map_err(|e| e.to_string())?;

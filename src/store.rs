@@ -204,6 +204,7 @@ pub fn parse_import(
             url: None,
             refresh_interval_sec: None,
             last_refresh_ms: None,
+            last_refresh_error: None,
             deleted_at_ms: None,
         }],
         invalid_count: 0,
@@ -358,6 +359,7 @@ fn parse_archive_entry(
         refresh_interval_sec,
         last_refresh_ms: None,
         deleted_at_ms: None,
+        last_refresh_error: None,
     }))
 }
 
@@ -469,6 +471,7 @@ fn inner_import(sh_dir: &Path) -> Result<ImportOutcome> {
                     refresh_interval_sec: Some(interval),
                     last_refresh_ms: None,
                     deleted_at_ms: None,
+                    last_refresh_error: None,
                 });
             }
             "local" => {
@@ -483,6 +486,7 @@ fn inner_import(sh_dir: &Path) -> Result<ImportOutcome> {
                     refresh_interval_sec: None,
                     last_refresh_ms: None,
                     deleted_at_ms: None,
+                    last_refresh_error: None,
                 });
             }
             "folder" => {
@@ -610,6 +614,7 @@ mod tests {
                 refresh_interval_sec: None,
                 last_refresh_ms: None,
                 deleted_at_ms: None,
+                last_refresh_error: None,
             }],
             ..Default::default()
         };
@@ -691,6 +696,7 @@ mod tests {
             refresh_interval_sec: None,
             last_refresh_ms: None,
             deleted_at_ms: None,
+            last_refresh_error: None,
         };
         let e2 = Entry {
             id: "b".into(),
@@ -702,6 +708,7 @@ mod tests {
             refresh_interval_sec: Some(3600),
             last_refresh_ms: None,
             deleted_at_ms: None,
+            last_refresh_error: None,
         };
         e1.last_refresh_ms = Some(999);
         let json = export_entries_json(&[e1.clone(), e2]).unwrap();

@@ -820,6 +820,7 @@ mod tests {
             refresh_interval_sec: None,
             last_refresh_ms: None,
             deleted_at_ms: None,
+            last_refresh_error: None,
         }
     }
 

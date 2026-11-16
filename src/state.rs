@@ -49,6 +49,11 @@ pub struct Entry {
     pub refresh_interval_sec: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh_ms: Option<i64>,
+    /// 最近一次拉取失败原因（remote；成功拉取即清）。UI 区分「从未尝试」（等待
+    /// 首次拉取）与「一直在失败」（内联红字 + 30s 自动重试说明）——R5 UE 走查 #3：
+    /// 首拉失败曾无限期显示「等待首次拉取…」假死，失败只进 10s 新鲜期状态栏
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh_error: Option<String>,
     /// 已废弃（v0.5 移除回收站，ui-style.md §8.7）：仅保留 serde 兼容**读取**用于旧
     /// config 迁移——带时间戳的软删残留条目在 `store::load_or_import` 加载时物理移除；
     /// 运行期恒 None，序列化恒跳过（`skip_serializing`）
@@ -577,6 +582,7 @@ impl App {
             url,
             refresh_interval_sec,
             last_refresh_ms: None,
+            last_refresh_error: None,
             deleted_at_ms: None,
         };
         {
@@ -749,6 +755,7 @@ mod tests {
             refresh_interval_sec: None,
             last_refresh_ms: None,
             deleted_at_ms: None,
+            last_refresh_error: None,
         }
     }
 
