@@ -42,7 +42,8 @@ rust-switchhosts/
 │   ├── mcp.rs          # axum JSON-RPC /mcp + 11 工具分发 + 生命周期 supervisor
 │   ├── resolve.rs      # DNS 解析共享层（GUI「验证解析」与 MCP resolve_hostnames 共用）
 │   ├── tray.rs         # 托盘图标与菜单
-│   ├── theme.rs        # 深浅双 Style + 设计 token + 系统 Segoe/MDL2 加载（Inter 兜底）+ palette
+│   ├── theme.rs        # 视觉门面：egui-fluent2 主题层转发 + install_styles 装配包装
+│                       #   + 项目特有件（hosts 语法高亮、filled_button/toggle_switch/focus_ring）
 │   ├── ui.rs           # eframe 主窗口（自绘标题栏 + 左列 + 编辑区 + 状态栏 + 弹窗）
 │   ├── win.rs          # Windows 杂项（单实例 mutex、schtasks 自启、热键线程等）
 │   └── testutil.rs     # 测试专用环境（cfg(test)，重定向 config/hosts/快照路径）
@@ -177,8 +178,8 @@ review 多轮进行，每轮都是**全量**无前提 review——冷读当前�
 
 | 层 | 例子 | 住处 |
 |---|---|---|
-| 颜色 token（随主题变） | accent #0078D4、hover_bg、pressed_bg | `theme.rs` 的 Palette（深浅各一份）+ ui-style.md §2 |
-| 共享几何/动效常量（不随主题变） | 标题栏 36px、左列 300px、防抖 800ms、焦点环 | `theme.rs` / `ui.rs` 顶部具名常量 + ui-style.md 对应节 |
+| 颜色 token（随主题变） | accent #0078D4、hover_bg、pressed_bg | **egui-fluent2 `palette.rs` 的 Palette**（path 依赖，深浅各一份）+ ui-style.md §2；项目特有 syntax 两色住 `theme.rs` SyntaxColors |
+| 共享几何/动效常量（不随主题变） | 标题栏 36px、左列 300px、防抖 800ms、焦点环 | egui-fluent2（`style.rs` 装配值；`spec.rs` 具名常量随库控件重建接线）+ `theme.rs` 项目专有常量（焦点环宽 1.5px 等，阶段二随件迁库）+ `ui.rs` 顶部具名常量（布局/控件专有）+ ui-style.md 对应节 |
 | 控件/局部专有规格 | 验证面板列宽、Spinner 占位 26×26 | 控件代码旁具名常量 + ui-style.md §8 控件规格 |
 
 ### 7.2 正典同步义务

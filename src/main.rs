@@ -184,8 +184,15 @@ fn run() -> Result<()> {
             app_for_ui.waker.set(cc.egui_ctx.clone());
             // 系统 Segoe/MDL2 字体链安装（ui-style.md §8.1，setup 阶段避免首帧
             // 闪烁）；字体职责归启动序而非 UiApp——快照测试宿主不装系统字体
-            // 保持确定性（AGENTS.md §6.1）
-            crate::theme::install_fonts(&cc.egui_ctx);
+            // 保持确定性（AGENTS.md §6.1）。库版装链 + Inter 兜底字节经
+            // FontFallback 传入（theme.rs 只留字节常量）
+            egui_fluent2::install_fonts(
+                &cc.egui_ctx,
+                &egui_fluent2::FontFallback {
+                    regular: Some(crate::theme::INTER_REGULAR),
+                    bold: Some(crate::theme::INTER_SEMIBOLD),
+                },
+            );
             match ui::UiApp::new(app_for_ui, flag_for_ui, &cc.egui_ctx) {
                 Ok(u) => Ok(Box::new(u) as Box<dyn eframe::App>),
                 Err(e) => Err(format!("初始化托盘/界面失败: {e:#}").into()),

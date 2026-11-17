@@ -53,6 +53,7 @@
 | 回收站 | **移除**（2026-11-15 v0.5，用户拍板「不要回收站」）：删除 = 确认后物理删除（不可恢复）；MCP 12→11（restore_entry 移除、delete_entry 硬删、update_remote_settings→update_entry 部分更新）；`deleted_at_ms` 字段退役（仅 serde 兼容读取 + 加载清理）；误删兜底 = hosts.bak 滚动备份（ui-style.md §8.5） |
 | 导入 | 双格式自动识别 + 追加合并（2026-11-15 v0.5）：纯 hosts 文本 → 1 条 local 条目（业界通用格式）；本工具归档 JSON → 逐条追加（id 冲突重生成 UUID）；均预览确认，**不覆盖现有条目、不动 settings**；MCP 不暴露（ui-style.md §8.5） |
 | 区块外部修改冲突 | 检测（快照 `hosts.last` 落盘逐字节比对，2026-11-16 R5b 用户确认遗留清单）+ **GUI=Ask**（跳写 + 模态三选：覆盖重写/导入为条目/暂不处理）+ **MCP/模态解决=Overwrite**（备份先行、响应显式回告）+ 退出 flush=Ask；真首跑无快照为唯一盲写窗口（已接受残余风险）；冲突期操作沿用既有 apply 失败语义、实际写盘成功统一收敛清除——细则见 hosts-merge.md §5.3 与 docs/r5b-plan.md §2 |
+| UI 组件库 | **自研库 egui-fluent2 接入**（2026-11-17）：Fluent 2 主题与控件子集提炼为独立自用库（GitHub Momojie-S/egui-fluent2，同机 `../egui-fluent2`），本项目以 path 依赖消费；主题层单一真源在库（palette/双 Style/字体装链/图标码位），theme.rs 瘦身为门面：转发 + 项目装配包装（`install_styles` 转发后修三槽位：`selection.bg_fill`/`selection.stroke` 整对恢复现状——该槽双职兼选中文本前景与聚焦 TextEdit 边框，accent 实底演进只能成对采、随阶段二 text_edit 迁移裁定；`popup_shadow` 恢复 egui 基线——弹窗阴影裁定延续；`text_cursor`=accent 为唯一采纳演进）+ 项目特有件；控件层随库「一组件一迭代」重建逐个迁移（阶段二，每组件一个 change，装配差异点届时逐项重审）。库稳定后 path 切 git 锁版本 |
 
 ## 4. 架构总览
 
@@ -82,13 +83,13 @@
 | `mcp.rs` | axum `POST /mcp` JSON-RPC + 11 个工具分发 | 工具集 = GUI 可操作内容（设置类不进 MCP）；规范见 mcp-api.md，含单测 |
 | `resolve.rs` | DNS 解析共享层（GUI「验证解析」与 MCP `resolve_hostnames` 共用；去重/50 上限/5s 超时/判定纯函数） | r5b-plan §3，2026-11-16 自 mcp.rs 抽取，工具契约零改动 |
 | `tray.rs` | tray-icon 构建与菜单（每条目 CheckMenuItem 开关、打开窗口、刷新全部、退出） | 官方 egui.rs 示例模式 |
-| `theme.rs` | 视觉主题：深浅双 Style 构造、设计 token（ui-style.md §2/§8）、系统 Segoe/MDL2 字体运行时加载（Inter 打包兜底）、MDL2 码位常量、palette 手绘取色、toggle_switch | state 层只存偏好；egui 副作用在 setup + logic()；图标一律 Proportional 族渲染 |
+| `theme.rs` | 视觉门面：转发 egui-fluent2 主题层（palette/双 Style/图标码位；字体装链经 main.rs 直调库）+ 装配包装 `install_styles`（转发后修三槽位：`selection.bg_fill`/`selection.stroke` 整对恢复现状、`popup_shadow` 恢复 egui 基线；`text_cursor`=accent 采库版）+ 项目特有件（hosts 语法高亮 token SyntaxColors 与 hosts_line_job、filled_button、toggle_switch、paint_focus_ring 自门控实现——后三者库重建对应组件后迁出） | state 层只存偏好；egui 副作用在 setup + logic()；图标一律 Proportional 族渲染（规则真源在库） |
 | `ui.rs` | eframe 主窗口 | 交互见 §10 |
 | `win.rs` | Windows 杂项：单实例 mutex、schtasks 开机自启（`/RL HIGHEST`）、UAC 状态检查、全局热键线程（Alt+Shift+S，HotkeyHandle 停止句柄） | 自启与热键开关放 UI 设置区 |
 
 ## 6. 依赖（实现时取 crates.io 当前最新稳定版，不在文档锁版本）
 
-eframe（egui）、tray-icon、tokio、axum、reqwest（rustls-tls）、serde + serde_json、anyhow、log + env_logger（日志文件写 `%APPDATA%\rust-switchhosts\logs`）、dirs、uuid（v4）、chrono（时间展示）、futures（join_all 并发解析）、rfd（导入/导出对话框，最新稳定线）、embed-manifest + embed-resource（build.rs 用）、windows-sys（单实例/提权检查/消息框/全局热键）、tower（dev-dependency，axum oneshot 测试用）。（v0.5：egui_material_icons 已移除——图标改系统 segmdl2.ttf，ui-style.md §8.1）
+eframe（egui）、tray-icon、tokio、axum、reqwest（rustls-tls）、serde + serde_json、anyhow、log + env_logger（日志文件写 `%APPDATA%\rust-switchhosts\logs`）、dirs、uuid（v4）、chrono（时间展示）、futures（join_all 并发解析）、rfd（导入/导出对话框，最新稳定线）、embed-manifest + embed-resource（build.rs 用）、windows-sys（单实例/提权检查/消息框/全局热键）、tower（dev-dependency，axum oneshot 测试用）、egui-fluent2（path 依赖 `../egui-fluent2`，自研 Fluent 2 主题与控件子集；传递依赖仅 egui + log，树内已有——零新增；同 egui 0.37 线，升版与 egui 同步，见 §3 GUI 版本策略）。（v0.5：egui_material_icons 已移除——图标改系统 segmdl2.ttf，ui-style.md §8.1）
 
 cargo（1.100+）默认对未使用依赖告警，构建时留意清理，作为 AGENTS.md §4.7「依赖保持精简」的例行检查手段。
 

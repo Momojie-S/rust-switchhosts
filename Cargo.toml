@@ -28,8 +28,10 @@ eframe = { version = "0.37", default-features = false, features = [
     "web_screen_reader",
 ] }
 egui = "0.37"
-# Material Symbols 单色图标字体（ui-style.md §4）：egui ^0.37 已核实。
-# compressed：字体惰性解压内嵌（原字体 1.8MB，评审 P1-2——AGENTS §4.7 轻量原则）
+# 自研 Fluent 2（Win11）主题与控件子集（docs/design.md §3 决策表）：
+# 同 egui 0.37、传递依赖仅 egui + log（树内已有，零新增）；path 依赖跟随
+# 库工作区（同机共迭代），库稳定后切 git 锁版本
+egui-fluent2 = { path = "../egui-fluent2" }
 
 tray-icon = "0.26"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }

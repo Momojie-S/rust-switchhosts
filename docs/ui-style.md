@@ -32,9 +32,12 @@
 
 ## 2. 设计 Token（实现验收标准）
 
-> **v0.5 注（ui-style §8 覆盖）**：accent 系列与选中样式以 §8.2 为准——accent dark
-> `#0078D4`/light `#005FB8`、选中 = 淡 accent 底 + 左缘 3px 条（非本表 selected.bg/2px 条）；
-> 本表其余 token 仍有效。
+> **v0.6 注（库真源）**：色板实现真源 = 自研库 egui-fluent2 `palette.rs`（path 依赖，
+> design.md §3），本表为引用（逐字一致为持续同步义务）。accent 系列以 §8.2 为准
+> （dark `#0078D4` / light `#005FB8`）。`visuals.selection` 槽位语义随库接入**不变**
+> （bg=`selected.bg` 淡底、stroke=accent 兼选中文本前景与聚焦 TextEdit 边框——该槽双职，
+> 库版「accent 实底 + 白字」成对演进经项目装配包装恢复现状，待阶段二 text_edit 迁移时
+> 重裁定）；唯一采纳演进 = `text.cursor` = accent。
 
 ### 2.1 深色主题（默认）
 
@@ -44,8 +47,9 @@
 | `panel.bg` | `#1d1f22` | `visuals.panel_fill` |
 | `input.bg`（下沉层） | `#131416` | `visuals.extreme_bg_color`（TextEdit/滚动条；0.37 的 `text_edit_bg_color` 缺省取它） |
 | `hover.bg` | `#26282c` | `widgets.hovered.weak_bg_fill` |
-| `selected.bg` | `#2b2e33` | `visuals.selection.bg_fill`（0.37 语义含 selectable_label 选中行） |
+| `selected.bg` | `#1b3345` | `visuals.selection.bg_fill`（0.37 语义含 selectable_label 选中行） |
 | `selection.fg / focus.ring` | = `accent` | `visuals.selection.stroke`——**TextEdit 聚焦描边走此槽**（非 active 桶），兼选中文字色 |
+| `text.cursor` | = `accent` | `visuals.text_cursor.stroke`（文本框光标，1px accent——库 text-box 迭代定稿） |
 | `border.default` | `#2c2f33` | `widgets.{inactive,hovered}.bg_stroke`、`window_stroke` |
 | `border.focus` | `#3a3d42` | `widgets.active.bg_stroke`（按钮/交互件按下态描边） |
 | `border.strong` | `#3a3d42` | `widgets.noninteractive.bg_stroke`（分隔线/缩进线） |
@@ -53,7 +57,7 @@
 | `text.primary`（非交互区） | 同上 | `widgets.noninteractive.fg_stroke` |
 | `text.secondary` | `#9aa0a6` | `visuals.weak_text_color`（0.37 槽位；占位/hint/`ui.weak` 均走它） |
 | `text.muted` | `#5f6368` | **仅 palette 手绘位用**（禁用/占位性手绘文字）；egui 禁用态走 `disabled_alpha`（保持默认 0.5） |
-| `accent` | `#4c8dff` | `selection.stroke`/`hyperlink_color`/手绘指示/主按钮填充；hover 变体 `#5d99ff` 与淡底 `rgba(76,141,255,0.15)` 留给未来手绘位需要时使用（本轮 Palette 无此字段，避免无消费 token） |
+| `accent` | `#0078D4` | `selection.stroke`/`hyperlink_color`/手绘指示/主按钮填充 |
 | `accent.fg` | `#ffffff` | accent 底上的反白文字（主按钮 helper 用，egui 无 primary 槽位） |
 | `success` | `#3fb950` | apply 成功、MCP running、条目 on（Primer dark） |
 | `warning` | `#d29922` | 未保存修改、invalid_lines>0；同时落 `visuals.warn_fg_color` |
@@ -63,10 +67,10 @@
 | `code.bg` | `#1a1c1f` | `visuals.code_bg_color` |
 
 四态 widget 桶逐桶配置：inactive `weak_bg_fill` = `#1d1f22`、hovered `#26282c`、
-active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦的 accent 描边走
+active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修正：交互聚焦的 accent 描边走
 `selection.stroke`，不落 active 桶）；控件圆角 4px、窗口/菜单 8px（`window_corner_radius`/
 `menu_corner_radius`=8、`WidgetVisuals.corner_radius`=4，Fluent 2 双档规范）。
-主按钮（accent 填充）经 theme.rs 提供 helper（`Button::fill`），非全局机制。
+主按钮（accent 填充）走自绘 `filled_button`（hover 提亮 / pressed 压暗，§8.2），非全局机制。
 
 ### 2.2 浅色主题
 
@@ -76,12 +80,13 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
 | `panel.bg` | `#ffffff` |
 | `input.bg` | `#ffffff`（描边划界） |
 | `hover.bg` | `#eceef0` |
-| `selected.bg` | `#e8f0fe`（accent 淡底） |
-| `selection.fg / focus.ring` | `#0969da` |
+| `selected.bg` | `#ddebf8`（accent 淡底） |
+| `selection.fg / focus.ring` | `#005FB8` |
+| `text.cursor` | `#005FB8` |
 | `border.default / border.strong` | `#e1e3e6` / `#d0d3d8` |
 | `border.focus` | `#c9cdd3` |
 | `text.primary/secondary/muted` | `#24292f` / `#57606a` / `#6e7781` |
-| `accent / accent.fg` | `#0969da` / `#ffffff` |
+| `accent / accent.fg` | `#005FB8` / `#ffffff` |
 | `success/warning/danger` | `#1a7f37` / `#9a6700` / `#cf222e`（Primer light） |
 | `danger.press` | `#c42b1c` | 标题栏 ✕ hover（Win11 close 红，v0.5 §8.3；深浅同值） |
 | `faint.bg / code.bg` | `#f0f1f3` / `#f0f1f3` |
@@ -96,6 +101,9 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
   Monospace=13。semibold 经 Inter-SemiBold 字体族/按 TextStyle 绑定实现
 - 滚动条：保持 0.37 默认 floating ScrollStyle（悬浮、静止隐形、hover 展开），颜色随
   `extreme_bg_color`，不另行定制（留痕）
+- 弹层阴影：`window_shadow` / `popup_shadow` 均维持 egui 基线（§1 既有裁定延续；库版
+  popup_shadow=NONE 经项目装配包装恢复，不采纳，弹层阴影语义随阶段二 flyout/modal
+  迁移时重议）
 
 ## 3. 字体
 
@@ -103,6 +111,9 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
 > 命名族 `ui-bold`：segoeuib.ttf → 文件缺失回落 Inter-SemiBold，family 名不变）；
 > 安装机制本节仍有效；MDL2 图标装链顺序见 §8.1（本节「再 egui_material_icons::initialize」
 > 步骤作废）。
+> **v0.6 注**：安装机制实现真源 = 库 egui-fluent2 `fonts.rs`（`install_fonts(ctx,
+> &FontFallback)`，兜底字节由调用方传入、库不内嵌资产）；装链顺序与 add_font 铁律
+> 不变、随库。
 
 - **打包 Inter**（OFL 许可）：`assets/fonts/Inter-Regular.ttf` + `Inter-SemiBold.ttf`
   （约 +300KB/字重），**仅作 `include_bytes!` 源，不参与运行时文件读取**（单 exe 硬约束）
@@ -122,6 +133,7 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
 
 > **v0.5 注（§8.1 覆盖）**：图标改系统 segmdl2.ttf（MDL2 码位表见 §8.1）；egui_material_icons
 > 依赖移除；本节降级方案（文字按钮）由 §8.1 继承。
+> **v0.6 注**：码位表真源 = 库 egui-fluent2 `icons.rs`（项目 theme.rs `pub use` 转发）。
 
 - 引入 **egui_material_icons 0.9**（crates.io 核实 `egui ^0.37`；Material Symbols 单色
   线性图标字体；**原字体 1.8MB，启用 crate 的 compressed feature 惰性解压内嵌**——
@@ -219,9 +231,11 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
   ——开关语义走 `spawn_flip`（v0.3 已统一）
 - **条目行选中态**：整行 `Frame` 实心 `accent` 圆角胶囊（对齐原生 SwitchHosts 的大
   色块选中，弃 v0.3 的「淡底 + 左缘条」），选中行文字/图标 = `accent_fg`
-- **`hosts_line_job(line, palette) -> LayoutJob`**（纯函数，可单测）：hosts 行语法高亮
+- **`hosts_line_job(line, p, sc) -> LayoutJob`**（纯函数，可单测）：hosts 行语法高亮
   ——`#` 开头整行为注释色（`syntax.comment`）；非注释行首 token 为 IP → `syntax.ip`，
-  其余主机名 `text_primary`；`RUST_SWITCHHOSTS_CONTENT` 标记行 → accent 加粗
+  其余主机名 `text_primary`；`RUST_SWITCHHOSTS_CONTENT` 标记行 → accent 加粗。
+  语法两色 token（comment/ip）住项目侧 SyntaxColors（theme.rs），不进库 Palette——
+  hosts 专属语义
 - **token 增量**（§2.1/2.2 补两行）：`syntax.comment`（dark `#6a9955` / light
   `#3c8051`）、`syntax.ip`（dark `#61afef` / light `#0969da`）
 - **只读高亮代码视图** `draw_hosts_code_view`：ScrollArea 每行 `[行号(等宽右对齐,
@@ -261,13 +275,19 @@ active = `#2b2e33` + **border.focus 描边**（评审 P2-7 修正：交互聚焦
   （评审：保留「兜底依赖」与 unused-dependency 告警机制矛盾）；segmdl2.ttf 缺失 →
   图标位退化为纯文字按钮（§4 降级方案继承），tofu 不可接受
 - 已验证本机 SegUIVar.ttf / segmdl2.ttf 存在；SegFluent-Icons.ttf 不存在（24H2 部分
-  SKU 不带），用 MDL2 等价码位。码位表集中在 `theme.rs` 常量模块，仅保留有消费位的
-  条目（E713 齿轮 / E710 新增 / E74D 删除 / E72C 刷新 / E721 搜索 / E896 下载 /
-  E8B5 导入 / E774 globe / E7C3 页 / E7F4 显示器 / E70F 编辑铅笔 / E711 关闭 /
-  E706 亮度☀ / **E708 月亮🌙**——码位依据 [Microsoft Learn MDL2 字形表](https://learn.microsoft.com/en-us/windows/apps/design/iconography/segoe-ui-symbol-font)
+  SKU 不带），用 MDL2 等价码位。码位表真源 = egui-fluent2 `icons.rs`（项目 theme.rs
+  `pub use` 转发），仅保留有消费位的条目（E713 齿轮 / E710 新增 / E74D 删除 / E72C 刷新 /
+  E721 搜索 / E896 下载 / E8B5 导入 / E774 globe / E7C3 页 / E7F4 显示器 / E70F 编辑铅笔 /
+  E711 关闭 / E706 亮度☀ / **E708 月亮🌙** / **E921/E922/E923/E8BB 标题栏四钮** /
+  **E946 信息 ⓘ / E7BA 警告 ⚠ / E73E 对勾**（InfoBar 两档与验证解析面板）——码位依据
+  [Microsoft Learn MDL2 字形表](https://learn.microsoft.com/en-us/windows/apps/design/iconography/segoe-ui-symbol-font)
   + 本机 cmap 实测；2026-11-15 复核纠错：E971 是 ChevronUpMed 上箭头，月亮 = E708 QuietHours）
 - **accent**：深色 `#0078D4` / **浅色 `#005FB8`**（Win11 系统强调蓝，用户选蓝）；hover/淡底派生。
   「读注册表跟随系统主题色」列为后续增强
+- **文本光标与选区（2026-11-17 随库接入生效）**：`text_cursor` = accent 1px（唯一采纳
+  演进）；`visuals.selection` 整对维持现状（bg=淡 selected_bg 底、stroke=accent 兼选中
+  文字前景与聚焦 TextEdit 边框——库版 accent 实底成对演进经项目装配恢复现状，待阶段二
+  原生 TextEdit 迁库版 text_edit 时重裁定）；`popup_shadow` 维持 egui 基线（裁定延续）
 - 窗口默认 **1080×720**
 
 ### 8.2 控件规格
