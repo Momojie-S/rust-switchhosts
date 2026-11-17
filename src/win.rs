@@ -287,7 +287,18 @@ mod tests {
         let waker = Arc::new(crate::state::Waker::default());
         let flag = Arc::new(AtomicBool::new(false));
 
-        let h1 = spawn_hotkey_thread(waker.clone(), flag.clone()).expect("首次注册应成功");
+        let h1 = match spawn_hotkey_thread(waker.clone(), flag.clone()) {
+            Ok(h) => h,
+            // 全局热键是系统级单例资源，测试无法隔离环境：1409 = 已被其他程序
+            // 占用（含本机真实例）→ 显式跳过并留输出，不静默；其他错误照常失败
+            Err(e) if e.contains("1409") => {
+                eprintln!(
+                    "跳过本测：Alt+Shift+S 已被其他程序占用（环境噪音，非代码缺陷）: {e}"
+                );
+                return;
+            }
+            Err(e) => panic!("首次注册因非占用原因失败: {e}"),
+        };
         assert_ne!(h1.thread_id, 0);
         h1.stop();
         // 停止后立刻再注册（若注销未生效会因占用而失败）

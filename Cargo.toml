@@ -60,8 +60,9 @@ embed-resource = "2"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 # UI 快照回归（AGENTS.md §6.1）：与 egui 严格同版（跨版不保渲染一致）；
-# wgpu 与主渲染器同选型（glow 在 RDP 会话崩，egui #2573）
-egui_kittest = { version = "0.37", features = ["snapshot", "wgpu"] }
+# wgpu 与主渲染器同选型（glow 在 RDP 会话崩，egui #2573）；eframe 支持
+# build_eframe（App 级状态注入快照宿主，Frame 由 kittest 自造）
+egui_kittest = { version = "0.37", features = ["snapshot", "wgpu", "eframe"] }
 
 [profile.release]
 strip = true

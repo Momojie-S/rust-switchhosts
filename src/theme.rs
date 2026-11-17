@@ -537,7 +537,8 @@ pub fn hosts_line_job(line: &str, p: &Palette) -> egui::text::LayoutJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, PoisonError};
+    use crate::testutil;
+
     use egui::TextStyle;
 
     #[test]
@@ -646,11 +647,6 @@ mod tests {
 
     use egui_kittest::kittest::{NodeT, Queryable};
 
-    /// wgpu 无头设备并行创建在本机会驱动级崩溃（STATUS_ACCESS_VIOLATION，RDP
-    /// 会话对并发 GPU 实例敏感）——快照渲染经此锁全局串行；断言测试不渲染、
-    /// 不受影响（范本同款，egui-fluent2 tests/check_box.rs）
-    static RENDER_LOCK: Mutex<()> = Mutex::new(());
-
     fn button_harness(theme: egui::Theme) -> egui_kittest::Harness<'static, u32> {
         egui_kittest::Harness::builder()
             .with_size(egui::vec2(180.0, 64.0))
@@ -672,7 +668,7 @@ mod tests {
 
     #[test]
     fn t_snapshot_filled_button_dark() {
-        let _g = RENDER_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _g = testutil::render_lock();
         let mut h = button_harness(egui::Theme::Dark);
         h.step();
         h.snapshot("filled-button-dark");
@@ -684,7 +680,7 @@ mod tests {
 
     #[test]
     fn t_snapshot_filled_button_light() {
-        let _g = RENDER_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let _g = testutil::render_lock();
         let mut h = button_harness(egui::Theme::Light);
         h.step();
         h.snapshot("filled-button-light");

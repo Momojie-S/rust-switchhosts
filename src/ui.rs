@@ -217,7 +217,8 @@ const TRAY_HIDDEN_TIP: &str = "rust-switchhosts — 已驻留托盘，左键图�
 
 pub struct UiApp {
     app: App,
-    tray: Tray,
+    /// 托盘句柄（None = headless 快照宿主，kittest build_eframe 无托盘环境）
+    tray: Option<Tray>,
     /// 托盘菜单项 id 字符串 → entry id（托盘菜单重建后刷新）
     id_map: HashMap<String, String>,
     /// 上次托盘菜单重建时的条目签名
@@ -267,6 +268,10 @@ pub struct UiApp {
     flip_failed: Arc<StdMutex<Option<(String, std::time::Instant)>>>,
     /// 冲突模态动作进行中（覆盖重写/导入异步期禁用按钮，防双发）
     conflict_in_flight: bool,
+    /// 冲突模态 expected 折叠自管状态：模态 Area id 每帧新（egui 0.37 Modal 无
+    /// 固定 id 通道），CollapsingHeader 的 id_salt 相对父 id → 开合态跨帧不保持，
+    /// 自管字段补保持
+    conflict_expected_open: bool,
     /// 冲突模态动作失败红字（async 经 conflict_result 回传；pending 清除即复位）
     conflict_action_error: Option<String>,
     /// 冲突模态动作结果回传（Some=错误文案；成功时 pending 由 state 层收敛清除，
@@ -395,15 +400,37 @@ impl UiApp {
         hotkey_flag: Arc<std::sync::atomic::AtomicBool>,
         ctx: &Context,
     ) -> anyhow::Result<Self> {
+        // 托盘（须主线程，eframe AppCreator 内；失败显式报错不静默降级）
+        let tray = Tray::new()?;
+        let id_map = tray.rebuild_menu(&app);
+        Self::new_common(app, hotkey_flag, ctx, Some(tray), id_map)
+    }
+
+    /// 快照测试宿主（kittest `build_eframe`）：无托盘（测试进程不建托盘）、
+    /// 不装系统字体（AGENTS.md §6.1 确定性规则——字体安装职责归 main 启动序）
+    #[cfg(test)]
+    pub fn new_headless(
+        app: App,
+        hotkey_flag: Arc<std::sync::atomic::AtomicBool>,
+        ctx: &Context,
+    ) -> anyhow::Result<Self> {
+        Self::new_common(app, hotkey_flag, ctx, None, HashMap::new())
+    }
+
+    fn new_common(
+        app: App,
+        hotkey_flag: Arc<std::sync::atomic::AtomicBool>,
+        ctx: &Context,
+        tray: Option<Tray>,
+        id_map: HashMap<String, String>,
+    ) -> anyhow::Result<Self> {
         // 主题安装（ui-style.md §8.1，setup 阶段完成避免首帧闪烁）：
-        // 系统 Segoe/MDL2（Inter 兜底）→ 深浅双 Style → 按 settings 偏好生效
-        theme::install_fonts(ctx);
+        // 深浅双 Style → 按 settings 偏好生效；系统 Segoe/MDL2 字体链由
+        // main 启动序安装（快照测试不装，保持内置字体确定性）
         theme::install_styles(ctx);
         let applied_theme = app.read_state().settings.theme;
         theme::apply_preference(ctx, to_theme_preference(applied_theme));
 
-        let tray = Tray::new()?;
-        let id_map = tray.rebuild_menu(&app);
         let signature = app.entries_signature();
         // 初始选中第一个条目
         let selected_id = app.read_state().entries.iter().next().map(|e| e.id.clone());
@@ -435,6 +462,7 @@ impl UiApp {
             tray_dirty_flag: Arc::new(StdMutex::new(false)),
             flip_failed: Arc::new(StdMutex::new(None)),
             conflict_in_flight: false,
+            conflict_expected_open: false,
             conflict_action_error: None,
             conflict_result: Arc::new(StdMutex::new(None)),
             verify_in_flight: Arc::new(StdMutex::new(None)),
@@ -536,8 +564,18 @@ impl UiApp {
     // ------------------------------------------------------------------
 
     fn poll_tray_events(&mut self, ctx: &Context) {
+        // headless 快照宿主无托盘：菜单事件无从产生，直接跳过
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        // 先收集（resolve 需不可变借 self），后处理（臂内 show_window/quit 需
+        // 可变借 self，不能在 tray 借用作用域内 match）
+        let mut actions = Vec::new();
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            match self.tray.resolve(&self.id_map, &ev) {
+            actions.push(tray.resolve(&self.id_map, &ev));
+        }
+        for action in actions {
+            match action {
                 TrayAction::ToggleEntry(id) => {
                     let app = self.app.clone();
                     let err = self.last_error.clone();
@@ -609,7 +647,9 @@ impl UiApp {
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.window_visible = true;
         // 唤回即还原托盘提示（隐藏期的指路 tooltip 用完即撤）
-        self.tray.set_tooltip("rust-switchhosts");
+        if let Some(tray) = &self.tray {
+            tray.set_tooltip("rust-switchhosts");
+        }
     }
 
     /// 退出（托盘「退出」）：local 编辑稿**同步**写进 state → persist_sync →
@@ -657,7 +697,9 @@ impl UiApp {
         let dirty = *self.tray_dirty_flag.lock().expect("tray_dirty");
         let sig = self.app.entries_signature();
         if sig != self.last_signature || dirty {
-            self.id_map = self.tray.rebuild_menu(&self.app);
+            if let Some(tray) = &self.tray {
+                self.id_map = tray.rebuild_menu(&self.app);
+            }
             self.last_signature = sig;
             *self.tray_dirty_flag.lock().expect("tray_dirty") = false;
         }
@@ -1023,6 +1065,7 @@ impl UiApp {
                     10.0,
                     p.danger_press,
                     true,
+                    "关闭窗口",
                 )
                 .on_hover_text("隐藏到托盘（不退出）")
                 .clicked()
@@ -1043,6 +1086,7 @@ impl UiApp {
                     10.0,
                     p.hover_bg,
                     false,
+                    "最大化 / 还原",
                 )
                 .on_hover_text("最大化 / 还原")
                 .clicked()
@@ -1058,6 +1102,7 @@ impl UiApp {
                     10.0,
                     p.hover_bg,
                     false,
+                    "最小化",
                 )
                 .on_hover_text("最小化")
                 .clicked()
@@ -1091,6 +1136,7 @@ impl UiApp {
                     13.0,
                     p.hover_bg,
                     false,
+                    tip,
                 )
                 .on_hover_text(tip)
                 .clicked()
@@ -1679,9 +1725,17 @@ impl UiApp {
             egui::pos2(close_x, rect.center().y - CLOSE_SIZE / 2.0),
             egui::Vec2::splat(CLOSE_SIZE),
         );
-        if caption_button_at(ui, close_rect, theme::icon::CLOSE, 10.0, p.hover_bg, false)
-            .on_hover_text("关闭")
-            .clicked()
+        if caption_button_at(
+            ui,
+            close_rect,
+            theme::icon::CLOSE,
+            10.0,
+            p.hover_bg,
+            false,
+            "关闭首启提示",
+        )
+        .on_hover_text("关闭")
+        .clicked()
         {
             self.app.write_state().startup_notice = None;
         }
@@ -1844,6 +1898,15 @@ impl UiApp {
                             .desired_width(ui.available_width())
                             .show(ui)
                             .response;
+                        // 可访问性名：egui 内建 multiline 不自带 label（读屏/kittest
+                        // 均不可辨），补「条目正文」语义名
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::TextInput,
+                                true,
+                                "条目正文",
+                            )
+                        });
                         changed_this_frame = resp.changed();
                     }
                 });
@@ -2653,9 +2716,10 @@ impl UiApp {
                 });
             // 本工具上次写入的区块（expected）折叠预览：用户可肉眼对比两侧差异
             // （设计 §2.4「写明谁检测到什么」的内容层兑现；此前 expected_block
-            // 无 UI 读者成死重，审计 dead_code ②）
-            egui::CollapsingHeader::new("本工具上次写入的区块（展开对比）")
+            // 无 UI 读者成死重，审计 dead_code ②）。开合态自管（见字段注）
+            let collapsing = egui::CollapsingHeader::new("本工具上次写入的区块（展开对比）")
                 .id_salt("conflict-expected-preview")
+                .open(Some(self.conflict_expected_open))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .max_height(180.0)
@@ -2667,6 +2731,18 @@ impl UiApp {
                             }
                         });
                 });
+            if collapsing.header_response.clicked() {
+                self.conflict_expected_open = !self.conflict_expected_open;
+            }
+            // 可访问性名：CollapsingHeader 的三角钮 egui 内建不带 label（读屏/
+            // kittest 均不可辨），补标题语义名
+            collapsing.header_response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    "本工具上次写入的区块（展开对比）".to_string(),
+                )
+            });
             if let Some(e) = &self.conflict_action_error {
                 ui.colored_label(p.danger, format!("操作失败：{e}"));
             }
@@ -3669,6 +3745,7 @@ fn caption_button_at(
     size: f32,
     hover_fill: egui::Color32,
     is_close: bool,
+    label: &str,
 ) -> egui::Response {
     let resp = ui.allocate_rect(rect, Sense::click());
     let p = theme::palette(ui.ctx().theme());
@@ -3696,7 +3773,7 @@ fn caption_button_at(
         text_color,
     );
     theme::paint_focus_ring(ui, &resp, rect, 0);
-    resp.widget_info(|| egui::WidgetInfo::new(egui::Role::Button));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.to_string()));
     resp
 }
 
@@ -3956,7 +4033,9 @@ impl eframe::App for UiApp {
                 self.window_visible = false;
                 // 隐藏后托盘 tooltip 指路（否则托盘只显示项目名，用户不知道
                 // 程序还活着、左键可唤回）
-                self.tray.set_tooltip(TRAY_HIDDEN_TIP);
+                if let Some(tray) = &self.tray {
+                    tray.set_tooltip(TRAY_HIDDEN_TIP);
+                }
             } else {
                 self.show_window(ctx);
             }
@@ -3968,7 +4047,9 @@ impl eframe::App for UiApp {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.window_visible = false;
-            self.tray.set_tooltip(TRAY_HIDDEN_TIP);
+            if let Some(tray) = &self.tray {
+                tray.set_tooltip(TRAY_HIDDEN_TIP);
+            }
         }
 
         // 兜底重绘：保证托盘事件被及时 poll（design.md §4）
@@ -3990,5 +4071,238 @@ impl eframe::App for UiApp {
         self.draw_import_error(ui);
         self.draw_settings_dialog(ui);
         self.draw_export_window(ui);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App 级状态注入快照（AGENTS.md §6.1 UI 面验收口径，kittest build_eframe）：
+// App 状态经 write_state 注入，全窗渲染出快照 + 构造事件断言交互；不依赖真
+// 窗口、不造 fixture 文件。基准图入库 tests/snapshots/，UPDATE_SNAPSHOTS=true
+// 重生成。确定性：内置字体（new_headless 不装系统字体）+ allow_missing_glyphs
+//（CJK/图标替换形）+ install_styles；主题由注入的 settings.theme 驱动
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::state::ConflictInfo;
+    use crate::testutil;
+    use egui_kittest::kittest::Queryable;
+
+    /// headless UiApp harness（kittest build_eframe：Frame 由 kittest 自造，不开
+    /// 真窗口）。调用方持 io_lock + render_lock 至测试尾
+    fn app_harness(
+        entries: Vec<Entry>,
+        theme_pref: ThemePref,
+    ) -> egui_kittest::Harness<'static, UiApp> {
+        let mut config = crate::state::Config {
+            entries,
+            ..Default::default()
+        };
+        config.settings.theme = theme_pref;
+        config.settings.mcp_enabled = false;
+        let handle = tokio::runtime::Handle::current();
+        let (settings_tx, _settings_rx) = tokio::sync::watch::channel(config.settings.clone());
+        let app = App::new(config, handle, settings_tx, crate::remote::new_client());
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1080.0, 720.0))
+            .allow_missing_glyphs()
+            .with_context_setup(theme::install_styles)
+            .build_eframe(move |cc| {
+                UiApp::new_headless(app, flag, &cc.egui_ctx).expect("headless UiApp 构造失败")
+            })
+    }
+
+    fn local_entry(id: &str, title: &str, content: &str, on: bool) -> Entry {
+        Entry {
+            id: id.to_string(),
+            title: title.to_string(),
+            kind: EntryKind::Local,
+            on,
+            content: content.to_string(),
+            url: None,
+            refresh_interval_sec: None,
+            last_refresh_ms: None,
+            deleted_at_ms: None,
+            last_refresh_error: None,
+        }
+    }
+
+    /// 手写一段标记区块文本（快照只作展示，格式不参与判定）
+    fn marked_block(content_line: &str) -> String {
+        let entries = [crate::hosts::RenderEntry {
+            title: "预览",
+            origin: crate::hosts::Origin::Local,
+            content: content_line,
+        }];
+        crate::hosts::render_block(&entries)
+    }
+
+    #[tokio::test]
+    async fn t_snapshot_app_startup_imported_dark() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![
+                local_entry("a1", "开发环境", "127.0.0.1 dev.local", true),
+                local_entry("a2", "测试环境", "127.0.0.2 test.local", false),
+            ],
+            ThemePref::Dark,
+        );
+        h.state_mut().app.write_state().startup_notice = Some(
+            crate::store::StartupLoad::Imported {
+                entries: 3,
+                remote_pending: 1,
+            },
+        );
+        h.step();
+        h.snapshot("app-startup-imported-dark");
+        // 交互断言：✕ 关闭 → startup_notice 清空（第 1 层）
+        h.get_by_label("关闭首启提示").click();
+        h.run();
+        assert!(
+            h.state_mut().app.read_state().startup_notice.is_none(),
+            "InfoBar ✕ 应清空 startup_notice"
+        );
+    }
+
+    #[tokio::test]
+    async fn t_snapshot_app_startup_failed_dark() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        h.state_mut().app.write_state().startup_notice = Some(
+            crate::store::StartupLoad::ImportFailed {
+                reason: "旧版条目树非法: tree.json".to_string(),
+            },
+        );
+        h.step();
+        h.snapshot("app-startup-failed-dark");
+    }
+
+    #[tokio::test]
+    async fn t_snapshot_app_conflict_modal_dark() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        // 跳过首帧 startup apply（写盘成功会统一收敛，把注入的 pending 冲掉）
+        h.state_mut().startup_apply_done = true;
+        h.state_mut().app.write_state().pending_conflict = Some(ConflictInfo {
+            disk_block: Some(marked_block("127.0.0.1 disk-now.local")),
+            expected_block: Some(marked_block("127.0.0.1 last-write.local")),
+        });
+        h.step();
+        h.step();
+        // 新出现的 Area（模态）首帧可能落在 sizing/discard pass，快照前补一帧
+        h.snapshot("app-conflict-modal-dark");
+        // 展开态快照走状态注入：CollapsingHeader 的 clicked 在 headless 事件注入
+        // 下不翻转（kittest 事件时序与 egui 折叠头兼容缺口，实机点击正常）——
+        // 真实点击交互归实机第 3 层验证（r5b-plan §8.1 留痕）；「暂不处理」钮的
+        // 构造点击已证有效（下方断言），点击机制本身有覆盖
+        h.state_mut().conflict_expected_open = true;
+        h.run();
+        h.snapshot("app-conflict-expected-expanded-dark");
+        // 暂不处理 → dismissed 置位、pending 保留（状态栏待处理段依赖）
+        h.get_by_label("暂不处理").click();
+        h.run();
+        let st = h.state_mut().app.read_state();
+        assert!(
+            st.conflict_dismissed && st.pending_conflict.is_some(),
+            "暂不处理应置 dismissed 且 pending 保留（状态栏常驻）"
+        );
+    }
+
+    #[tokio::test]
+    async fn t_snapshot_app_dup_warning_dark() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![
+                local_entry("a1", "甲", "127.0.0.1 same.local", true),
+                local_entry("a2", "乙", "127.0.0.2 same.local", true),
+            ],
+            ThemePref::Dark,
+        );
+        // dup_warnings 与 apply_now 同源重算（真实 find_duplicate_hostnames 路径）
+        let mut st = h.state_mut().app.write_state();
+        let dup: Vec<crate::hosts::DupEntry<'_>> = st
+            .entries
+            .iter()
+            .filter(|e| e.on)
+            .map(|e| crate::hosts::DupEntry {
+                id: &e.id,
+                title: &e.title,
+                content: &e.content,
+            })
+            .collect();
+        st.dup_warnings = crate::hosts::find_duplicate_hostnames(&dup);
+        drop(st);
+        h.step();
+        h.snapshot("app-dup-warning-dark");
+    }
+
+    #[tokio::test]
+    async fn t_snapshot_app_verify_panel_dark() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        // 跳过首帧 apply（状态稳定）；验证结果直接注入（判定展示归本层，真
+        // DNS 端到端归第 3 层实机）
+        h.state_mut().startup_apply_done = true;
+        *h.state_mut().verify_result.lock().expect("verify_result") = Some(VerifyState {
+            entry_id: "a1".to_string(),
+            rows: vec![
+                VerifyRow {
+                    hostname: "dev.local".to_string(),
+                    expected: vec!["127.0.0.1".to_string()],
+                    verdict: crate::resolve::Verdict::Pass,
+                },
+                VerifyRow {
+                    hostname: "stale.local".to_string(),
+                    expected: vec!["127.0.0.1".to_string()],
+                    verdict: crate::resolve::Verdict::Mismatch(vec!["10.9.8.7".to_string()]),
+                },
+            ],
+            truncated_note: None,
+        });
+        h.step();
+        h.snapshot("app-verify-panel-dark");
+    }
+
+    #[tokio::test]
+    async fn t_snapshot_app_startup_nolegacy_light() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Light,
+        );
+        h.state_mut().app.write_state().startup_notice = Some(
+            crate::store::StartupLoad::NoLegacyEntries,
+        );
+        h.step();
+        h.snapshot("app-startup-nolegacy-light");
     }
 }

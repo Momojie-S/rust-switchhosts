@@ -8,10 +8,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 static IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static RENDER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// 串行化所有触碰共享文件（hosts/config/备份目录）的测试
 pub fn io_lock() -> MutexGuard<'static, ()> {
     IO_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// 串行化所有 wgpu 无头渲染（kittest 快照）：wgpu 设备并发创建在本机会驱动级
+/// 崩溃（STATUS_ACCESS_VIOLATION，RDP 会话对并发 GPU 实例敏感）——快照测试分居
+/// 多个模块（theme.rs / ui.rs），锁必须跨模块共享，放 testutil 单点
+pub fn render_lock() -> MutexGuard<'static, ()> {
+    RENDER_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|p| p.into_inner())
