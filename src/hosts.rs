@@ -144,6 +144,49 @@ pub fn strip_all_marker_lines(text: &str) -> String {
         .join("\n")
 }
 
+// ---------------------------------------------------------------------------
+// 「主机名 → 期望 IP」投影（r5b-plan §3.1，「验证解析」数据源）
+// ---------------------------------------------------------------------------
+
+/// 正文中的单条映射投影：hostname 已 lowercase 归一；同主机名多行合并
+/// expected（round-robin 交集判定用）
+#[derive(Debug, Clone, PartialEq)]
+pub struct MappingEntry {
+    pub hostname: String,
+    pub expected: Vec<String>,
+}
+
+/// 解析正文为映射投影：走 [`parse_host_line`] 单点判据（非法行/注释剔除）、
+/// 主机名 lowercase 归一、同条目内同主机名多行合并 expected、保持首现顺序
+pub fn parse_mappings(content: &str) -> Vec<MappingEntry> {
+    let mut out: Vec<MappingEntry> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for line in content.lines() {
+        let Some((ip, hosts)) = parse_host_line(line) else {
+            continue;
+        };
+        for h in hosts {
+            let key = h.to_ascii_lowercase();
+            match index.get(&key) {
+                Some(&i) => {
+                    let ip_s = ip.to_string();
+                    if !out[i].expected.contains(&ip_s) {
+                        out[i].expected.push(ip_s);
+                    }
+                }
+                None => {
+                    index.insert(key.clone(), out.len());
+                    out.push(MappingEntry {
+                        hostname: key,
+                        expected: vec![ip.to_string()],
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 合并：把渲染好的区块落进原 hosts 文本（hosts-merge.md §3）。
 ///
 /// 实现为「掩码标记」两段式：先在原始行序列上标记要删除的行区间（自有区块、
@@ -974,5 +1017,32 @@ mod tests {
         assert!(b2.starts_with(MANAGED_START));
         assert!(b2.contains("body"));
         assert!(!b2.contains("head"));
+    }
+
+    // -- 映射投影（r5b-plan §3.3，「验证解析」数据源）-------------------------
+
+    #[test]
+    fn t_parse_mappings() {
+        // 合法行提取；注释/空行/非法行剔除
+        let content = "# 注释\n127.0.0.1 A.Example.com\nbroken line\n300.1.2.3 bad.host\n\n1.2.3.4 b.local # 行尾\n1.2.3.4 a.example.com\n5.6.7.8 a.example.com";
+        let m = parse_mappings(content);
+        assert_eq!(
+            m,
+            vec![
+                MappingEntry {
+                    hostname: "a.example.com".into(),
+                    // 三行同主机名合并：127.0.0.1（首行）+ 1.2.3.4 + 5.6.7.8
+                    expected: vec!["127.0.0.1".into(), "1.2.3.4".into(), "5.6.7.8".into()],
+                },
+                MappingEntry {
+                    hostname: "b.local".into(),
+                    expected: vec!["1.2.3.4".into()],
+                },
+            ],
+            "小写归一、多行合并 expected、保持首现顺序"
+        );
+        // 空正文/全注释 → 空
+        assert!(parse_mappings("").is_empty());
+        assert!(parse_mappings("# only comment\n").is_empty());
     }
 }

@@ -186,6 +186,23 @@ struct RowVm {
     on: bool,
 }
 
+/// 「验证解析」单行结果（r5b-plan §3.2）
+#[derive(Clone)]
+struct VerifyRow {
+    hostname: String,
+    expected: Vec<String>,
+    verdict: crate::resolve::Verdict,
+}
+
+/// 验证结果面板状态（按条目 id 键控——切换条目即隐藏，不跨条目保留陈旧结果）
+#[derive(Clone)]
+struct VerifyState {
+    entry_id: String,
+    rows: Vec<VerifyRow>,
+    /// 主机名 >50 截断提示
+    truncated_note: Option<String>,
+}
+
 /// 系统 hosts 只读缓存状态（R3 P2#8）：Loading/Failed 哨兵杜绝读失败后每帧
 /// 重拉刷屏；Failed 内联展示 + 手动重试。失效走 apply_status.at_ms 比对
 /// （P2#7：GUI flip/编辑/导入与 MCP apply_hosts 同汇 apply_now，一处比对全覆盖）。
@@ -262,6 +279,10 @@ pub struct UiApp {
     /// 冲突模态动作结果回传（Some=错误文案；成功时 pending 由 state 层收敛清除，
     /// 模态自动消失，无需回传）
     conflict_result: Arc<StdMutex<Option<String>>>,
+    /// 「验证解析」进行中（全局单飞防重；值=正在验证的条目 id，行内 spinner 归属）
+    verify_in_flight: Arc<StdMutex<Option<String>>>,
+    /// 验证结果面板（✕ 关闭即取 None；条目 id 键控切换即隐藏）
+    verify_result: Arc<StdMutex<Option<VerifyState>>>,
     /// 左侧列表过滤框（大小写不敏感子串：标题/内容/url；仅作用于条目行 §8.4）
     filter: String,
     /// 全局热键触发标志（win.rs 线程置位，logic() swap 消费）
@@ -423,6 +444,8 @@ impl UiApp {
             conflict_in_flight: false,
             conflict_action_error: None,
             conflict_result: Arc::new(StdMutex::new(None)),
+            verify_in_flight: Arc::new(StdMutex::new(None)),
+            verify_result: Arc::new(StdMutex::new(None)),
             filter: String::new(),
             hotkey_flag,
             window_visible: true,
@@ -1619,7 +1642,7 @@ impl UiApp {
         // 状态徽章最长档「✗ 失败（详情见状态栏）」+行数+间距的定宽）
         ui.horizontal(|ui| {
             ui.label(icon_label(icon::PAGE, "", 15.0).color(p.text_secondary));
-            const TITLE_RESERVE: f32 = 300.0;
+            const TITLE_RESERVE: f32 = 380.0; // R5b ②：原 300 + 验证解析钮（状态徽章最长档+行数+钮+余量）
             let label_w = (ui.available_width() - TITLE_RESERVE).max(60.0);
             ui.allocate_ui(egui::Vec2::new(label_w, 20.0), |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate())
@@ -1649,12 +1672,21 @@ impl UiApp {
                 .map(|d| (d.text.lines().count(), d.text.len()))
                 .unwrap_or_else(|| (entry.content.lines().count(), entry.content.len()));
             ui.weak(format!("{lines} 行 · {bytes} B"));
+            // 「验证解析」（r5b-plan §3.2）：草稿正文优先——刚改完未落盘也能验
+            let draft_text = self
+                .drafts
+                .get(&entry.id)
+                .map(|d| d.text.clone())
+                .unwrap_or_else(|| entry.content.clone());
+            self.draw_verify_button(ui, &entry.id, draft_text);
         });
         ui.separator();
         // 跨条目重名内联警示（r5b-plan §1.4，内容区顶部）
         if let Some(w) = dup_warning_line(&self.app.read_state().dup_warnings, &entry.id) {
             ui.colored_label(p.warning, format!("⚠ {w}"));
         }
+        // 验证解析结果卡片（r5b-plan §3.2）
+        self.draw_verify_panel(ui, &entry.id);
 
         let mut changed_this_frame = false;
         // 无独立 footer：ScrollArea 占满标题行下全部剩余（滚动到底 = 内容底）
@@ -1758,10 +1790,13 @@ impl UiApp {
             {
                 refresh_clicked = true;
             }
+            // 「验证解析」（r5b-plan §3.2）：remote 验证缓存正文（只读）
+            self.draw_verify_button(ui, &entry.id, entry.content.clone());
             readonly_badge(ui);
             ui.add_space(4.0);
-            // 定宽截断（R4 N2）：RTL 行 truncate 吃满会把左侧图标/行数组顶出左缘
-            const TITLE_RESERVE: f32 = 220.0; // 图标 15 + 间距 + 行数 + 刷新时间 + 余量
+            // 定宽截断（R4 N2）：RTL 行 truncate 吃满会把左侧图标/行数组顶出左缘；
+            // R5b ② 加「验证解析」文字钮 → 预算加大（钮 ~84px，实机验收目测）
+            const TITLE_RESERVE: f32 = 300.0; // 图标 15 + 间距 + 行数 + 刷新时间 + 验证钮 + 余量
             let label_w = (ui.available_width() - TITLE_RESERVE).max(60.0);
             ui.allocate_ui(egui::Vec2::new(label_w, 20.0), |ui| {
                 ui.add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate())
@@ -1805,6 +1840,8 @@ impl UiApp {
         if let Some(w) = dup_warning_line(&self.app.read_state().dup_warnings, &entry.id) {
             ui.colored_label(p.warning, format!("⚠ {w}"));
         }
+        // 验证解析结果卡片（r5b-plan §3.2，与 local 编辑器同位）
+        self.draw_verify_panel(ui, &entry.id);
 
         // 无独立 footer：ScrollArea 占满标题行下全部剩余（滚动到底 = 内容底）
         egui::ScrollArea::vertical()
@@ -2555,8 +2592,7 @@ impl UiApp {
 
     /// 覆盖重写：Overwrite apply（备份先行，外部内容进 hosts.bak）。成功由
     /// state 层收敛清除 pending；失败红字留模态（按钮恢复可点）
-    fn conflict_overwrite(&mut self) {
-        if self.conflict_in_flight {
+    fn conflict_overwrite(&mut self) {        if self.conflict_in_flight {
             return;
         }
         self.conflict_in_flight = true;
@@ -2607,6 +2643,176 @@ impl UiApp {
                 }
             }
         });
+    }
+
+    // -- 验证解析（r5b-plan §3.2）--------------------------------------------
+
+    /// 发起「验证解析」：parse_mappings → 取前 50 → 共享层并发解析 → 结果面板。
+    /// 全局单飞（防连点）；面板按条目 id 键控，切换条目即隐藏不保留陈旧结果
+    fn spawn_verify(&mut self, entry_id: String, content: String) {
+        {
+            let g = self.verify_in_flight.lock().expect("verify_in_flight");
+            if g.is_some() {
+                return; // 单飞防重
+            }
+        }
+        let mappings = crate::hosts::parse_mappings(&content);
+        let total = mappings.len();
+        let rows_source: Vec<crate::hosts::MappingEntry> =
+            mappings.into_iter().take(50).collect();
+        let hostnames: Vec<String> = rows_source.iter().map(|m| m.hostname.clone()).collect();
+        *self.verify_in_flight.lock().expect("verify_in_flight") = Some(entry_id.clone());
+        let in_flight = self.verify_in_flight.clone();
+        let result_slot = self.verify_result.clone();
+        self.spawn(async move {
+            let outcomes = crate::resolve::resolve_hostnames(hostnames).await;
+            let by_host: std::collections::HashMap<String, crate::resolve::ResolveOutcome> =
+                outcomes
+                    .into_iter()
+                    .map(|o| (o.hostname.clone(), o))
+                    .collect();
+            let rows: Vec<VerifyRow> = rows_source
+                .iter()
+                .map(|m| {
+                    let verdict = match by_host.get(&m.hostname) {
+                        Some(o) => crate::resolve::verdict(&m.expected, o),
+                        None => crate::resolve::Verdict::Fail("无结果".into()),
+                    };
+                    VerifyRow {
+                        hostname: m.hostname.clone(),
+                        expected: m.expected.clone(),
+                        verdict,
+                    }
+                })
+                .collect();
+            let truncated_note =
+                (total > 50).then(|| format!("共 {total} 个主机名，仅验证前 50"));
+            *result_slot.lock().expect("verify_result") = Some(VerifyState {
+                entry_id,
+                rows,
+                truncated_note,
+            });
+            *in_flight.lock().expect("verify_in_flight") = None;
+        });
+    }
+
+    /// 「验证解析」标题行按钮（local 与 remote 共用）：in_flight 显示等尺寸
+    /// Spinner 占位（行高不跳，§8.4 刷新钮同款）
+    fn draw_verify_button(&mut self, ui: &mut egui::Ui, entry_id: &str, content: String) {
+        let busy = {
+            let g = self.verify_in_flight.lock().expect("verify_in_flight");
+            g.as_deref().map(|id| id == entry_id).unwrap_or(false)
+        };
+        if busy {
+            let (rect, _) =
+                ui.allocate_exact_size(egui::Vec2::new(84.0, 26.0), egui::Sense::hover());
+            ui.put(rect, egui::Spinner::new().size(14.0))
+                .on_hover_text("正在验证解析…");
+        } else if ui.button("验证解析").clicked() {
+            let global_busy = self.verify_in_flight.lock().expect("verify_in_flight").is_some();
+            if global_busy {
+                // 其他条目正在验证：全局单飞，本条目暂不可发起（显式反馈不静默）
+                ui.colored_label(
+                    theme::palette(ui.ctx().theme()).text_muted,
+                    "（另一条目验证中…）",
+                );
+            } else {
+                self.spawn_verify(entry_id.to_string(), content);
+            }
+        }
+    }
+
+    /// 「验证解析」结果卡片（标题行下内联）：逐行 `hostname 期望 → 判定`；
+    /// ✕ 关闭；in_flight 行内 Spinner；空映射行提示空态
+    fn draw_verify_panel(&mut self, ui: &mut egui::Ui, entry_id: &str) {
+        let in_flight = {
+            let g = self.verify_in_flight.lock().expect("verify_in_flight");
+            g.as_deref() == Some(entry_id)
+        };
+        let snapshot = self.verify_result.lock().expect("verify_result").clone();
+        let showing = snapshot
+            .as_ref()
+            .map(|s| s.entry_id == entry_id)
+            .unwrap_or(false);
+        if !in_flight && !showing {
+            return;
+        }
+        let p = theme::palette(ui.ctx().theme());
+        egui::Frame::new()
+            .stroke(egui::Stroke::new(1.0, p.border_default))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                // 标题行：图标 + 标题 + 右缘 ✕（RTL 贴右缘，§8.4 同款）
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    if icon_button(ui, icon::CLOSE, 12.0, "关闭验证结果").clicked() {
+                        *self.verify_result.lock().expect("verify_result") = None;
+                    }
+                    ui.weak("验证解析结果");
+                    ui.label(
+                        icon_label(icon::CHECKMARK, "", 14.0).color(p.text_secondary),
+                    );
+                });
+                ui.separator();
+                if let Some(vs) = snapshot.as_ref().filter(|s| s.entry_id == entry_id) {
+                    for row in &vs.rows {
+                        ui.horizontal(|ui| {
+                            // 定宽三列：主机名 200 / 期望 180 / 判定吃剩余
+                            ui.allocate_ui(egui::Vec2::new(200.0, 18.0), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&row.hostname)
+                                            .family(egui::FontFamily::Monospace),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&row.hostname);
+                            });
+                            ui.allocate_ui(egui::Vec2::new(180.0, 18.0), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "期望 {}",
+                                            row.expected.join(", ")
+                                        ))
+                                        .family(egui::FontFamily::Monospace)
+                                        .color(p.text_secondary),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(row.expected.join(", "));
+                            });
+                            match &row.verdict {
+                                crate::resolve::Verdict::Pass => {
+                                    ui.colored_label(p.success, "✓ 命中");
+                                }
+                                crate::resolve::Verdict::Mismatch(ips) => {
+                                    ui.colored_label(
+                                        p.warning,
+                                        format!("⚠ 解析为 {}", ips.join(", ")),
+                                    );
+                                }
+                                crate::resolve::Verdict::Fail(e) => {
+                                    ui.colored_label(p.danger, format!("✗ {e}"))
+                                        .on_hover_text(e);
+                                }
+                            }
+                        });
+                    }
+                    if let Some(note) = &vs.truncated_note {
+                        ui.colored_label(p.text_secondary, note);
+                    }
+                    if vs.rows.is_empty() {
+                        ui.colored_label(p.text_muted, "正文没有可验证的映射行");
+                    }
+                }
+                if in_flight {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0));
+                        ui.weak("正在验证…（系统解析器，单项 5s 超时）");
+                    });
+                }
+            });
     }
 
     /// 导入文件级错误弹窗（UE 审计 #10：>10MB/非 UTF-8/非归档 JSON 只进状态栏 =

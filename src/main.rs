@@ -7,6 +7,7 @@ mod apply;
 mod hosts;
 mod mcp;
 mod remote;
+mod resolve;
 mod state;
 mod store;
 #[cfg(test)]

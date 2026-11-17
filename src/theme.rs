@@ -60,6 +60,9 @@ pub mod icon {
     pub const CAPTION_RESTORE: char = '\u{E923}';
     /// Win11 标题栏关闭
     pub const CAPTION_CLOSE: char = '\u{E8BB}';
+
+    /// CheckMark（验证解析按钮/结果面板，r5b-plan §3.2）
+    pub const CHECKMARK: char = '\u{E73E}';
 }
 
 // ---------------------------------------------------------------------------

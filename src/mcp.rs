@@ -18,7 +18,6 @@ use axum::{Json, Router};
 use log::{error, info};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::net::ToSocketAddrs;
 use std::sync::Arc;
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -438,41 +437,22 @@ async fn dispatch_tool(
         }
         "resolve_hostnames" => {
             let a: ResolveArgs = args_as(arguments)?;
-            // 去重 + 上限 50（schema 层 minItems/maxItems，服务端兜底截断）
-            let mut seen = std::collections::HashSet::new();
-            let hostnames: Vec<String> = a
-                .hostnames
-                .into_iter()
-                .filter(|h| seen.insert(h.clone()))
-                .take(50)
-                .collect();
-            if hostnames.is_empty() {
+            // 「至少 1 个」校验留在 mcp 层（-32602 语义；共享层对空输入返回空
+            // Vec——GUI 空映射不走 RPC 错误语义，r5b-plan §3.1）
+            if a.hostnames.is_empty() {
                 return Err(terr("hostnames 至少提供 1 个"));
             }
-            // 并发解析（系统解析器，尊重 hosts 文件）；单项 5s 超时。
+            // 去重 + 上限 50 + 并发解析 + 5s 超时全在共享层（resolve.rs，
+            // 2026-11-16 R5b 抽取；系统解析器尊重 hosts 文件）。
             // 解析失败是数据不是调用失败 → 不 isError（mcp-api.md §3 工具表）
-            let tasks: Vec<_> = hostnames
+            let outcomes = crate::resolve::resolve_hostnames(a.hostnames).await;
+            let results: Vec<Value> = outcomes
                 .into_iter()
-                .map(|h| async move {
-                    let hostname = h.clone();
-                    let r = tokio::time::timeout(
-                        std::time::Duration::from_secs(5),
-                        tokio::task::spawn_blocking(move || {
-                            (hostname.as_str(), 80u16)
-                                .to_socket_addrs()
-                                .map(|it| it.map(|a| a.ip().to_string()).collect::<Vec<String>>())
-                        }),
-                    )
-                    .await;
-                    match r {
-                        Err(_) => json!({ "hostname": h, "error": "解析超时（>5s）" }),
-                        Ok(Err(e)) => json!({ "hostname": h, "error": format!("任务失败: {e}") }),
-                        Ok(Ok(Err(e))) => json!({ "hostname": h, "error": format!("{e}") }),
-                        Ok(Ok(Ok(ips))) => json!({ "hostname": h, "ips": ips }),
-                    }
+                .map(|o| match o.error {
+                    Some(e) => json!({ "hostname": o.hostname, "error": e }),
+                    None => json!({ "hostname": o.hostname, "ips": o.ips }),
                 })
                 .collect();
-            let results = futures::future::join_all(tasks).await;
             Ok(json!({ "results": results }))
         }
         "update_entry" => {

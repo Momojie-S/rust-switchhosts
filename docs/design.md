@@ -80,6 +80,7 @@
 | `apply.rs` | merge → 备份 → 原子写系统 hosts → `ipconfig /flushdns` | flushdns 子进程以 CREATE_NO_WINDOW 静默执行，GUI 下不闪控制台窗口；返回 ApplyReport{ok, bytes, backup, error}；规范见 hosts-merge.md §5 |
 | `remote.rs` | reqwest 拉取 remote 条目 + tokio 定时刷新循环 | rustls TLS；超时 30s；失败记录状态下轮重试，不 panic |
 | `mcp.rs` | axum `POST /mcp` JSON-RPC + 11 个工具分发 | 工具集 = GUI 可操作内容（设置类不进 MCP）；规范见 mcp-api.md，含单测 |
+| `resolve.rs` | DNS 解析共享层（GUI「验证解析」与 MCP `resolve_hostnames` 共用；去重/50 上限/5s 超时/判定纯函数） | r5b-plan §3，2026-11-16 自 mcp.rs 抽取，工具契约零改动 |
 | `tray.rs` | tray-icon 构建与菜单（每条目 CheckMenuItem 开关、打开窗口、刷新全部、退出） | 官方 egui.rs 示例模式 |
 | `theme.rs` | 视觉主题：深浅双 Style 构造、设计 token（ui-style.md §2/§8）、系统 Segoe/MDL2 字体运行时加载（Inter 打包兜底）、MDL2 码位常量、palette 手绘取色、toggle_switch | state 层只存偏好；egui 副作用在 setup + logic()；图标一律 Proportional 族渲染 |
 | `ui.rs` | eframe 主窗口 | 交互见 §10 |
@@ -182,7 +183,8 @@ cargo（1.100+）默认对未使用依赖告警，构建时留意清理，作为
 - 右侧编辑区（随选中条目切换）：
   - local：行号 + 可编辑正文，**停顿 ~800ms 自动 persist+apply（无保存按钮）**，
     标题行状态徽章 …/✓/✗，切换/关窗前强制落盘
-  - remote：标题行刷新按钮 + 缓存正文只读预览（行号 + 语法高亮）
+  - remote：标题行刷新按钮 + **验证解析按钮**（缓存正文逐主机 `期望→实际` 判定，
+    结果卡片内联展示，R5b r5b-plan §3.2）+ 缓存正文只读预览（行号 + 语法高亮）
   - 系统 hosts：只读查看 + 刷新按钮
 - 底部状态栏：上次 apply 结果（成功时间/**可疑行数**仅 >0 时显示/错误详情/**后置命令错误**——2026-11-15 用户反馈降噪：字节数与遗留剥离标志对用户无意义，仅保留在 MCP `apply_hosts` 返回值中，状态栏不再显示；业务错误 10s 新鲜期，旧错误不永驻——UE 审计 #22）、**跨条目重名段「重名:N」**（>0 才出现、悬停明细，R5b §5.2 与可疑行同款）、MCP server 状态（端口/已启动）、**热键注册错误**、提权状态、最近业务错误与通知；local/remote 编辑区标题行下另有跨条目重名内联警示（参与条目视角，R5b docs/r5b-plan.md §1.4）
 - 左侧列表工具行：**+ 新增 / 导入… / 导出…**；导入 = 双格式自动识别（hosts 文本 →
