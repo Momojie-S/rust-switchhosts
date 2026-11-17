@@ -129,7 +129,7 @@ review 多轮进行，每轮都是**全量**无前提 review——冷读当前�
 
 - **`cargo test` 单元测试**：纯逻辑主战场——`hosts.rs`（合并/渲染/判重/解析，§4.3）与 `mcp.rs`（JSON-RPC 分发与工具链路）必须持单测；`state.rs`（冲突语义/开关原子性/导入批）、`store.rs`（导入导出）、`remote.rs`（到期判断）、`resolve.rs`（解析/判定）随行为走
 - **实机截图管线**（`%TEMP%\sh-ui\`：capture4.ps1 / click.ps1 / sendkey.ps1）：UI 层验收。PrintWindow 抓真实窗口（须 `SetProcessDPIAware`，150% 缩放机器必需），产出图交子 agent 读图（§6.2 第 3 层）
-- **快照回归（egui_kittest）**：规划项，未引入。渲染进内存、输入构造事件、逐像素比对基准图——引入时另行 change（§5），不作为现状义务
+- **快照回归（egui_kittest）**：规划项，未引入。渲染进内存、输入构造事件、逐像素比对基准图——引入时另行 change（§5），基座与确定性规则照本机组件库的现成实现学（范本与要点见 AGENTS.local.md「测试基座学习」），不作为现状义务
 
 两条基座规则：
 
