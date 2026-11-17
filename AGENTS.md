@@ -21,9 +21,9 @@ SwitchHosts 的 Rust 重写版：hosts 条目管理（egui 主窗口 + 系统托
 - [docs/gui-selection.md](docs/gui-selection.md) —— GUI 框架选型调研（egui 确认依据）
 - [docs/r5b-plan.md](docs/r5b-plan.md) —— R5b 批设计（过渡性批文档：R5b 收口后长期结论已回写上述正典，本文档迁档，见 §7）
 
-### 1.1 临时目录
+### 1.1 临时目录与本机约定
 
-一切临时需要的文件（过程稿、实验脚本、验收截图等），存放到 `.temp/` 目录下（已 gitignore，不入库）；改动过程档案固定放 `.temp/changes/`（§5.1）。
+一切临时需要的文件（过程稿、实验脚本、验收截图等），存放到 `.temp/` 目录下（已 gitignore，不入库）；改动过程档案固定放 `.temp/changes/`（§5.1）。本机私有约定（跨仓路径、组件库协作）见 `AGENTS.local.md`（已 gitignore，不入库；会话开工时与本文一并读取）。
 
 ## 2. 目录结构
 

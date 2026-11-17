@@ -1,1 +1,4 @@
 /target
+.env
+.temp/
+AGENTS.local.md
