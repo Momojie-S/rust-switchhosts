@@ -42,8 +42,8 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    // 配置加载 + 首启导入（返回需立即刷新的 remote 条目）
-    let (config, needs_refresh) = store::load_or_import()?;
+    // 配置加载 + 首启导入（返回需立即刷新的 remote 条目 + 首启加载结果）
+    let (config, needs_refresh, startup) = store::load_or_import()?;
 
     // tokio runtime：MCP server 与 remote 刷新的后台执行环境
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -54,6 +54,11 @@ fn run() -> Result<()> {
     let client = remote::new_client();
     let (settings_tx, settings_rx) = tokio::sync::watch::channel(config.settings.clone());
     let app = App::new(config, handle, settings_tx, client);
+    // 首启导入反馈线穿（r5b-plan §4）：run_native 之前写（单线程 happens-before，
+    // UiApp 在 AppCreator 回调才读）；Loaded 无横幅不写入
+    if !matches!(startup, store::StartupLoad::Loaded) {
+        app.write_state().startup_notice = Some(startup);
+    }
 
     // MCP supervisor（settings 驱动启停与端口热重启；内部自行 spawn）
     mcp::spawn_supervisor(app.clone(), settings_rx.clone());

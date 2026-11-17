@@ -16,6 +16,7 @@
 //!   persist+apply，切换条目/隐藏/弹窗打开/退出前强制 flush（ui-style.md §8.5）
 
 use crate::state::{App, Entry, EntryKind, Settings, ThemePref};
+use crate::store;
 use crate::theme::{self, icon};
 use crate::tray::{Tray, TrayAction};
 use egui::{Context, CornerRadius, CursorIcon, Id, ResizeDirection, Sense, Vec2, ViewportCommand};
@@ -1593,8 +1594,113 @@ impl UiApp {
     // 编辑区（CentralPanel）
     // ------------------------------------------------------------------
 
+    /// 首启导入反馈 InfoBar（r5b-plan §4.2，Win11 InfoBar 单行形态）：左
+    /// severity 图标 + 文案（超宽截断 + hover 全文）+ 右 ✕ 关闭。本次会话
+    /// 常驻直到手动关闭（失败提示不得静默溜走），不跨会话
+    fn draw_startup_notice(&mut self, ui: &mut egui::Ui) {
+        let Some(notice) = self.app.read_state().startup_notice.clone() else {
+            return;
+        };
+        let p = theme::palette(ui.ctx().theme());
+        let (glyph, icon_color, msg) = match &notice {
+            store::StartupLoad::Imported {
+                entries,
+                remote_pending,
+            } => {
+                let mut m = format!("已从旧版 SwitchHosts 导入 {entries} 条条目");
+                if *remote_pending > 0 {
+                    m.push_str(&format!("，{remote_pending} 个 remote 条目正在拉取"));
+                }
+                (theme::icon::INFO, p.accent, m)
+            }
+            store::StartupLoad::NoLegacyEntries => (
+                theme::icon::INFO,
+                p.accent,
+                "未发现旧版 SwitchHosts 条目，已从空白配置开始".to_string(),
+            ),
+            store::StartupLoad::ImportFailed { reason } => (
+                theme::icon::WARNING,
+                p.warning,
+                // 文案诚实（评审 F）：不承诺自动重试——重试仅在 config.json 仍未
+                // 生成时成立，会话内产生任何写操作即生成 config，下次启动走 Loaded
+                format!(
+                    "导入旧版 SwitchHosts 数据失败：{reason}。本次以空配置启动，\
+                     旧版数据未被改动；不做任何修改直接重启将重试导入"
+                ),
+            ),
+            // main 已过滤（Loaded 不写入），防御兜底
+            store::StartupLoad::Loaded => return,
+        };
+        const INFOBAR_H: f32 = 34.0;
+        const PAD_X: f32 = 10.0;
+        const ICON_SIZE: f32 = 16.0;
+        const GAP: f32 = 8.0;
+        const CLOSE_SIZE: f32 = 26.0;
+        const TEXT_SIZE: f32 = 13.0;
+        let avail = ui.available_width();
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(avail, INFOBAR_H), egui::Sense::hover());
+        // 底条：faint_bg 浮起 + 1px 边框 + 左缘 3px severity 色条
+        ui.painter_at(rect)
+            .rect_filled(rect, egui::CornerRadius::same(4), p.faint_bg);
+        ui.painter_at(rect).rect_stroke(
+            rect,
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(1.0, p.border_default),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter_at(rect).rect_filled(
+            egui::Rect::from_min_size(rect.left_top(), egui::Vec2::new(3.0, INFOBAR_H))
+                .intersect(rect),
+            egui::CornerRadius::same(4),
+            icon_color,
+        );
+        // severity 图标
+        let icon_x = rect.left() + PAD_X + ICON_SIZE / 2.0;
+        ui.painter().text(
+            egui::pos2(icon_x, rect.center().y),
+            egui::Align2::CENTER_CENTER,
+            glyph.to_string(),
+            egui::FontId::proportional(ICON_SIZE),
+            icon_color,
+        );
+        // 文案（clip 到文案区，超出裁掉、无省略号——全文 hover 兜底，同 §8.4
+        // 「hover 完整标题」权衡先例）
+        let text_x = rect.left() + PAD_X + ICON_SIZE + GAP;
+        let close_x = rect.right() - PAD_X - CLOSE_SIZE;
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(text_x, rect.top()),
+            egui::pos2((close_x - GAP).max(text_x), rect.bottom()),
+        );
+        let galley = ui.painter().layout_no_wrap(
+            msg.clone(),
+            egui::FontId::proportional(TEXT_SIZE),
+            p.text_primary,
+        );
+        ui.painter_at(clip).galley(
+            egui::pos2(text_x, rect.center().y - galley.size().y / 2.0),
+            galley,
+            p.text_primary,
+        );
+        // ✕ 关闭（绝对坐标命中，titlebar 同款手法）
+        let close_rect = egui::Rect::from_min_size(
+            egui::pos2(close_x, rect.center().y - CLOSE_SIZE / 2.0),
+            egui::Vec2::splat(CLOSE_SIZE),
+        );
+        if caption_button_at(ui, close_rect, theme::icon::CLOSE, 10.0, p.hover_bg, false)
+            .on_hover_text("关闭")
+            .clicked()
+        {
+            self.app.write_state().startup_notice = None;
+        }
+        resp.on_hover_text(&msg);
+    }
+
     fn draw_editor(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
+            // 首启导入反馈 InfoBar（r5b-plan §4）：面板顶、条目内容上，系统
+            // hosts 视图亦显示
+            self.draw_startup_notice(ui);
             if self.show_system_hosts {
                 self.draw_system_hosts_view(ui);
                 return;

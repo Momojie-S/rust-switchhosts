@@ -28,6 +28,7 @@ pub fn test_root() -> &'static Path {
         let hosts = dir.join("hosts");
         std::fs::write(&hosts, "127.0.0.1 localhost\n").expect("写测试 hosts 失败");
         crate::store::set_test_overrides(dir.clone(), hosts);
+        crate::store::set_test_sh_dir(dir.join(".SwitchHosts"));
         dir
     })
 }

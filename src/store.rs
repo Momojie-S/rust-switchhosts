@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 
 static OVERRIDE_CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
 static OVERRIDE_HOSTS_PATH: OnceLock<PathBuf> = OnceLock::new();
+static OVERRIDE_SH_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// 测试专用：重定向 config 目录与系统 hosts 路径（OnceLock，仅可设置一次，
 /// 由 `testutil::test_root()` 统一初始化）
@@ -24,6 +25,12 @@ static OVERRIDE_HOSTS_PATH: OnceLock<PathBuf> = OnceLock::new();
 pub fn set_test_overrides(config_dir: PathBuf, hosts_path: PathBuf) {
     let _ = OVERRIDE_CONFIG_DIR.set(config_dir);
     let _ = OVERRIDE_HOSTS_PATH.set(hosts_path);
+}
+
+/// 测试专用：重定向旧版 SwitchHosts 数据目录（`~/.SwitchHosts`）
+#[cfg(test)]
+pub fn set_test_sh_dir(dir: PathBuf) {
+    let _ = OVERRIDE_SH_DIR.set(dir);
 }
 
 /// `%APPDATA%\rust-switchhosts`
@@ -52,10 +59,28 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+/// 首启加载结果（r5b-plan §4）：load_or_import 第三返回位，main 线穿进
+/// `AppState.startup_notice`，UI 以 InfoBar 兑现「导入成功/无旧数据/导入失败」
+/// 三条路径的用户可见反馈。运行时通知，不入盘
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupLoad {
+    /// config.json 已存在，正常加载（无横幅）
+    Loaded,
+    /// 首启导入成功：entries = 导入条目数，remote_pending = 无缓存待首拉 remote 数
+    Imported {
+        entries: usize,
+        remote_pending: usize,
+    },
+    /// 无旧数据 / 旧数据为空（0 条与没有同语义：用户关心的是「旧条目拿到没有」）
+    NoLegacyEntries,
+    /// 导入失败：本次以空配置启动、不落盘 config.json，下次启动重试
+    ImportFailed { reason: String },
+}
+
 /// 启动时加载配置；config.json 不存在则执行一次 SwitchHosts 导入并落盘。
 /// config.json 损坏时显式报错（design.md §5：初始化失败要给明确报错），不自动覆盖。
-/// 返回 `(配置, 导入后需立即刷新的 remote 条目 id)`。
-pub fn load_or_import() -> Result<(Config, Vec<String>)> {
+/// 返回 `(配置, 导入后需立即刷新的 remote 条目 id, 首启加载结果)`。
+pub fn load_or_import() -> Result<(Config, Vec<String>, StartupLoad)> {
     let path = config_path();
     if path.exists() {
         let raw = fs::read_to_string(&path)
@@ -85,7 +110,7 @@ pub fn load_or_import() -> Result<(Config, Vec<String>)> {
             .filter(|e| e.kind == EntryKind::Remote && e.content.is_empty())
             .map(|e| e.id.clone())
             .collect();
-        return Ok((config, needs));
+        return Ok((config, needs, StartupLoad::Loaded));
     }
 
     info!("未找到 config.json，执行 SwitchHosts 首启导入");
@@ -97,20 +122,37 @@ pub fn load_or_import() -> Result<(Config, Vec<String>)> {
                 outcome.config.entries.len(),
                 path.display()
             );
-            Ok((outcome.config, outcome.needs_refresh))
+            // 导入成功但 0 条（目录不存在 / tree 全 folder）= NoLegacyEntries：
+            // 用户关心的是「旧条目拿到没有」，0 条与没有同语义
+            let n = outcome.config.entries.len();
+            let startup = if n > 0 {
+                StartupLoad::Imported {
+                    entries: n,
+                    remote_pending: outcome.needs_refresh.len(),
+                }
+            } else {
+                StartupLoad::NoLegacyEntries
+            };
+            Ok((outcome.config, outcome.needs_refresh, startup))
         }
         Err(e) => {
             // 旧数据存在但读取失败：本次以空配置启动、不落盘，下次启动重试导入
             warn!("SwitchHosts 导入失败（不落盘 config.json，下次启动重试）: {e:#}");
-            Ok((Config::default(), Vec::new()))
+            Ok((
+                Config::default(),
+                Vec::new(),
+                StartupLoad::ImportFailed { reason: format!("{e:#}") },
+            ))
         }
     }
 }
 
 fn switchhosts_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".SwitchHosts")
+    OVERRIDE_SH_DIR.get().cloned().unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".SwitchHosts")
+    })
 }
 
 /// 原子写盘：tmp（随机后缀，防并发残留）+ rename，经 state 层 io_gate 串行化
@@ -619,10 +661,101 @@ mod tests {
             ..Default::default()
         };
         save(&config).unwrap();
-        let (loaded, needs) = load_or_import().unwrap();
+        let (loaded, needs, startup) = load_or_import().unwrap();
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.entries[0].id, "only");
         assert!(needs.is_empty());
+        // r5b-plan §4.3 t_startup_loaded 场景并入本测（同前置：config.json 存在）
+        assert_eq!(startup, StartupLoad::Loaded, "既有 config 走正常加载无横幅");
+    }
+
+    /// sh override 目录（test_root() 初始化时指向 `<test_root>/.SwitchHosts`），
+    /// 各测试自行清理重建其内容（OnceLock 全进程一次，路径固定）
+    fn sh_dir() -> PathBuf {
+        testutil::test_root().join(".SwitchHosts")
+    }
+
+    #[tokio::test]
+    async fn t_startup_imported_counts() {
+        let _g = testutil::io_lock();
+        testutil::test_root();
+        let _ = fs::remove_file(config_path());
+        let root = sh_dir();
+        let _ = fs::remove_dir_all(&root);
+        make_fixture(&root);
+
+        let (config, needs, startup) = load_or_import().unwrap();
+        assert_eq!(
+            startup,
+            StartupLoad::Imported {
+                entries: 4,
+                remote_pending: 1
+            },
+            "导入计数：4 条目（folder/未知忽略）+ 1 个无缓存 remote"
+        );
+        assert_eq!(config.entries.len(), 4);
+        assert_eq!(needs.len(), 1);
+        // config.json 已落盘：下次启动走 Loaded 不再重导
+        assert!(config_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn t_startup_no_legacy_dir_missing() {
+        let _g = testutil::io_lock();
+        testutil::test_root();
+        let _ = fs::remove_file(config_path());
+        let root = sh_dir();
+        let _ = fs::remove_dir_all(&root);
+
+        let (_, _, startup) = load_or_import().unwrap();
+        assert_eq!(
+            startup, StartupLoad::NoLegacyEntries,
+            "目录不存在与 0 条同语义：用户关心的是旧条目拿到没有"
+        );
+        // 确认无旧数据 → 空配置落盘（既有导入语义），下次启动不再走导入
+        assert!(config_path().exists());
+    }
+
+    #[tokio::test]
+    async fn t_startup_no_legacy_folders_only() {
+        let _g = testutil::io_lock();
+        testutil::test_root();
+        let _ = fs::remove_file(config_path());
+        let root = sh_dir();
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/list")).unwrap();
+        fs::write(
+            root.join("data/list/tree.json"),
+            r#"[{"type":"folder","id":"f1","title":"分组"}]"#,
+        )
+        .unwrap();
+
+        let (_, _, startup) = load_or_import().unwrap();
+        assert_eq!(startup, StartupLoad::NoLegacyEntries, "tree 全 folder = 0 条");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn t_startup_failed_no_config_written() {
+        let _g = testutil::io_lock();
+        testutil::test_root();
+        let _ = fs::remove_file(config_path());
+        let root = sh_dir();
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/list")).unwrap();
+        fs::write(root.join("data/list/tree.json"), "{not valid json").unwrap();
+
+        let (config, needs, startup) = load_or_import().unwrap();
+        let StartupLoad::ImportFailed { reason } = &startup else {
+            panic!("应为 ImportFailed，实际 {startup:?}");
+        };
+        assert!(reason.contains("旧版条目树非法"), "原因链可读: {reason}");
+        assert_eq!(config.entries.len(), 0, "失败以空配置启动");
+        assert!(needs.is_empty());
+        // 失败不落盘 config.json：下次启动重试导入（瞬时失败不被永久化）
+        assert!(!config_path().exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -660,7 +793,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let (config, needs) = load_or_import().unwrap();
+        let (config, needs, _) = load_or_import().unwrap();
         // 断言 1：entries 不含软删条目
         assert_eq!(config.entries.len(), 1);
         assert_eq!(config.entries[0].id, "alive");
@@ -678,7 +811,7 @@ mod tests {
         assert!(!saved.contains("trashed"), "回写后无软删条目");
         assert!(!saved.contains("deleted_at_ms"), "字段退役不再序列化");
         // 断言 4（回写幂等）：二次加载不再清理（无日志可断言处，用行为等价断言）
-        let (config2, _) = load_or_import().unwrap();
+        let (config2, _, _) = load_or_import().unwrap();
         assert_eq!(config2.entries.len(), 1, "二次加载稳定");
         let _ = fs::remove_file(&path);
     }

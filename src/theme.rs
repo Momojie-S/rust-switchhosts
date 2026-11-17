@@ -52,6 +52,10 @@ pub mod icon {
     pub const BRIGHTNESS: char = '\u{E706}';
     /// 月亮 🌙（主题快切，浅色时显示；2026-11-15 复核纠错：E971 是 ChevronUpMed）
     pub const MOON: char = '\u{E708}';
+    /// 信息 ⓘ（首启导入 InfoBar info 档，r5b-plan §4）
+    pub const INFO: char = '\u{E946}';
+    /// 警告 ⚠（首启导入 InfoBar warning 档，r5b-plan §4）
+    pub const WARNING: char = '\u{E7BA}';
     /// Win11 标题栏最小化
     pub const CAPTION_MIN: char = '\u{E921}';
     /// Win11 标题栏最大化

@@ -192,6 +192,11 @@ pub struct AppState {
     /// 「暂不处理」后的静默标志：写盘继续跳过、模态不再自动弹出（状态栏
     /// 「hosts 待处理 ⚠」常驻，按钮可重开模态）；重启即清
     pub conflict_dismissed: bool,
+    /// 首启加载结果（r5b-plan §4）：`store::load_or_import` 第三返回位经 main
+    /// 线穿（`Loaded` 不写入），编辑区顶部 InfoBar 兑现「导入成功/无旧数据/
+    /// 导入失败」反馈；用户 ✕ 关闭即清 None。本次会话常驻，不跨会话。
+    /// 运行时字段，不入盘
+    pub startup_notice: Option<store::StartupLoad>,
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +253,7 @@ impl App {
             dup_warnings: hosts::DuplicateReport::default(),
             pending_conflict: None,
             conflict_dismissed: false,
+            startup_notice: None,
         };
         Self {
             state: Arc::new(RwLock::new(state)),
