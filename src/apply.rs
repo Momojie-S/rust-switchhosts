@@ -138,17 +138,6 @@ pub fn apply_system_hosts_checked(
     }
 }
 
-/// 兼容包装（Overwrite 策略）：既有测试与退出路径沿用；Overwrite 不产生
-/// Conflict（由构造保证）
-pub fn apply_system_hosts(rendered_block: &str, flush_dns: bool) -> ApplyReport {
-    match apply_system_hosts_checked(rendered_block, flush_dns, ConflictPolicy::Overwrite) {
-        ApplyCheck::Applied(r) => r,
-        ApplyCheck::Conflict { .. } => {
-            unreachable!("Overwrite 策略不产生 Conflict")
-        }
-    }
-}
-
 enum ApplyFlow {
     Done(ApplyReport),
     Conflict {
@@ -164,8 +153,9 @@ fn apply_inner_checked(
 ) -> Result<ApplyFlow> {
     let hosts_path = store::hosts_path();
 
-    // 1. 读系统 hosts。严格 UTF-8 解码——失败则显式报错（备份照做、不回写损坏，
-    //    hosts-merge.md §5 编码条款；lossy 会把非 UTF-8 字节永久替换为 U+FFFD）
+    // 1. 读系统 hosts。严格 UTF-8 解码——失败则显式报错（不写盘、不备份：
+    //    解码在读入步即失败，备份步骤未达，原文件原样不动；hosts-merge.md
+    //    §5 编码条款；lossy 会把非 UTF-8 字节永久替换为 U+FFFD）
     let raw = fs::read(&hosts_path)
         .with_context(|| format!("读取系统 hosts 失败: {}", hosts_path.display()))?;
     let original = String::from_utf8(raw.clone()).with_context(|| {
@@ -357,6 +347,15 @@ mod tests {
     use super::*;
     use crate::testutil;
 
+    /// 测试用 Overwrite 包装（生产包装已删：生产全部走 checked，策略参数直达；
+    /// r5b-plan §2.2 承诺测试迁 checked 变体）
+    fn apply_overwrite(block: &str, flush: bool) -> ApplyReport {
+        match apply_system_hosts_checked(block, flush, ConflictPolicy::Overwrite) {
+            ApplyCheck::Applied(r) => r,
+            ApplyCheck::Conflict { .. } => unreachable!("Overwrite 不产生 Conflict"),
+        }
+    }
+
     #[tokio::test]
     async fn t_backup_semantics() {
         let _g = testutil::io_lock();
@@ -366,7 +365,7 @@ mod tests {
         let _ = std::fs::remove_file(store::config_dir().join("hosts.bak-first"));
         testutil::write_hosts("X");
         let block = hosts::render_block(&[]);
-        let r = apply_system_hosts(&block, false);
+        let r = apply_overwrite(&block, false);
         assert!(r.ok, "apply 失败: {:?}", r.error);
         assert_eq!(
             std::fs::read_to_string(store::config_dir().join("hosts.bak")).unwrap(),
@@ -378,7 +377,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "X");
         std::fs::write(&first, "SENTINEL").unwrap();
         testutil::write_hosts("Y");
-        let r2 = apply_system_hosts(&block, false);
+        let r2 = apply_overwrite(&block, false);
         assert!(r2.ok);
         assert_eq!(
             std::fs::read_to_string(&first).unwrap(),
@@ -399,7 +398,7 @@ mod tests {
         let backup = std::fs::read_to_string(&hosts_file).unwrap_or_default();
         std::fs::remove_file(&hosts_file).unwrap();
         let block = hosts::render_block(&[]);
-        let r = apply_system_hosts(&block, false);
+        let r = apply_overwrite(&block, false);
         assert!(!r.ok);
         assert!(r.error.as_deref().unwrap().contains("读取系统 hosts 失败"));
         // bytes_written 为 0
@@ -414,8 +413,12 @@ mod tests {
         // 非 UTF-8 字节 → 显式失败，不回写损坏（hosts-merge.md §5 编码条款）
         let hosts_file = testutil::hosts_file();
         std::fs::write(&hosts_file, [0x47, 0x42, 0xC4, 0xE3, 0x0A]).unwrap(); // GBK "你好" + \n
+        // 自立备份基线（bak 跨测试存活，同 t_backup_semantics 手法）——
+        // 断言「解码失败不达备份步骤」（审计 I-1）
+        let bak = store::config_dir().join("hosts.bak");
+        let _ = std::fs::remove_file(&bak);
         let block = hosts::render_block(&[]);
-        let r = apply_system_hosts(&block, false);
+        let r = apply_overwrite(&block, false);
         assert!(!r.ok);
         assert!(r.error.as_deref().unwrap().contains("UTF-8"));
         // 原字节未被覆盖
@@ -424,6 +427,10 @@ mod tests {
             after,
             vec![0x47, 0x42, 0xC4, 0xE3, 0x0A],
             "hosts 不得被 lossy 回写"
+        );
+        assert!(
+            !bak.exists(),
+            "解码失败在读入步即失败，备份步骤未达、不得产生 bak"
         );
         // 恢复合法内容，避免污染并行测试
         testutil::write_hosts("127.0.0.1 localhost\n");

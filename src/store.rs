@@ -469,8 +469,12 @@ fn inner_import(sh_dir: &Path) -> Result<ImportOutcome> {
     let tree: serde_json::Value = serde_json::from_str(&tree_raw)
         .with_context(|| format!("旧版条目树非法: {}", tree_path.display()))?;
     let Some(nodes) = tree.as_array() else {
-        warn!("旧版条目树不是数组，按空树处理");
-        return Ok(ImportOutcome::default());
+        // 合法 JSON 但非数组 = 结构性损坏（格式升级/文件损坏），与非法 JSON
+        // 同道走失败：不得按「无旧数据」落盘空 config 永久放弃导入（审计 I-4）
+        return Err(anyhow::anyhow!(
+            "旧版条目树不是数组（结构性损坏）: {}",
+            tree_path.display()
+        ));
     };
 
     let mut entries = Vec::new();
@@ -755,6 +759,28 @@ mod tests {
         assert!(needs.is_empty());
         // 失败不落盘 config.json：下次启动重试导入（瞬时失败不被永久化）
         assert!(!config_path().exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn t_startup_failed_non_array_tree() {
+        // tree.json 合法 JSON 但非数组（结构损坏/格式升级）→ 与非法 JSON 同道：
+        // ImportFailed、不落盘、下次重试——不得按「无旧数据」落盘空 config
+        // 永久放弃导入（审计 I-4）
+        let _g = testutil::io_lock();
+        testutil::test_root();
+        let _ = fs::remove_file(config_path());
+        let root = sh_dir();
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/list")).unwrap();
+        fs::write(root.join("data/list/tree.json"), r#"{"nodes":[]}"#).unwrap();
+
+        let (_, _, startup) = load_or_import().unwrap();
+        assert!(
+            matches!(startup, StartupLoad::ImportFailed { .. }),
+            "非数组 tree 是结构性损坏，不得报 NoLegacyEntries"
+        );
+        assert!(!config_path().exists(), "失败不落盘 config.json");
         let _ = fs::remove_dir_all(&root);
     }
 

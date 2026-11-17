@@ -84,7 +84,10 @@ pub async fn refresh_one(app: &App, client: &reqwest::Client, id: &str) -> Resul
         Ok(c) => c,
         Err(e) => {
             // 失败原因落 entry（R5 UE #3）：UI 区分「从未尝试」与「在失败中」，
-            // 不再无限期假死在「等待首次拉取…」；成功拉取时清除（下方写点）
+            // 不再无限期假死在「等待首次拉取…」；成功拉取时清除（下方写点）。
+            // 有意只写内存不 persist（审计 M-5 接受现状）：失败是高频瞬态
+            // （断网时每次 tick 都刷新此字段），落盘会把噪声写进 config；
+            // 重启丢失「上次失败原因」可接受（回退「等待首次拉取」文案）
             let msg = format!("{e:#}");
             {
                 let mut st = app.write_state();

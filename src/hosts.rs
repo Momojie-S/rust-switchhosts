@@ -161,6 +161,9 @@ pub struct MappingEntry {
 pub fn parse_mappings(content: &str) -> Vec<MappingEntry> {
     let mut out: Vec<MappingEntry> = Vec::new();
     let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // 已见 (条目序号, IP) 对——病态正文（同主机名数千行 IP 各异）下 expected
+    // 线性 contains 会退化为 O(n²)，HashSet 副本保平摊（审计 M-8）
+    let mut seen: std::collections::HashSet<(usize, String)> = std::collections::HashSet::new();
     for line in content.lines() {
         let Some((ip, hosts)) = parse_host_line(line) else {
             continue;
@@ -170,15 +173,18 @@ pub fn parse_mappings(content: &str) -> Vec<MappingEntry> {
             match index.get(&key) {
                 Some(&i) => {
                     let ip_s = ip.to_string();
-                    if !out[i].expected.contains(&ip_s) {
+                    if seen.insert((i, ip_s.clone())) {
                         out[i].expected.push(ip_s);
                     }
                 }
                 None => {
-                    index.insert(key.clone(), out.len());
+                    let i = out.len();
+                    index.insert(key.clone(), i);
+                    let ip_s = ip.to_string();
+                    seen.insert((i, ip_s.clone()));
                     out.push(MappingEntry {
                         hostname: key,
-                        expected: vec![ip.to_string()],
+                        expected: vec![ip_s],
                     });
                 }
             }

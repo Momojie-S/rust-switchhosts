@@ -135,10 +135,6 @@ impl ErrorSink {
         *self.slot.lock().expect("last_error") = Some(msg);
         *self.at.lock().expect("last_error_at") = Some(Instant::now());
     }
-    fn clear(&self) {
-        *self.slot.lock().expect("last_error") = None;
-        *self.at.lock().expect("last_error_at") = None;
-    }
     /// 仅取 10s 内的错误（状态栏展示）
     fn fresh(&self) -> Option<String> {
         let at = *self.at.lock().expect("last_error_at");
@@ -147,10 +143,6 @@ impl ErrorSink {
             (Some(t), Some(m)) if t.elapsed() < std::time::Duration::from_secs(10) => Some(m),
             _ => None,
         }
-    }
-    /// 不过期读取（弹窗内错误回显）
-    fn peek(&self) -> Option<String> {
-        self.slot.lock().expect("last_error").clone()
     }
 }
 
@@ -2492,7 +2484,7 @@ impl UiApp {
                 });
             });
         });
-        let mut close = res.should_close();
+        let close = res.should_close();
         if let Some((title, kind, url, interval)) = save {
             // 保存失败留在弹窗（§8.5，对齐删除弹窗 result 回传模式）：
             // in-flight 禁保存钮，结果由 poll_edit_save_result 消费
@@ -2658,6 +2650,22 @@ impl UiApp {
                     None => {
                         ui.colored_label(p.warning, "（托管区块标记已不存在——整块被外部移除）");
                     }
+                });
+            // 本工具上次写入的区块（expected）折叠预览：用户可肉眼对比两侧差异
+            // （设计 §2.4「写明谁检测到什么」的内容层兑现；此前 expected_block
+            // 无 UI 读者成死重，审计 dead_code ②）
+            egui::CollapsingHeader::new("本工具上次写入的区块（展开对比）")
+                .id_salt("conflict-expected-preview")
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(180.0)
+                        .id_salt("conflict-expected-code")
+                        .show(ui, |ui| match &info.expected_block {
+                            Some(b) => Self::draw_hosts_code_view(ui, b),
+                            None => {
+                                ui.weak("（无快照）");
+                            }
+                        });
                 });
             if let Some(e) = &self.conflict_action_error {
                 ui.colored_label(p.danger, format!("操作失败：{e}"));
@@ -2924,7 +2932,7 @@ impl UiApp {
     /// 导入文件级错误弹窗（UE 审计 #10：>10MB/非 UTF-8/非归档 JSON 只进状态栏 =
     /// 选完文件毫无动静；升级为 Modal 显式呈现）
     fn draw_import_error(&mut self, ui: &mut egui::Ui) {
-        let Some(mut e) = self.import_error_ui.take() else {
+        let Some(e) = self.import_error_ui.take() else {
             return;
         };
         let p = theme::palette(ui.ctx().theme());

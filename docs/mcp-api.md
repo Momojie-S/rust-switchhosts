@@ -82,6 +82,8 @@
 
 ### 3.1 工具与元数据表（v0.5：11 工具）
 
+✍ = 写工具（成功后自动 apply）；全部 ✍ 工具检出区块外部修改时恒 Overwrite 覆写（备份先行），覆写成功的响应额外带 `external_block_overwritten: true`（§2 变更注记；各工具英文 description 均已同步该副作用，refresh_remote 例外：覆写事实不单独回告字段）。
+
 | # | 工具 | title | annotations | 参数 | 返回（text 内 JSON） |
 |---|---|---|---|---|---|
 | 1 | `list_entries` | List hosts entries | RO / idem | 无 | `{"entries":[{"id","title","kind","on","url?","refresh_interval_sec?","content_preview","last_refresh_ms?"}]}`（content_preview 取正文前 200 字符） |
@@ -90,7 +92,7 @@
 | 4 | `set_entry_content` ✍ | Set local entry content | idem | `id: string, content: string` | 仅 local；remote → isError 提示改用 refresh_remote；`{"id","applied":true}` |
 | 5 | `add_entry` ✍ | Add a hosts entry | —（非幂等） | `title: string, kind: "local"|"remote", content?: string, url?: string, refresh_interval_sec?: integer(≥60)` | `{"id","on":false}`；remote 必须给 url 且校验 http/https；新建条目默认 `on=false`，创建时不拉取（无 interval = 无定时刷新，创建后 30s 内自动补拉一次，之后仅 refresh_remote） |
 | 6 | `delete_entry` ✍ | Delete a hosts entry | destructive | `id: string` | **物理删除，不可恢复**（自动 apply 移出区块）；重复调用第二次 → isError「条目不存在」；`{"deleted":true}` |
-| 7 | `resolve_hostnames` | Resolve hostnames via system DNS | RO / idem / openWorld | `hostnames: string[]（1–50，去重）` | 系统解析器（尊重 hosts 文件）并发解析、单项 5s 超时；`{"results":[{"hostname","ips":[...]}` 或 `{"hostname","error"}]}`；解析失败是数据不是调用失败 → isError=false |
+| 7 | `resolve_hostnames` | Resolve hostnames via system DNS | RO / idem / openWorld | `hostnames: string[]（1–50，去重）` | 系统解析器（尊重 hosts 文件）并发解析、单项 5s 超时；`{"results":[{"hostname","ips":[...]}` 或 `{"hostname","error"}]}`；解析失败是数据不是调用失败 → isError=false；空数组违反 minItems:1 → -32602（schema 级，不走 isError） |
 | 8 | `refresh_remote` ✍ | Refresh remote entries | idem / openWorld | `id?: string` | 缺省刷新全部 remote 条目；`{"refreshed":[...],"failed":[...]}`；failed 非空时 isError=true 并带详情，refreshed 条目仍生效；单次拉取 10MB / 30s 上限 |
 | 9 | `get_system_hosts` | Get system hosts file | RO / idem | 无 | `{"path":"C:\\Windows\\System32\\drivers\\etc\\hosts","content":"<全文>"}` |
 | 10 | `apply_hosts` ✍ | Force apply to system hosts | idem | 无 | 强制重渲染写入；`{"bytes_written","backup_path","legacy_stripped","invalid_lines"}`（invalid_lines=合并后全文可疑行数，提示性） |
@@ -151,6 +153,7 @@ curl -s http://127.0.0.1:17877/mcp -H 'Content-Type: application/json' -d '{"jso
 | t_delete_hard_delete | 物理删除全链：删除 → hosts 区块移除 → list 不再出现 → 重复删除 isError「条目不存在」→ delete_entry 无 permanent 参数（schema 断言） |
 | t_update_entry_partial | update_entry 部分更新：只传 title（local 条目也生效）；url/interval（remote）；local 传 url → isError；不传字段不变化 |
 | t_resolve_hostnames | localhost 解析（尊重 hosts）、无效域名 error（isError=false）、去重 |
+| t_resolve_hostnames_empty_is_32602 | 空 hostnames 数组（违反 minItems:1）→ -32602 JSON-RPC error，非 isError（审计 I-2 修复） |
 | t_resolve_hostnames_schema_limits | >50 截断到 50（服务端兜底） |
 | t_toggle_off_chain | enabled=false → 映射从 hosts 消失、空体区块保留标记 |
 | t_apply_failure_feedback | hosts 文件缺失 → MCP isError 且带 error 字段（AGENTS §4.4 端到端） |

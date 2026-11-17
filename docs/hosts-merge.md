@@ -92,7 +92,7 @@
 
 另：apply 成功后若 `settings.post_apply_cmd` 非空，以 `cmd /C` 后台执行（CREATE_NO_WINDOW，15s 超时），结果经 `ApplyStatus.post_cmd_error` 异步显式可见（不并入 ok、不阻断）；统计与后置命令均不改「唯一允许写系统 hosts 的路径 = apply.rs」边界。
 
-编码：读入严格按 UTF-8 解码——**解码失败时 apply 显式失败**（备份照做、hosts 不写、错误上抛），不做 lossy 兜底回写（lossy 会把非 UTF-8 字节永久替换为 U+FFFD，违反区块外逐字节保留）。hosts 文件实际以 ASCII 为主；写出 UTF-8 无 BOM。
+编码：读入严格按 UTF-8 解码——**解码失败时 apply 显式失败**（错误上抛、不写盘、不备份：解码在读入步即失败，流程未达备份步骤，原文件原样不动），不做 lossy 兜底回写（lossy 会把非 UTF-8 字节永久替换为 U+FFFD，违反区块外逐字节保留）。hosts 文件实际以 ASCII 为主；写出 UTF-8 无 BOM。
 
 ### 5.2 跨条目重复主机名警告（r5b-plan §1，纯提示）
 - **定义**：同一主机名（lowercase 精确匹配，不去尾点）出现在 ≥2 个**启用**条目；
@@ -139,8 +139,8 @@
   收敛点，防模态按钮清早了被并发 Ask apply 重新置位）
 - **「暂不处理」**：dismissed 标志——写盘继续跳过、模态不自动弹，状态栏
   「hosts 待处理 ⚠」常驻 +「处理冲突」钮重开；重启即清（下会话检测重跑重新浮出）
-- 实现：`apply.rs::apply_system_hosts_checked(block, flush, policy) -> ApplyCheck`；
-  `apply_system_hosts` 保留为 Overwrite 兼容包装。单测 t_extract_block /
+- 实现：`apply.rs::apply_system_hosts_checked(block, flush, policy) -> ApplyCheck`
+  （唯一入口，策略参数直达；测试经局部 helper 走 Overwrite）。单测 t_extract_block /
   t_snapshot_roundtrip / t_conflict_* / t_dup_conflict_skip_recomputes（state.rs +
   apply.rs + mcp.rs::t_conflict_mcp_overwrite）
 

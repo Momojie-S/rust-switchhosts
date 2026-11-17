@@ -308,10 +308,27 @@ impl App {
         )
     }
 
-    /// 渲染当前 on=true 条目为自有区块文本（hosts-merge.md §2）
+    /// 渲染当前 on=true 条目为自有区块文本（hosts-merge.md §2）。只渲染不判重
+    /// （消费方只要区块文本；判重唯一消费路径 = apply_now_policy 的同源快照，
+    /// 审计 M-6：退出 flush 等路径不应多付一次判重）
     pub fn rendered_block(&self) -> String {
         let st = self.read_state();
-        Self::render_and_scan(&st.entries).0
+        let on: Vec<hosts::RenderEntry<'_>> = st
+            .entries
+            .iter()
+            .filter(|e| e.on)
+            .map(|e| hosts::RenderEntry {
+                title: &e.title,
+                origin: match e.kind {
+                    EntryKind::Local => hosts::Origin::Local,
+                    EntryKind::Remote => hosts::Origin::Remote {
+                        url: e.url.as_deref().unwrap_or(""),
+                    },
+                },
+                content: &e.content,
+            })
+            .collect();
+        hosts::render_block(&on)
     }
 
     // -- 持久化 -------------------------------------------------------------
@@ -441,7 +458,11 @@ impl App {
             });
         {
             let mut st = self.write_state();
-            // 冲突置位 / 成功收敛（见方法注释；真实失败不动 pending——模态错误槽承载）
+            // 冲突置位 / 成功收敛（见方法注释；真实失败不动 pending——模态错误槽承载）。
+            // 已知理论竞态（审计 M-1，接受现状）：GUI Ask 与 MCP Overwrite 并发 apply
+            // 时两者 write_state 的先后由 tokio 调度决定，若「清除」先于「置位」落锁
+            // 会残留 stale pending（幽灵模态）——下一次成功 apply 或模态任选其一动作
+            // 即收敛，概率极低；「单一收敛点」防的反向竞态（清早了被重置位）已正确覆盖
             if let Some((disk_block, expected_block)) = conflict {
                 st.pending_conflict = Some(ConflictInfo {
                     disk_block,

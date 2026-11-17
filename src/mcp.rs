@@ -437,10 +437,14 @@ async fn dispatch_tool(
         }
         "resolve_hostnames" => {
             let a: ResolveArgs = args_as(arguments)?;
-            // 「至少 1 个」校验留在 mcp 层（-32602 语义；共享层对空输入返回空
-            // Vec——GUI 空映射不走 RPC 错误语义，r5b-plan §3.1）
+            // 「至少 1 个」校验留在 mcp 层（共享层对空输入返回空 Vec——GUI 空
+            // 映射不走 RPC 错误语义，r5b-plan §3.1）；空数组违反 schema
+            // minItems:1 → schema 级不符走 -32602 而非 isError（mcp-api.md §4）
             if a.hostnames.is_empty() {
-                return Err(terr("hostnames 至少提供 1 个"));
+                return Err(ToolFailure::Rpc(RpcError::new(
+                    -32602,
+                    "Invalid params: hostnames 至少提供 1 个",
+                )));
             }
             // 去重 + 上限 50 + 并发解析 + 5s 超时全在共享层（resolve.rs，
             // 2026-11-16 R5b 抽取；系统解析器尊重 hosts 文件）。
@@ -579,7 +583,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "set_entry_enabled",
             "Enable or disable a hosts entry",
-            "Enable (enabled=true) or disable (enabled=false) one entry by id. On success the config is persisted and the managed block is automatically re-applied to the system hosts file (with backup), so disabled mappings disappear immediately. Returns {\"id\",\"on\",\"applied\":true,\"applied_at_ms\"}. Fails with isError when the id does not exist or the hosts write or config persistence fails (the error names the cause).",
+            "Enable (enabled=true) or disable (enabled=false) one entry by id. On success the config is persisted and the managed block is automatically re-applied to the system hosts file (with backup), so disabled mappings disappear immediately. If the managed block was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"on\",\"applied\":true,\"applied_at_ms\"}. Fails with isError when the id does not exist or the hosts write or config persistence fails (the error names the cause).",
             annotations(false, false, true, false),
             json!({
                 "type": "object",
@@ -606,7 +610,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "set_entry_content",
             "Set local entry content",
-            "Replace the body of a local entry with new hosts lines and automatically apply them to the system hosts file. Only local entries are writable; remote entries return isError pointing to refresh_remote. Returns {\"id\",\"applied\":true}. Fails with isError when the id does not exist, the entry is remote, or the hosts write or config persistence fails.",
+            "Replace the body of a local entry with new hosts lines and automatically apply them to the system hosts file. Only local entries are writable; remote entries return isError pointing to refresh_remote. If the managed block was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"applied\":true}. Fails with isError when the id does not exist, the entry is remote, or the hosts write or config persistence fails.",
             annotations(false, false, true, false),
             json!({
                 "type": "object",
@@ -620,7 +624,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "add_entry",
             "Add a hosts entry",
-            "Create a new entry; it always starts disabled (on=false), so existing system hosts content is unchanged until you enable it (unless this is the first entry: the managed marker block itself gets created). kind=local should provide content (hosts lines); kind=remote requires an http/https url and may set refresh_interval_sec (>=60 seconds; if omitted the entry has no recurring refresh schedule - it is fetched once shortly after creation, then only via refresh_remote). No content is fetched synchronously during creation. Returns {\"id\",\"on\":false}; the id is a generated UUID needed by all other tools. Fails with isError on empty title, missing/invalid remote url, or interval <60.",
+            "Create a new entry; it always starts disabled (on=false), so existing system hosts content is unchanged until you enable it (unless this is the first entry: the managed marker block itself gets created). kind=local should provide content (hosts lines); kind=remote requires an http/https url and may set refresh_interval_sec (>=60 seconds; if omitted the entry has no recurring refresh schedule - it is fetched once shortly after creation, then only via refresh_remote). No content is fetched synchronously during creation. The managed block is re-applied after creation; if it was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"on\":false}; the id is a generated UUID needed by all other tools. Fails with isError on empty title, missing/invalid remote url, or interval <60.",
             annotations(false, false, false, false),
             json!({
                 "type": "object",
@@ -637,7 +641,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "delete_entry",
             "Delete a hosts entry",
-            "Physically delete one entry by id and automatically re-apply the removal to the system hosts file. The deletion is irreversible (no trashcan; rolling hosts backups exist as a safety net). Repeating the call on the same id fails because the entry no longer exists. Returns {\"deleted\":true}. Fails with isError when the id does not exist or the hosts write or config persistence fails.",
+            "Physically delete one entry by id and automatically re-apply the removal to the system hosts file. The deletion is irreversible (no trashcan; rolling hosts backups exist as a safety net). If the managed block was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Repeating the call on the same id fails because the entry no longer exists. Returns {\"deleted\":true}. Fails with isError when the id does not exist or the hosts write or config persistence fails.",
             annotations(false, true, false, false),
             json!({
                 "type": "object",
@@ -663,7 +667,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "refresh_remote",
             "Refresh remote entries",
-            "Fetch current content of remote entries from their urls and update the cached bodies. Omit id to refresh all remote entries, or pass one id. The system hosts file is re-applied only when some fetched content actually changed. Returns {\"refreshed\":[ids],\"failed\":[]}; when any entry fails, the whole result is isError and failed lists {\"id\",\"error\"} per failing entry while refreshed entries still take effect. Each fetch is capped at 10MB with a 30s timeout.",
+            "Fetch current content of remote entries from their urls and update the cached bodies. Omit id to refresh all remote entries, or pass one id. The system hosts file is re-applied only when some fetched content actually changed; if that re-apply finds the managed block changed outside this app since the last write, the external changes are overwritten (the previous content is kept in hosts.bak). Returns {\"refreshed\":[ids],\"failed\":[]}; when any entry fails, the whole result is isError and failed lists {\"id\",\"error\"} per failing entry while refreshed entries still take effect. Each fetch is capped at 10MB with a 30s timeout.",
             annotations(false, false, true, true),
             json!({
                 "type": "object",
@@ -682,14 +686,14 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "apply_hosts",
             "Force apply to system hosts",
-            "Force-render all enabled entries and write the managed block to the system hosts file now, with backup and (per settings) ipconfig /flushdns. Normally unnecessary because every write tool already applies automatically; use it if you suspect the system hosts file was modified outside this app, or to verify the write path. Returns {\"bytes_written\",\"backup_path\",\"legacy_stripped\",\"invalid_lines\"} where invalid_lines counts lines in the resulting file that do not look like valid IP + hostname mappings (informational only). Fails with isError when the write fails.",
+            "Force-render all enabled entries and write the managed block to the system hosts file now, with backup and (per settings) ipconfig /flushdns. Normally unnecessary because every write tool already applies automatically; use it to verify the write path or to re-assert the managed block. If the managed block was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"bytes_written\",\"backup_path\",\"legacy_stripped\",\"invalid_lines\"} where invalid_lines counts lines in the resulting file that do not look like valid IP + hostname mappings (informational only). Fails with isError when the write fails.",
             annotations(false, false, true, false),
             json!({ "type": "object", "additionalProperties": false }),
         ),
         tool(
             "update_entry",
             "Update entry settings",
-            "Partial update of one entry's settings: only the provided fields change. title works for both local and remote entries. url and refresh_interval_sec apply to remote entries only (passing them for a local entry is an error); url must start with http:// or https:// and interval must be >=60 seconds; changing the url clears last_refresh_ms so the new address is re-fetched shortly. MCP cannot clear an interval back to \"no schedule\" (no null channel; use the GUI preset \"off\" for that). Persists config and re-applies as usual (hosts content itself is unchanged until the next refresh for remote entries). Returns {\"id\",\"applied\":true}. Fails with isError on empty/blank title, invalid url/interval, non-remote id for url/interval, missing id, or config persistence failure.",
+            "Partial update of one entry's settings: only the provided fields change. title works for both local and remote entries. url and refresh_interval_sec apply to remote entries only (passing them for a local entry is an error); url must start with http:// or https:// and interval must be >=60 seconds; changing the url clears last_refresh_ms so the new address is re-fetched shortly. MCP cannot clear an interval back to \"no schedule\" (no null channel; use the GUI preset \"off\" for that). Persists config and re-applies as usual (hosts content itself is unchanged until the next refresh for remote entries); if the managed block was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"applied\":true}. Fails with isError on empty/blank title, invalid url/interval, non-remote id for url/interval, missing id, or config persistence failure.",
             annotations(false, false, true, false),
             json!({
                 "type": "object",
@@ -1492,6 +1496,23 @@ mod tests {
             payload["results"].as_array().unwrap().len(),
             50,
             "超限截断到 50"
+        );
+    }
+
+    #[tokio::test]
+    async fn t_resolve_hostnames_empty_is_32602() {
+        // 空数组违反 schema minItems:1 → schema 级不符走 -32602（JSON-RPC
+        // error），不产生 isError 结果（mcp-api.md §4 原则，审计 I-2 修复）
+        let app = test_app(vec![]);
+        let r = router_for(&app);
+        let (_, v) = call(
+            &r,
+            r#"{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"resolve_hostnames","arguments":{"hostnames":[]}}}"#,
+        )
+        .await;
+        assert_eq!(
+            v["error"]["code"], -32602,
+            "空 hostnames 是 schema 级错误（minItems:1），走 -32602 而非 isError"
         );
     }
 
