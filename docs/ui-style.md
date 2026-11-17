@@ -16,7 +16,7 @@
 点（大面积高饱和选中块、层级扁平）在默认样式里以另一种形式存在。
 
 **目标**：开发者工具「现代深色」——Linear/Raycast 式中性深灰分层 + 1px 低透明度描边 +
-单一蓝 accent + GitHub Primer 状态色；深色为默认主题，浅色与跟随系统可切换、热切换。
+单一蓝 accent + WinUI SystemFill 语义色；深色为默认主题，浅色与跟随系统可切换、热切换。
 类目内（hosts 工具）没有颜值标杆，对标启动器类应用。
 
 **明确不做**（留痕）：
@@ -59,9 +59,9 @@
 | `text.muted` | `#5f6368` | **仅 palette 手绘位用**（禁用/占位性手绘文字）；egui 禁用态走 `disabled_alpha`（保持默认 0.5） |
 | `accent` | `#0078D4` | `selection.stroke`/`hyperlink_color`/手绘指示/主按钮填充 |
 | `accent.fg` | `#ffffff` | accent 底上的反白文字（主按钮 helper 用，egui 无 primary 槽位） |
-| `success` | `#3fb950` | apply 成功、MCP running、条目 on（Primer dark） |
-| `warning` | `#d29922` | 未保存修改、invalid_lines>0；同时落 `visuals.warn_fg_color` |
-| `danger` | `#f85149` | 错误、删除按钮；同时落 `visuals.error_fg_color` |
+| `success` | `#6ccb5f` | apply 成功、MCP running、条目 on（WinUI SystemFill Success dark） |
+| `warning` | `#fce100` | 未保存修改、invalid_lines>0；同时落 `visuals.warn_fg_color`（WinUI SystemFill Caution dark） |
+| `danger` | `#ff99a4` | 错误、删除按钮；同时落 `visuals.error_fg_color`（WinUI SystemFill Critical dark） |
 | `danger.press` | `#c42b1c` | 标题栏 ✕ hover（Win11 close 红，v0.5 §8.3；深浅同值） |
 | `faint.bg` | `#1a1c1f` | `visuals.faint_bg_color`（Grid striped） |
 | `code.bg` | `#1a1c1f` | `visuals.code_bg_color` |
@@ -87,7 +87,7 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
 | `border.focus` | `#c9cdd3` |
 | `text.primary/secondary/muted` | `#24292f` / `#57606a` / `#6e7781` |
 | `accent / accent.fg` | `#005FB8` / `#ffffff` |
-| `success/warning/danger` | `#1a7f37` / `#9a6700` / `#cf222e`（Primer light） |
+| `success/warning/danger` | `#0f7b0f` / `#9d5d00` / `#c42b1c`（WinUI SystemFill Success/Caution/Critical light） |
 | `danger.press` | `#c42b1c` | 标题栏 ✕ hover（Win11 close 红，v0.5 §8.3；深浅同值） |
 | `faint.bg / code.bg` | `#f0f1f3` / `#f0f1f3` |
 
@@ -296,9 +296,14 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   （替换 v0.4 的 38×22 绿）
 - **列表选中（Win11 ListView 规范）**：淡 accent 底（accent 35% alpha 叠加）+
   **左缘 3px accent 竖条**；hover = faint_bg；弃 §7 的整行实心胶囊
-- **预设下拉（ComboBox）**：刷新间隔与界面字号用预设选项而非自由输入（用户拍板
-  「不要自己填」）；条目已有非预设值（旧数据/MCP 设置）→ 下拉顶部显示
-  「自定义 N 秒 / N%」并保持选中——不静默改数据，换选即替换
+- **预设下拉（库 combo_box，2026-11-18 随阶段二组件迁移换装）**：刷新间隔与界面字号
+  用预设选项而非自由输入（用户拍板「不要自己填」）；条目已有非预设值（旧数据/MCP 设置）
+  → 下拉顶部显示「自定义 N 秒 / N%」并保持选中——不静默改数据，换选即替换。
+  控件形态随库（关闭态 32px input_bg 底 + ChevronDown、弹层 layer_bg 组件级无阴影
+  ——库 Fluent 直译，不触碰 §2.3 的 window/popup_shadow 槽位裁定、选中项 accent pill、
+  点项即关/点弹层空白不关不选/Escape 关/同窗互斥、宽度自然 hug），规格真源 =
+  egui-fluent2 `docs/dev/components/combo-box.md`；非预设置顶映射 = 调用点值枚举
+  （Custom 变体进项集，点击保值）
 - **分段选择器（连体容器，2026-11-16 R3 视觉审计修订）**：新建条目的类型选择、
   设置弹窗的主题三选（local|remote / 深色|浅色|跟随系统）用 `seg_control`——
   共享 1px 描边 + hover_bg 底座的单容器，段间 2px、active=accent 丸（内缩 2px），
@@ -312,8 +317,8 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   一律走自绘 `filled_button`（hover 提亮 10% / pressed 压暗 12% + 下移 1px）；
   `frame(false)` 按钮零反馈——图标钮 `icon_button` 自绘（hover 底 0.08s 淡入 +
   pressed 下移 1px，Fluent Bare-Minimum Fade 83ms 取整）；全局 `w.active` 档 =
-  pressed_bg（不再混用 selected_bg）、`w.open` = hovered（ComboBox 展开态不回退
-  egui 默认灰）；ToggleSwitch off 态 hover = rest（border_focus）加深 14% 黑
+  pressed_bg（不再混用 selected_bg）、`w.open` = hovered（弹层/浮窗展开态高亮；
+  消费位：导出浮窗聚焦标题栏高亮）；ToggleSwitch off 态 hover = rest（border_focus）加深 14% 黑
   ——两主题同向加深；不能用 hover_bg（深色下它比 rest 更暗，hover 反而消失）
 - **seg_button 高度 28**（=控件行 interact_size），25 会与同段下拉/输入框错位
 - **键盘可达（egui 0.37 Sense::click 含 FOCUSABLE，自绘控件焦点会隐形）**：
