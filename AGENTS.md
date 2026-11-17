@@ -1,19 +1,29 @@
 # rust-switchhosts 工作指令
 
-## 1. 项目简介
+## 1. 项目简述
 
 SwitchHosts 的 Rust 重写版：hosts 条目管理（egui 主窗口 + 系统托盘），内置 HTTP MCP server（127.0.0.1:17877）供 agent 使用。目标平台仅 Windows x64。
 
-核心价值排序：① 写系统 hosts 绝不覆盖自己区块之外的内容 ② 轻量不卡（单 exe，无浏览器内核）③ agent 可编程接入。
+核心价值排序（冲突时按此裁决）：
+
+1. **安全写入**：写系统 hosts 绝不覆盖自己区块之外的内容
+2. **轻量不卡**：单 exe，无浏览器内核
+3. **Agent 可编程接入**
+
+实现与文档冲突时：要么改文档、要么改代码，两者一致后才算完成；决策级变更（端口、标记格式、存储位置等）必须先改文档留痕再动代码。
 
 设计的事实来源在 `docs/`，动手实现前必须先读：
 
-- [docs/design.md](docs/design.md) —— 总体设计（背景、2026-11-14 现状侦察结论、已确认决策、架构、数据模型、实施顺序、验证清单）
-- [docs/hosts-merge.md](docs/hosts-merge.md) —— 系统 hosts 合并规范（安全核心）
-- [docs/mcp-api.md](docs/mcp-api.md) —— HTTP MCP server 规范
-- [docs/gui-selection.md](docs/gui-selection.md) —— GUI 框架选型调研（egui 确认依据、版本策略与实现注意事项）
+- [docs/design.md](docs/design.md) —— 总体设计（背景、现状侦察结论、已确认决策表、架构、数据模型、实施顺序、验证清单）
+- [docs/hosts-merge.md](docs/hosts-merge.md) —— 系统 hosts 合并规范（安全核心，含单测清单）
+- [docs/mcp-api.md](docs/mcp-api.md) —— HTTP MCP server 规范（含工具清单与 schema）
+- [docs/ui-style.md](docs/ui-style.md) —— UI 视觉主题规范（token 表即实现验收标准）
+- [docs/gui-selection.md](docs/gui-selection.md) —— GUI 框架选型调研（egui 确认依据）
+- [docs/r5b-plan.md](docs/r5b-plan.md) —— R5b 批设计（过渡性批文档：R5b 收口后长期结论已回写上述正典，本文档迁档，见 §7）
 
-实现与文档冲突时：要么改文档、要么改代码，两者一致后才算完成；决策级变更（端口、标记格式、存储位置等）必须先改文档留痕再动代码。
+### 1.1 临时目录
+
+一切临时需要的文件（过程稿、实验脚本、验收截图等），存放到 `.temp/` 目录下（已 gitignore，不入库）；改动过程档案固定放 `.temp/changes/`（§5.1）。
 
 ## 2. 目录结构
 
@@ -21,25 +31,21 @@ SwitchHosts 的 Rust 重写版：hosts 条目管理（egui 主窗口 + 系统托
 rust-switchhosts/
 ├── AGENTS.md           # 本文件
 ├── README.md
-├── docs/
-│   ├── design.md       # 总体设计
-│   ├── hosts-merge.md  # hosts 合并规范（含单测清单）
-│   ├── mcp-api.md      # MCP server 规范（含工具清单与 schema）
-│   ├── gui-selection.md # GUI 框架选型调研（egui 确认依据）
-│   └── ui-style.md     # UI 视觉主题规范（token 表即实现验收标准）
-├── src/                # 实现开始后按 docs/design.md 的模块划分建立
+├── docs/               # 正典文档（§1 清单；只写当前设计，§7）
+├── src/
 │   ├── main.rs         # 入口与启动序
-│   ├── state.rs        # AppState 共享状态 + 写管线锁
-│   ├── store.rs        # config.json 读写 + SwitchHosts 首启导入
-│   ├── hosts.rs        # 合并/渲染纯函数（无 IO，单测主战场）
-│   ├── apply.rs        # 写系统 hosts + 备份 + flushdns
+│   ├── state.rs        # AppState 共享状态 + 写管线锁（io_gate）+ 条目操作
+│   ├── store.rs        # config.json 原子读写 + SwitchHosts 首启导入 + 导入导出解析
+│   ├── hosts.rs        # 合并/渲染/判重/区块提取纯函数（无 IO，单测主战场）
+│   ├── apply.rs        # 写系统 hosts：冲突检测 → 备份 → 原子写 → flushdns（唯一写路径）
 │   ├── remote.rs       # remote 条目拉取与定时刷新
-│   ├── mcp.rs          # axum JSON-RPC /mcp + 工具实现 + 生命周期 supervisor
+│   ├── mcp.rs          # axum JSON-RPC /mcp + 11 工具分发 + 生命周期 supervisor
+│   ├── resolve.rs      # DNS 解析共享层（GUI「验证解析」与 MCP resolve_hostnames 共用）
 │   ├── tray.rs         # 托盘图标与菜单
 │   ├── theme.rs        # 深浅双 Style + 设计 token + 系统 Segoe/MDL2 加载（Inter 兜底）+ palette
-│   ├── ui.rs           # eframe 主窗口
-│   ├── win.rs          # Windows 杂项（单实例 mutex、schtasks 自启等）
-│   └── testutil.rs     # 测试专用环境（cfg(test)，重定向 config/hosts 路径）
+│   ├── ui.rs           # eframe 主窗口（自绘标题栏 + 左列 + 编辑区 + 状态栏 + 弹窗）
+│   ├── win.rs          # Windows 杂项（单实例 mutex、schtasks 自启、热键线程等）
+│   └── testutil.rs     # 测试专用环境（cfg(test)，重定向 config/hosts/快照路径）
 ├── Cargo.toml
 ├── build.rs            # 提权 manifest + 图标嵌入
 └── assets/
@@ -50,7 +56,7 @@ rust-switchhosts/
 ## 3. 构建与运行
 
 - `cargo build` / `cargo run` / `cargo test`
-- 提权 manifest 由 feature 门控：默认构建带 `requireAdministrator`（启动弹一次 UAC）；开发调试用 `cargo run --no-default-features` 跳过提权，避免每次 run 都弹 UAC
+- 提权 manifest 由 feature 门控：默认构建带 `requireAdministrator`（启动弹一次 UAC）；开发调试用 `cargo run --no-default-features` 跳过提权，避免每次 run 都弹 UAC（此时写 hosts 权限失败属预期，可用于测试失败反馈路径）
 - 发布：`cargo build --release` 产出单 exe
 
 ## 4. 硬性约束（违反即 bug）
@@ -64,7 +70,125 @@ rust-switchhosts/
 7. 依赖保持精简：MCP 不用 rmcp，自研 axum 实现（理由见 docs/mcp-api.md）；不引入 GUI 框架之外的重量级依赖
 8. 任何方案一律治本、最优优先：修根因而非表象，禁止补丁式绕过（吞错误、跳过或放宽测试、特例硬编码规避通用实现、重试掩盖失败等）；治本方案若代价更高，须先明示权衡再定，不得默认走捷径
 
-## 5. 文档维护规范
+## 5. 开发流程规范
 
-- docs/ 各文档自包含，不引用本仓库之外目录的约定
-- 本文件 §4 硬性约束与 docs/design.md 决策表需同步变更
+项目改动，遵循「迭代设计 → 设计 review → 代码实现 → 代码 review → 文档更新」的开发周期。改动分级：决策级内容（行为语义、正典文档结论、对外契约）走完整周期；调参与文案等非决策内容直接修改。
+
+两个 review 关口均由子 agent 执行，用户不参与 review。
+
+### 5.1 迭代设计
+
+在 `.temp/changes/` 下创建 `yyyy-MM-dd-xxx/` 目录（每次改动一个目录），内部采用总分方式写设计文档：
+
+```text
+.temp/changes/<slug>/
+├── overview.md        # 总文档（必有）：状态行（阶段/轮次/终态）、背景与目标、
+│                      #   非目标、方案对比（带推荐与理由）、决策表（决策/选择/理由，
+│                      #   重审翻案标 🔁）、分文档索引
+├── 10-ui.md           # 分：UI / 交互规格（token、控件、状态档、视觉验收点）
+├── 20-api.md          # 分：接口/契约设计（state 层签名、MCP 工具契约变化、破坏性标注）
+├── 30-spec.md         # 分：正典文档修订草案（决策级变更必填：改哪个文件哪些节、改成什么）
+├── 40-acceptance.md   # 分：验收标准（单测点 + 实机验收操作；每条标注 §6.2 四层归属）
+├── 50-plan.md         # 分：实现策略（任务分解、实现顺序、依赖、每任务验证点）
+├── review-design/     # 设计 review 产物：r1.md、r2.md…
+└── review-code/       # 代码 review 产物：<阶段>-rN.md、overall-rN.md
+```
+
+- 分文档按需开：五个常见件不是必开清单，小改动可以只有 `overview.md` 加一个分文档
+- `50-plan.md` 在设计 review 无阻断项后定稿；设计被打回重改则实现顺序与依赖作废重排
+- 过渡说明：R5b 批的 `docs/r5b-plan.md` 先于本规范存在，保留至批收口，此后批设计一律走本节
+
+### 5.2 设计 review
+
+发起子 agent 做**无前提** review：审查者只拿到 `.temp/changes/<目录>/` 的设计文档本身，不带设计者的意图说明与倾向引导，自由挖掘设计中的问题。
+
+结论分三级：Critical（阻断项，立即处理）、Important（阻断项，不处理不得进入下一阶段）、Minor（记录，不阻断）。目标是收敛到无阻断项：发现阻断项打回 5.1 优化设计，迭代至无阻断项再进入代码实现。
+
+review 多轮进行，每轮都是**全量**无前提 review——冷读当前版全部设计文档、自由挖掘，不做「只核对上轮修复」的范围收窄；第 2 轮起额外带入上一轮发现清单（`review-design/r(N-1).md`）。每轮产出 `review-design/rN.md`：三级发现清单 + 终态（仍有阻断项 → 打回 5.1；无阻断项 → 放行）。
+
+### 5.3 代码实现
+
+按定稿的 `50-plan.md` 分阶段派子 agent 实现。**每阶段**实现完成后触发代码 review（机制见 5.4，阶段级），发现问题打回**该阶段的实现子 agent**修复，修完重审；阶段收敛到无阻断项才进入下一阶段。进入新阶段时可以换新的实现子 agent。实现遵循 §6.3 的测试先行分级。
+
+### 5.4 代码 review
+
+无前提 review（同 5.2 机制：冷读全量、自由挖掘、三级分诊、多轮至无阻断项，每轮产出 rN 文件），审查对象从设计文档换成代码。两个触发场景：
+
+- **阶段级**（5.3 引用）：每阶段实现完成后审查该阶段交付；有问题打回该阶段实现 agent
+- **整体级**：全部阶段完成后做 change 收口审查——跨阶段集成 + 对照 `40-acceptance.md` 全量验收（`cargo test` 全绿 / 实机验收逐项过），产物 `review-code/overall-rN.md`；过了这道进入 5.5 文档更新
+
+### 5.5 文档更新
+
+1. `30-spec.md` 草案正式回写正典（改哪节、改成什么，设计期已定稿）
+2. 派子 agent 核对回写完整性：对照 change 目录逐项检查正典是否更新到位、数值/契约是否与代码一致（对照表见 §7.2）
+3. 核对通过后本 change 才算关闭；`.temp/changes/` 下该目录为过程档案，不入库，关闭后可清理——结论已进正典
+
+## 6. 测试规范
+
+### 6.1 测试基座
+
+- **`cargo test` 单元测试**：纯逻辑主战场——`hosts.rs`（合并/渲染/判重/解析，§4.3）与 `mcp.rs`（JSON-RPC 分发与工具链路）必须持单测；`state.rs`（冲突语义/开关原子性/导入批）、`store.rs`（导入导出）、`remote.rs`（到期判断）、`resolve.rs`（解析/判定）随行为走
+- **实机截图管线**（`%TEMP%\sh-ui\`：capture4.ps1 / click.ps1 / sendkey.ps1）：UI 层验收。PrintWindow 抓真实窗口（须 `SetProcessDPIAware`，150% 缩放机器必需），产出图交子 agent 读图（§6.2 第 3 层）
+- **快照回归（egui_kittest）**：规划项，未引入。渲染进内存、输入构造事件、逐像素比对基准图——引入时另行 change（§5），不作为现状义务
+
+两条基座规则：
+
+- **测试内环境确定性**：hosts/config/快照路径经 `testutil` 重定向到进程级临时目录（`write_hosts` 连带清冲突快照，测试从「无快照」基线出发互不继承）；涉及解析的测试用确定结果源（localhost / `.invalid` 域名），不依赖外网
+- **实机验收不裸奔**：凡改 hosts 的实机操作走 app 自身管线（有备份兜底）；手工触发场景（如冲突检测的手改区块）改完即复原，收尾核对 hosts/测试条目/fixture 全部还原（r5b-plan §7 为范例）
+
+### 6.2 四层测试模型
+
+| 层 | 谁判断 | 本仓判断什么 |
+|---|---|---|
+| 1 断言 | 机器自动（cargo test） | 合并/渲染输出逐字比对、冲突状态机（跳写/置位/收敛/回滚）、MCP 契约形状（schema/isError/-32602）、判重结果与顺序、导入解析与校验 |
+| 2 快照回归 | 机器像素对比 | 规划项（§6.1），引入前无此层 |
+| 3 agent 读图 | 子 agent 读截图 | Fluent 形态（选中态/焦点环/hover 分档）、布局账目（无顶出/裁切/滚动到底）、深浅主题可读性、新 UI 面实机走查；判断标准写在 `40-acceptance.md` 或批验收清单 |
+| 4 人验收 | 用户 | 最终观感拍板、手感（拖拽/动效/响应节奏） |
+
+第 3 层的图来自实机截图管线；agent 判断不了的条目升级给人。
+
+### 6.3 测试先行分级
+
+按改动性质分级适用，不搞一刀切：
+
+- **新纯函数 / 新行为语义 / 修 bug**：断言先行——先写测试跑红（且**正确地失败**：失败原因必须是功能缺失；报错是假红先修测试，直接通过说明测的是已有行为），再实现到绿。修 bug 禁止无复现测试
+- **接线类改动**（UI 按钮挂已有操作、文案调整）：实现后补关键断言，视觉归第 3/4 层
+- **调参 / 观感类**（颜色/间距/文案手感）：不要求断言先行，由读图与人验收把关
+
+改动的归类写在 change 的 `overview.md` 或 `50-plan.md`；实现子 agent 按类执行，代码 review 按类核对。
+
+### 6.4 绿的定义
+
+整个测试套件全过才算绿（`cargo test` 全量，不只跑新测试）；跑出的无关失败也要如实报告，禁止静默跳过或放宽测试（§4.8）。
+
+## 7. 文档规范
+
+文档只描述当前设计：不写「当前是什么、准备做什么、何时裁定」这类过程与历史信息——历史归 git 提交信息，过程归 `.temp/changes/`，文档更新即覆盖，不追加变更记录。
+
+### 7.1 数值的单一真源
+
+数值分三层，各有唯一住处，其余地方只引用名字或逐字复制，两处各写一份即违规：
+
+| 层 | 例子 | 住处 |
+|---|---|---|
+| 颜色 token（随主题变） | accent #0078D4、hover_bg、pressed_bg | `theme.rs` 的 Palette（深浅各一份）+ ui-style.md §2 |
+| 共享几何/动效常量（不随主题变） | 标题栏 36px、左列 300px、防抖 800ms、焦点环 | `theme.rs` / `ui.rs` 顶部具名常量 + ui-style.md 对应节 |
+| 控件/局部专有规格 | 验证面板列宽、Spinner 占位 26×26 | 控件代码旁具名常量 + ui-style.md §8 控件规格 |
+
+### 7.2 正典同步义务
+
+| 改动触及 | 必须同步 |
+|---|---|
+| 条目模型 / 存储位置 / 提权 / 端口等决策 | docs/design.md §3 决策表（先改文档再动代码，§1） |
+| 合并/渲染/冲突检测行为 | docs/hosts-merge.md（含单测清单全绿，§4.3） |
+| MCP 工具契约（schema/语义/错误约定） | docs/mcp-api.md（写工具 description 同步副作用说明） |
+| token / 版式 / 控件规格 / 新 UI 面 | docs/ui-style.md（token 表即验收标准） |
+| 模块增删 | 本文件 §2 目录树 + docs/design.md §5 模块表 |
+
+### 7.3 外部正典（UI 视觉，与 ui-style.md 冲突时以 ui-style.md 为准）
+
+1. [Fluent 2 官网](https://fluent2.microsoft.design) —— 设计语言总纲
+2. [Geometry in Windows 11](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/geometry) —— 圆角分层规范
+3. [Typography in Windows](https://learn.microsoft.com/en-us/windows/apps/design/signature-experiences/typography) —— 字阶 ramp
+4. [Segoe Fluent Icons 字形表](https://learn.microsoft.com/en-us/windows/apps/design/style/segoe-fluent-icons-font) —— 图标码位（兼容 MDL2）
+5. [microsoft-ui-xaml 源码](https://github.com/microsoft/microsoft-ui-xaml) —— 控件状态色实际数值（hover/pressed 档）
