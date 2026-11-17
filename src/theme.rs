@@ -370,7 +370,7 @@ pub fn filled_button(
     let p = palette(ui.ctx().theme());
     let label: String = text.into().text().to_string();
     let font_id = egui::FontId::proportional(ui.text_style_height(&TextStyle::Button));
-    let galley = ui.painter().layout_no_wrap(label, font_id, p.accent_fg);
+    let galley = ui.painter().layout_no_wrap(label.clone(), font_id, p.accent_fg);
     let padding = ui.style().spacing.button_padding;
     let size = galley.size() + 2.0 * padding;
     let (rect, resp) = ui.allocate_exact_size(
@@ -402,7 +402,7 @@ pub fn filled_button(
         p.accent_fg,
     );
     paint_focus_ring(ui, &resp, rect, 4);
-    resp.widget_info(|| egui::WidgetInfo::new(egui::Role::Button));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.clone()));
     resp
 }
 
@@ -533,6 +533,7 @@ pub fn hosts_line_job(line: &str, p: &Palette) -> egui::text::LayoutJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, PoisonError};
     use egui::TextStyle;
 
     #[test]
@@ -629,5 +630,59 @@ mod tests {
         assert_eq!(LIGHT.danger_press, DARK.danger_press, "深浅同值");
         assert_ne!(DARK.selected_bg, DARK.panel_bg, "选中底与面板底可区分");
         assert_ne!(LIGHT.selected_bg, LIGHT.panel_bg);
+    }
+
+    // -- UI 快照回归基座（AGENTS.md §6.1）------------------------------------
+    // kittest 渲染进内存（不开真窗口），基准图入库 tests/snapshots/。
+    // 确定性规则（每条必守，范本 = egui-fluent2 tests/）：内置字体（不调
+    // install_fonts——系统 Segoe 因机器而异）+ allow_missing_glyphs（缺字形渲染
+    // 替换形，确定不 panic）+ with_context_setup 钉 Style（不晚于首帧布局）+
+    // with_theme 钉主题；有意改视觉 UPDATE_SNAPSHOTS=true 重生成基准，无意漂移
+    // 即红灯。
+
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    /// wgpu 无头设备并行创建在本机会驱动级崩溃（STATUS_ACCESS_VIOLATION，RDP
+    /// 会话对并发 GPU 实例敏感）——快照渲染经此锁全局串行；断言测试不渲染、
+    /// 不受影响（范本同款，egui-fluent2 tests/check_box.rs）
+    static RENDER_LOCK: Mutex<()> = Mutex::new(());
+
+    fn button_harness(theme: egui::Theme) -> egui_kittest::Harness<'static, u32> {
+        egui_kittest::Harness::builder()
+            .with_size(egui::vec2(180.0, 64.0))
+            .allow_missing_glyphs()
+            .with_theme(theme)
+            .with_context_setup(install_styles)
+            .build_ui_state(
+                |ui, clicks| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let p = palette(ui.ctx().theme());
+                        if filled_button(ui, "Apply", p.accent, true).clicked() {
+                            *clicks += 1;
+                        }
+                    });
+                },
+                0u32,
+            )
+    }
+
+    #[test]
+    fn t_snapshot_filled_button_dark() {
+        let _g = RENDER_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut h = button_harness(egui::Theme::Dark);
+        h.step();
+        h.snapshot("filled-button-dark");
+        // 层 1 交互断言：可访问性名可查 + 构造点击命中回调（无真窗口）
+        h.get_by_label("Apply").click();
+        h.run();
+        assert_eq!(*h.state(), 1, "filled_button 构造点击应命中回调");
+    }
+
+    #[test]
+    fn t_snapshot_filled_button_light() {
+        let _g = RENDER_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut h = button_harness(egui::Theme::Light);
+        h.step();
+        h.snapshot("filled-button-light");
     }
 }

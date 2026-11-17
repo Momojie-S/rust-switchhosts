@@ -128,8 +128,13 @@ review 多轮进行，每轮都是**全量**无前提 review——冷读当前�
 ### 6.1 测试基座
 
 - **`cargo test` 单元测试**：纯逻辑主战场——`hosts.rs`（合并/渲染/判重/解析，§4.3）与 `mcp.rs`（JSON-RPC 分发与工具链路）必须持单测；`state.rs`（冲突语义/开关原子性/导入批）、`store.rs`（导入导出）、`remote.rs`（到期判断）、`resolve.rs`（解析/判定）随行为走
-- **实机截图管线**（`%TEMP%\sh-ui\`：capture4.ps1 / click.ps1 / sendkey.ps1）：UI 层验收。PrintWindow 抓真实窗口（须 `SetProcessDPIAware`，150% 缩放机器必需），产出图交子 agent 读图（§6.2 第 3 层）
-- **快照回归（egui_kittest）**：规划项，未引入。渲染进内存、输入构造事件、逐像素比对基准图——引入时另行 change（§5），基座与确定性规则照本机组件库的现成实现学（范本与要点见 AGENTS.local.md「测试基座学习」），不作为现状义务
+- **实机截图管线**（`%TEMP%\sh-ui\`：capture4.ps1 / click.ps1 / sendkey.ps1）：真实窗口验收（150% 缩放机器须 `SetProcessDPIAware`），产出图交子 agent 读图（§6.2 第 3 层）
+- **快照回归（egui_kittest）**：UI 层像素回归基座——渲染进内存（不开真窗口，桌面零干扰）、输入是构造事件直接进 egui 队列；dev-dependency 与 egui **严格同版**（0.37，跨版不保渲染一致）。基座确定性规则（每条必守，范本 = 自用库 egui-fluent2 的 tests/）：
+  - 测试内只用 egui 内置字体，**不调 `install_fonts`**（系统 Segoe 因机器而异）；CJK/图标字形显式 `.allow_missing_glyphs()`（渲染替换形，确定且不 panic）
+  - Style 经 `with_context_setup(install_styles)` 安装（不晚于首帧布局）
+  - 钉死 pixels_per_point 与主题；含动效的内容钉 time（`input_mut().time = Some(1.0)`——不钉则动效相位是 kittest 内部循环步数的副产品，升版会静默移位）
+  - 基准图入库 `tests/snapshots/`；有意改视觉 `UPDATE_SNAPSHOTS=true` 重生成基准，无意漂移即红灯
+  - 状态矩阵口径：控件 × 深浅主题 × rest/hover/pressed/focus/disabled 逐态一图（随控件接入逐步铺开）
 
 两条基座规则：
 
@@ -140,8 +145,8 @@ review 多轮进行，每轮都是**全量**无前提 review——冷读当前�
 
 | 层 | 谁判断 | 本仓判断什么 |
 |---|---|---|
-| 1 断言 | 机器自动（cargo test） | 合并/渲染输出逐字比对、冲突状态机（跳写/置位/收敛/回滚）、MCP 契约形状（schema/isError/-32602）、判重结果与顺序、导入解析与校验 |
-| 2 快照回归 | 机器像素对比 | 规划项（§6.1），引入前无此层 |
+| 1 断言 | 机器自动（cargo test） | 合并/渲染输出逐字比对、冲突状态机（跳写/置位/收敛/回滚）、MCP 契约形状（schema/isError/-32602）、判重结果与顺序、导入解析与校验；kittest 内的交互断言（点击命中/状态翻转/可访问性名） |
+| 2 快照回归 | 机器像素对比 | 渲染图与基准图逐像素比对，防未来无意漂移；有意改视觉时 `UPDATE_SNAPSHOTS=true` 重生成基准 |
 | 3 agent 读图 | 子 agent 读截图 | Fluent 形态（选中态/焦点环/hover 分档）、布局账目（无顶出/裁切/滚动到底）、深浅主题可读性、新 UI 面实机走查；判断标准写在 `40-acceptance.md` 或批验收清单 |
 | 4 人验收 | 用户 | 最终观感拍板、手感（拖拽/动效/响应节奏） |
 
