@@ -361,6 +361,9 @@ mod tests {
     async fn t_backup_semantics() {
         let _g = testutil::io_lock();
         // 备份内容正确性：写前内容为 "X"，apply 后 hosts.bak == "X"
+        // bak-first 跨测试存活（testutil 有意不清备份目录）——本测要断言
+        // 「首次固定」语义，先自立基线：删掉别的测试留下的 bak-first
+        let _ = std::fs::remove_file(store::config_dir().join("hosts.bak-first"));
         testutil::write_hosts("X");
         let block = hosts::render_block(&[]);
         let r = apply_system_hosts(&block, false);
