@@ -249,9 +249,9 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
 - **token 增量**（§2.1/2.2 补两行）：`syntax.comment`（dark `#6a9955` / light
   `#3c8051`）、`syntax.ip`（dark `#61afef` / light `#0969da`）
 - **只读高亮代码视图** `draw_hosts_code_view`：ScrollArea 每行 `[行号(等宽右对齐,
-  text_muted)][高亮 job]`——用于 remote 缓存正文与「系统 hosts」视图；**可编辑的
-  local 编辑器保持 TextEdit 朴素渲染**（egui TextEdit 无行号/高亮能力，不做逐行
-  TextEdit 的伪编辑器 hack，留痕）
+  text_muted)][高亮 job]`——用于 remote 缓存正文与「系统 hosts」视图。可编辑的
+  local 编辑器 2026-11-19 已迁库 multiline_text_edit（官方 TextBox 形态：Wrap 折行、
+  无行号无高亮——高亮归只读视图；原「朴素渲染」留痕作废）
 - 「系统 hosts」视图数据：UiApp 缓存 `Option<String>`，首次点击经 spawn_blocking 读
   `store::hosts_path()`，工具行提供刷新按钮
 
@@ -296,9 +296,10 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   「读注册表跟随系统主题色」列为后续增强
 - **文本光标与选区（2026-11-17 随库接入生效）**：`text_cursor` = accent 1px（唯一采纳
   演进）；`visuals.selection` 整对维持现状（bg=淡 selected_bg 底、stroke=accent 兼选中
-  文字前景与聚焦 TextEdit 边框——单行四处已迁库（聚焦=accent 下划线，不走本槽），本槽
-  聚焦边框消费位仅剩 hosts 多行编辑器，库版 accent 实底成对演进继续待多行迁库时
-  重裁定）；`popup_shadow` 维持 egui 基线（裁定延续）
+  文字前景与聚焦 TextEdit 边框——单行四处与 hosts 多行编辑器均已迁库（聚焦=accent 下划线，
+  不走本槽），本槽聚焦边框消费位清零——「库版 accent 实底成对演进」议题随之消解，
+  selection 整对维持现状恢复点（bg=selected_bg 淡底、stroke=accent 兼选中文字色）；
+  `popup_shadow` 维持 egui 基线（裁定延续）
 - 窗口默认 **1080×720**
 
 ### 8.2 控件规格
@@ -316,12 +317,18 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   egui-fluent2 `docs/dev/components/combo-box.md`；非预设置顶映射 = 调用点值枚举
   （Custom 变体进项集，点击保值）
 - **单行输入框（库 text_edit，2026-11-18 随阶段二组件迁移换装）**：过滤框 / 编辑弹窗
-  标题与 URL / 设置·后置命令四处换装（hosts 多行编辑器保持原生，见 §7.2 留痕）。
-  控件形态随库（32px 高 input_bg 底 + 1px 边框圆角 4、聚焦底边 accent 2px 下划线、
-  聚焦+非空清除钮（点击清空、不转移焦点）），规格真源 = egui-fluent2
+  标题与 URL / 设置·后置命令四处 + hosts 多行编辑器（2026-11-19 随阶段二组件迁移⑥
+  换装）共五处换装。控件形态随库（32px 高 input_bg 底 + 1px 边框圆角 4、聚焦底边
+  accent 2px 下划线、聚焦+非空清除钮（点击清空、不转移焦点）），规格真源 = egui-fluent2
   `docs/dev/components/text-edit.md`；宽度经 `text_edit_width` spacing 逐调用点覆盖
   （过滤框满宽 / 标题与 URL 300 / 后置命令默认 280）；键语义保持：Esc 清过滤、
-  标题 Enter=保存（UE 审计 #6）
+  标题 Enter=保存（UE 审计 #6）。多行 `multiline_text_edit`（hosts 正文编辑器）：
+  官方 TextBox 单模板——Wrap 单档折行（宽度通道：调用侧 `text_edit_width` spacing
+  设可用宽，egui 默认 280px 需逐点覆盖）、高度封顶态内建纵向滚动（消费侧传可用高）、
+  聚焦 accent 2px 底边下划线、hint 占位、无清除钮（官方多行恒无）、Enter 换行不丢焦；
+  行号列随迁撤除（行数统计由编辑区标题行「N 行 · M B」承接）；编辑器 id = per-entry
+  scope_id 作用域（跨条目 undoer 隔离 + 兄弟控件移位免疫）；无 layouter/字体通道
+  （egui clip_text 对 multiline 静默无效，NoWrap 后置——库文档坑注）
 - **信息条（库 info_bar，2026-11-18 随阶段二组件迁移换装）**：首启导入
   反馈横幅（编辑区顶部）换装，三档 severity 映射——Imported→Success
   （CHECKMARK 盘）、NoLegacyEntries→Informational（INFO 盘）、
@@ -445,7 +452,7 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
 │ 左列 300px            │ 编辑区                     │
 │ ▍🖥 系统 hosts（行）   │ [icon][标题][只读徽章] ··· [↻]│
 │ [+ 新增] [导入] [导出] │ ┌─────────────────────┐  │
-│ [🔍 过滤框]           │ │行号│ local 可编辑正文  │  │
+│ [🔍 过滤框]           │ │ local 可编辑正文(TextBox)│ │
 │ ▍条目行 [✏][🗑][开关]  │ │行号│ remote 只读高亮   │  │
 │  条目行 [✏][🗑][开关]  │ │行号│ 系统 hosts 只读   │  │
 │  …（滚动）            │ └─────────────────────┘  │
@@ -467,12 +474,11 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   subtle「只读」徽章；刷新=**纯图标钮（RTL 布局贴右缘）**，remote 与系统 hosts
   两视图统一；系统 hosts 标题行同构降噪（注解「（只读；真正修改请走条目）」→
   只读徽章）；local = 自动生效状态徽章（见 8.5）
-- **行号列（仅 local 可编辑视图，评审钉死的防错位硬约束）**：单
-  `ScrollArea::both()` 内 `horizontal` 并排 [行号列][`TextEdit
-  .wrap_mode(TextWrapMode::Extend)`]——垂直滚动天然同步；行号列 `item_spacing.y=0`
-  且顶部补偿 TextEdit frame `inner_margin.y`；接受横向滚动时行号滚出视野。
-  **remote/系统 hosts 只读视图维持逐行 Label 方案（无 TextEdit 无错位面），
-  不要套用此方案**
+- **hosts 正文编辑器（2026-11-19 迁库 multiline_text_edit）**：官方 TextBox 形态
+  （Wrap 折行、聚焦 accent 下划线、封顶态内建滚动），行号列随迁撤除（原
+  「评审钉死的防错位硬约束」条载体消失——行数统计由标题行「N 行 · M B」承接；
+  per-entry scope_id 隔离，见 §8.2 多行规格句）；remote/系统 hosts 只读视图维持
+  逐行 Label 方案（无 TextEdit 无错位面）
 - ~~编辑区 footer「N 行 · X B」保留~~ **2026-11-16 撤销（用户反馈「滚动条到不了底」
   根因）：独立 footer 与 ScrollArea 的高度账目差（-28 hack）永远差几像素——治本 =
   footer 删除，「N 行 · X B」并入标题行**（RTL：`… [行数·字节][icon][标题][徽章] [↻]`，
@@ -634,7 +640,7 @@ R3 P2：恒「启用」误导——按钮语义与开关状态相反）；编辑
 - [ ] 🗑 确认 → 物理消失；hosts 区块同步移除；apply 失败红字显式
 - [ ] local 自动生效：停顿后 hosts 变化 + ✓ 徽章；切换条目/隐藏托盘/托盘退出均不丢字；
       apply 失败 ✗ 徽章 + 状态栏详情（`--no-default-features` 未提权下验证）；
-      行号列与正文首/末行在任意滚动位置对齐（切换字号/主题后复验）
+      hosts 正文编辑器 = 库 TextBox 形态（聚焦下划线/封顶滚动），深浅两主题观感复验
 - [ ] 导入：hosts 文本 → 单条目（立即生效提示）；归档 JSON → 追加（含 id 冲突重生
       成、非法条目剔除标注）；非归档 JSON / >10MB / 非 UTF-8 显式报错；settings
       未被动
