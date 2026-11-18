@@ -180,7 +180,7 @@ review 多轮进行，每轮都是**全量**无前提 review——冷读当前�
 |---|---|---|
 | 颜色 token（随主题变） | accent #0078D4、hover_bg、pressed_bg | **egui-fluent2 `palette.rs` 的 Palette**（path 依赖，深浅各一份）+ ui-style.md §2；项目特有 syntax 两色住 `theme.rs` SyntaxColors |
 | 共享几何/动效常量（不随主题变） | 标题栏 36px、左列 300px、防抖 800ms、焦点环 | egui-fluent2（`style.rs` 装配值；`spec.rs` 具名常量随库控件重建接线）+ `theme.rs` 项目专有常量（焦点环宽 1.5px 等，阶段二随件迁库）+ `ui.rs` 顶部具名常量（布局/控件专有）+ ui-style.md 对应节 |
-| 控件/局部专有规格 | 验证面板列宽、Spinner 占位 26×26 | 控件代码旁具名常量 + ui-style.md §8 控件规格 |
+| 控件/局部专有规格 | 验证面板列宽、进度环占位 26×26 | 控件代码旁具名常量 + ui-style.md §8 控件规格 |
 
 ### 7.2 正典同步义务
 

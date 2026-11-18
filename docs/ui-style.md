@@ -332,6 +332,14 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   真源 = egui-fluent2 `docs/dev/components/info-bar.md`；开合由
   startup_notice Option 持态（点关置 None，会话内常驻不跨会话）；
   动作钮槽不消费。
+- **进度环（库 progress_ring，2026-11-18 随阶段二组件迁移换装）**：
+  三处加载占位换装（编辑弹窗 remote 刷新位 26×26 槽 / 验证解析钮位
+  busy 84×26 槽 / 验证面板 in_flight 行流内），一律不确定态（`None`，
+  三处均无进度源等待语义）。控件形态随库（accent 弧无背环、直径 16
+  =库下限、描边 1.5px@16 随 3/32 比例、两弧伸缩+旋转 2s 关键帧动画、
+  ProgressIndicator role 不确定态无 value——与原 Spinner 同 role），
+  规格真源 = egui-fluent2 `docs/dev/components/progress.md`；两处固定
+  槽位（行高不跳语义，布局审计 #2-7）与 hover 文案逐字保持。
 - **分段选择器（连体容器，2026-11-16 R3 视觉审计修订）**：新建条目的类型选择、
   设置弹窗的主题三选（local|remote / 深色|浅色|跟随系统）用 `seg_control`——
   共享 1px 描边 + hover_bg 底座的单容器，段间 2px、active=accent 丸（内缩 2px），
@@ -455,13 +463,13 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   根因）：独立 footer 与 ScrollArea 的高度账目差（-28 hack）永远差几像素——治本 =
   footer 删除，「N 行 · X B」并入标题行**（RTL：`… [行数·字节][icon][标题][徽章] [↻]`，
   图标与行数间 `add_space(8)`）；ScrollArea 直接占满标题行以下全部剩余高度；
-  刷新中 Spinner 用 26×26 `allocate_exact_size`+`ui.put` 占位（与 icon_button
+  刷新中进度环（16）居中于 26×26 `allocate_exact_size` 槽位占位（与 icon_button
   命中区等尺寸，行高不跳）
 
 ### 8.5 交互定稿
 
 - **反馈闭环（2026-11-15 UE 双审计 24 项摩擦点修复定稿，治「以为坏了/点了没反应」）**：
-  - remote「立即刷新」：进行中 Spinner 占位防重连点；完成 → 状态栏蓝字
+  - remote「立即刷新」：进行中进度环占位防重连点；完成 → 状态栏蓝字
     「刷新完成：内容已更新 / 与缓存一致」，失败红字
   - ✏ 保存失败**留在弹窗**（in-flight 禁保存钮显示「保存中…」，结果回传
     `edit_save_result`，对齐删除弹窗模式）；新建 remote 保存成功立即首拉
