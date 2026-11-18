@@ -177,15 +177,32 @@ struct EditDialog {
     save_in_flight: bool,
 }
 
-/// 🗑 删除确认弹窗（§8.5：删除后不可恢复；失败红字留在弹窗）
+/// 🗑 删除确认弹窗（§8.5：删除后不可恢复）。库 ContentDialog 点击必关模型：
+/// open 持态供退场写回检测（库自收敛，零外部写）；双发防护上移 UiApp
+/// delete_in_flight（r1-C1.5），失败反馈走 last_error 状态栏（30-spec §3）
 struct DeleteConfirm {
     id: String,
     title: String,
     /// 确认框上下文摘要（R5 UE #7）：同名/相似标题不可分辨——类型 + URL 或
     /// 行数一行说清「删的是哪个、删了会发生什么」
     summary: String,
-    in_flight: bool,
-    error: Option<String>,
+    open: bool,
+}
+
+/// 导入错误弹窗包装（20-api §4）：text = 错误文案快照 + open 持态（库
+/// ContentDialog 退场写回检测；ImportErrorUi 自排除 hold 防退场窗口内第二
+/// 错误被写回链吞没，r5-M-r5-3）
+struct ImportErrorUi {
+    text: String,
+    open: bool,
+}
+
+/// 导入预览弹窗包装（20-api §4）：ImportParse 在 store.rs（本 change 零触碰，
+/// r2-I-r2-2）——open 持态 + 打开抑制门（兄弟开着不调库不写回不收敛，
+/// r3-I-r3-3）+ poll_import_parse 自排除 hold（r7-I-r7-1）
+struct ImportPreviewUi {
+    parse: crate::store::ImportParse,
+    open: bool,
 }
 
 /// 列表行投影（R3 性能 P2#12）：每帧只拷行绘制所需字段，条目正文不进 UI 帧
@@ -259,13 +276,33 @@ pub struct UiApp {
     delete_result: Arc<StdMutex<Option<(String, Option<String>)>>>,
     /// ✏ 保存结果回传（async → logic 消费：成功关弹窗自动选中，失败红字留弹窗 §8.5）
     edit_save_result: Arc<StdMutex<Option<(String, Option<String>)>>>,
-    /// 导入预览（Some = 显示确认弹窗；§8.5 双格式）
-    import_preview: Option<crate::store::ImportParse>,
+    /// 导入预览（Some = 显示确认弹窗；§8.5 双格式）——包装结构持态（open 供
+    /// ContentDialog 退场写回检测，20-api §4）
+    import_preview: Option<ImportPreviewUi>,
     /// 导入文件级错误（>10MB/非 UTF-8/非归档 JSON）——弹窗呈现而非只进状态栏
     ///（UE 审计 #10：选完文件界面毫无动静 = 「点击没反应」重灾区）
     import_error: Arc<StdMutex<Option<String>>>,
-    /// 导入错误弹窗内容快照（logic 从 import_error 消费，Some = 显示）
-    import_error_ui: Option<String>,
+    /// 导入错误弹窗（logic 从 import_error 消费置入，Some = 显示）
+    import_error_ui: Option<ImportErrorUi>,
+    /// 冲突模态渲染门（20-api §3 D9：与库 open 值分离——清零信号只认
+    /// 「传入 true 且库写回 false」的转换帧，r2-C-r2-1）
+    conflict_modal_open: bool,
+    /// 本门周期出现过 Some(_) 路由的跨帧记录（r3-I-r3-1）——门开帧复位、
+    /// 路由帧置位、门清零帧随门复位；程序关闭触发 = !routed && pending-None
+    ///（禁止 dismissed/in_flight/error 推断——失败在退场窗口内快速送达时
+    /// 三者组合与「从未路由」不可区分，推断会把 stamp 孤儿复活）
+    conflict_routed: bool,
+    /// 门周期内容缓存 + 代际见证（r3-I-r3-4/r4-C-r4-1）：门开帧随 pending
+    /// 置入、门清零帧不清（留作代际见证下次门开帧覆盖）、门开期间代际检查
+    /// 点刷新——退场窗口内 state 层可能已清 pending，content 一律从缓存渲染
+    conflict_info_cache: Option<crate::state::ConflictInfo>,
+    /// 检测事件见证（r5-I-r5-2）：draw 每帧 `|= pending.is_none()`（观察
+    /// None 即置位、Some 帧不清）——代际身份 = 「内容≠cache || 经 None→
+    /// 再 Some」；清零两处 = 门开成功帧 + 代际检查命中新代随 cache 刷新
+    conflict_saw_pending_none: bool,
+    /// 删除动作在途（双发防护，r1-C1.5）：spawn 置位 / poll 消费清；
+    /// 行内 🗑 add_enabled(!delete_in_flight) 防 async 窗口期再删/再开
+    delete_in_flight: bool,
     /// 首启自动 apply 幂等标记（每会话一次，UE 审计 #1）
     startup_apply_done: bool,
     show_export: bool,
@@ -469,6 +506,11 @@ impl UiApp {
             import_preview: None,
             import_error: Arc::new(StdMutex::new(None)),
             import_error_ui: None,
+            conflict_modal_open: false,
+            conflict_routed: false,
+            conflict_info_cache: None,
+            conflict_saw_pending_none: false,
+            delete_in_flight: false,
             startup_apply_done: false,
             show_export: false,
             export_anchor: None,
@@ -779,25 +821,16 @@ impl UiApp {
         }
     }
 
-    /// async 删除结果消费：成功 → 关弹窗清选中；失败 → 红字留弹窗（§8.5）
+    /// async 删除结果消费：成功 → 清选中收敛面；失败 → last_error 详情已在
+    /// spawn set。两路都只复位 delete_in_flight（双发防护），**零写弹窗状态**
+    /// ——ContentDialog 点击必关模型下弹窗由库退场写回收敛，poll 误清 =
+    /// stamp 孤儿 brick 本会话弹窗（20-api §5.1，r2-C-r2-1 修法 2）
     fn poll_delete_result(&mut self) {
         let result = self.delete_result.lock().expect("delete_result").take();
         if let Some((id, err)) = result {
-            match err {
-                None => {
-                    self.delete_confirm = None;
-                    if self.selected_id.as_deref() == Some(id.as_str()) {
-                        self.selected_id = None;
-                    }
-                }
-                Some(e) => {
-                    if let Some(d) = self.delete_confirm.as_mut() {
-                        if d.id == id {
-                            d.in_flight = false;
-                            d.error = Some(e);
-                        }
-                    }
-                }
+            self.delete_in_flight = false;
+            if err.is_none() && self.selected_id.as_deref() == Some(id.as_str()) {
+                self.selected_id = None;
             }
         }
     }
@@ -918,6 +951,12 @@ impl UiApp {
     }
 
     fn poll_import_parse(&mut self) {
+        // 自排除 hold（r7-I-r7-1，与 poll_import_error 错误侧完全对称）：预览
+        // 开着含退场期（Closing 167ms 窗口）不材料化新解析结果——防第二个预览
+        // 整包覆盖 wrapper 后被转换帧清链静默吞掉；槽位保留待下帧
+        if self.import_preview.is_some() {
+            return;
+        }
         let pending = IMPORT_PENDING.lock().expect("import_pending").take();
         let Some((raw, fallback_title)) = pending else {
             return;
@@ -935,7 +974,10 @@ impl UiApp {
                     *self.import_error.lock().expect("import_error") =
                         Some("没有可导入的条目".into());
                 } else {
-                    self.import_preview = Some(parse);
+                    self.import_preview = Some(ImportPreviewUi {
+                        parse,
+                        open: true,
+                    });
                 }
             }
             Err(e) => {
@@ -1396,6 +1438,9 @@ impl UiApp {
         let mut switch_clicked = false;
         let mut edit_clicked = false;
         let mut delete_clicked = false;
+        // 删除双发防护（r1-C1.5）：async 窗口期（弹窗已关烟层已消、条目未删完）
+        // 禁行内 🗑 再删/再开——提前读局部量避开行闭包内可变借 self
+        let delete_busy = self.delete_in_flight;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
         child.horizontal(|ui| {
             ui.horizontal(|ui| {
@@ -1427,9 +1472,12 @@ impl UiApp {
                 if icon_button(ui, icon::EDIT, 14.0, "编辑配置").clicked() {
                     edit_clicked = true;
                 }
-                if icon_button(ui, icon::DELETE, 14.0, "删除条目（不可恢复）").clicked() {
-                    delete_clicked = true;
-                }
+                // 🗑 删除进行中禁用（delete_in_flight 置位→poll 消费清的窗口期）
+                ui.add_enabled_ui(!delete_busy, |ui| {
+                    if icon_button(ui, icon::DELETE, 14.0, "删除条目（不可恢复）").clicked() {
+                        delete_clicked = true;
+                    }
+                });
                 let mut on = entry.on;
                 let sw = theme::toggle_switch(ui, &mut on).on_hover_text(if on {
                     "已生效，点击停用"
@@ -1537,8 +1585,7 @@ impl UiApp {
             id: e.id.clone(),
             title: e.title.clone(),
             summary,
-            in_flight: false,
-            error: None,
+            open: true,
         });
     }
 
@@ -2176,6 +2223,9 @@ impl UiApp {
             let last_error = self.last_error.clone();
             let last_info = self.last_info.clone();
             let p = theme::palette(ui.ctx().theme());
+            // 冲突重开旗标（闭包持 &self.app 不可变借用，error 复位移到闭包外
+            // 统一执行——两个重开入口 = 新动作周期，r3-M-r3-10）
+            let mut conflict_reopen = false;
             ui.horizontal(|ui| {
                 let st = app.read_state();
                 // 长错误详情先取出（drop 前借 st），统一画在行尾反馈区（R4 N5：
@@ -2286,7 +2336,10 @@ impl UiApp {
                         .clicked()
                     {
                         if conflict_pending {
+                            // 重开 = 新动作周期：dismissed 复位（error 复位随旗标
+                            // 在闭包外统一执行，r3-M-r3-10）
                             self.app.write_state().conflict_dismissed = false;
+                            conflict_reopen = true;
                         } else {
                             let app = self.app.clone();
                             let err = self.last_error.clone();
@@ -2305,7 +2358,10 @@ impl UiApp {
                 if conflict_pending {
                     ui.separator();
                     if ui.button("处理冲突").clicked() {
+                        // 重开 = 新动作周期：dismissed 复位（error 复位随旗标在
+                        // 闭包外统一执行，r3-M-r3-10）
                         self.app.write_state().conflict_dismissed = false;
+                        conflict_reopen = true;
                     }
                 }
                 if let Some(t) = post_cmd_fail {
@@ -2325,12 +2381,20 @@ impl UiApp {
                         .on_hover_text(info);
                 }
             });
+            // 冲突重开入口的 error 复位（r3-M-r3-10）：重开 = 新动作周期，
+            // 避免陈旧红字（旗标在闭包内置位——闭包持 &self.app 不可变借用）
+            if conflict_reopen {
+                self.conflict_action_error = None;
+            }
         });
     }
 
     // ------------------------------------------------------------------
-    // 弹窗（egui 0.37 Modal：居中 + 自带背景压暗；should_close 统一处理
-    // 点外部/Esc，ui-style.md §8.5——勿手写 Window+遮罩旧方案）
+    // 弹窗：编辑/设置为复杂表单保持 egui 0.37 Modal（居中 + 自带背景压暗；
+    // should_close 统一处理点外部/Esc，ui-style.md §8.5）；删除确认/区块
+    // 冲突三选/导入错误/导入预览四处标准内容对话框已换库 ContentDialog
+    //（烟层纯模态点烟层不关、命令钮点击必关、退场写回收敛——见各 draw
+    // 函数与 theme.rs 转发区）
     // ------------------------------------------------------------------
 
     fn draw_edit_dialog(&mut self, ui: &mut egui::Ui) {
@@ -2591,47 +2655,39 @@ impl UiApp {
             return;
         };
         let p = theme::palette(ui.ctx().theme());
-        let mut confirm = false;
-        let res = egui::Modal::new(Id::unique("delete-confirm")).show(ui.ctx(), |ui| {
-            ui.set_min_width(320.0);
-            ui.set_max_width(320.0); // 双夹防 Area 默认 600 宽锁死
-
-            ui.heading("删除条目");
-            ui.separator();
-            ui.label(format!("确定删除「{}」？", d.title));
-            // 上下文摘要（R5 UE #7）：同名/雷同标题可分辨；「当前已生效」同时
-            // 说明删除会立即改写系统 hosts
-            ui.weak(&d.summary);
-            // Enter = 确认（与 Esc 取消对称；in-flight 期间吞掉防双发）
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !d.in_flight {
-                confirm = true;
-            }
-            ui.colored_label(
-                p.danger,
-                if d.summary.contains("当前已生效") {
-                    "删除后不可恢复，且会立即从系统 hosts 移除其映射。"
-                } else {
-                    "删除后不可恢复。"
-                },
-            );
-            if let Some(err) = &d.error {
-                ui.colored_label(p.danger, format!("删除失败：{err}"));
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    if theme::filled_button(ui, "删除", p.danger, !d.in_flight).clicked() {
-                        confirm = true;
-                    }
-                    if ui.button("取消").clicked() {
-                        ui.close();
-                    }
-                });
-            });
-        });
-        if confirm {
-            d.in_flight = true;
-            d.error = None;
+        let mut open = d.open;
+        // 库 ContentDialog（20-api §5.1）：primary=删除 / secondary=取消 /
+        // default=Primary（Enter 确认等价）；点击必关——Some(Primary) 帧 spawn
+        // 后零写 open（库自转 Closing 退场写回），取消/Esc 零动作自动退场
+        let dialog = theme::ContentDialog::new("删除条目")
+            .primary("删除")
+            .secondary("取消")
+            .default_button(theme::ContentDialogButton::Primary);
+        let ret = theme::content_dialog(
+            ui.ctx(),
+            Id::unique("delete-confirm"),
+            &mut open,
+            &dialog,
+            |ui| {
+                ui.label(format!("确定删除「{}」？", d.title));
+                // 上下文摘要（R5 UE #7）：同名/雷同标题可分辨；「当前已生效」同时
+                // 说明删除会立即改写系统 hosts
+                ui.weak(&d.summary);
+                ui.colored_label(
+                    p.danger,
+                    if d.summary.contains("当前已生效") {
+                        "删除后不可恢复，且会立即从系统 hosts 移除其映射。"
+                    } else {
+                        "删除后不可恢复。"
+                    },
+                );
+            },
+            Option::<fn(theme::ContentDialogResult)>::None,
+        );
+        if ret == Some(theme::ContentDialogResult::Primary) {
+            // Some(Primary) 帧：置双发防护 + spawn（err 走 last_error 既有通道；
+            // 失败不再回弹窗——弹窗已随点击关闭，30-spec §3 修订）
+            self.delete_in_flight = true;
             let app = self.app.clone();
             let err = self.last_error.clone();
             let result = self.delete_result.clone();
@@ -2648,119 +2704,219 @@ impl UiApp {
                 }
             });
         }
-        if res.should_close() && !confirm {
-            self.delete_confirm = None;
-            return;
+        // 转换帧收敛（prev=true 且库写回 false = 唯一可观测收敛信号，20-api §3）
+        if d.open && !open {
+            return; // delete_confirm 已 take = 清门
         }
+        d.open = open;
         self.delete_confirm = Some(d);
     }
 
-    /// import_error（async 写）→ UI 弹窗快照消费
+    /// import_error（async 写）→ UI 弹窗快照消费。hold 四字段逐字（r2-M-r2-5
+    /// + r5-M-r5-3 自排除）：任一兄弟开着含退场期不 take——槽位保留待下帧
+    ///（delete_confirm 退场期仍 Some，hold 到退场写回才放行时序正好正确；
+    /// import_error_ui 自排除防退场窗口内第二错误被写回链静默吞没）
     fn poll_import_error(&mut self) {
+        if self.delete_confirm.is_some()
+            || self.import_preview.is_some()
+            || self.conflict_modal_open
+            || self.import_error_ui.is_some()
+        {
+            return;
+        }
         if let Some(e) = self.import_error.lock().expect("import_error").take() {
-            self.import_error_ui = Some(e);
+            self.import_error_ui = Some(ImportErrorUi {
+                text: e,
+                open: true,
+            });
         }
     }
 
     // -- 系统 hosts 区块外部修改冲突（r5b-plan §2.4）--------------------------
 
-    /// 冲突模态（三选）：覆盖重写（accent 主钮）/ 导入为条目 / 暂不处理。
-    /// Esc 与点击模态外部 = 暂不处理（dismissed，防每帧重弹；状态栏
-    /// 「hosts 待处理 ⚠」常驻、「处理冲突」钮可重开）。
+    /// 代际检查（r4-C-r4-1 + r5-I-r5-2 检测事件身份，20-api §3(5)）：pending
+    /// Some 且 ((disk_block, expected_block) ≠ cache || conflict_saw_pending_none)
+    /// → 新检测事件：刷 cache + 复位 in_flight/error + saw=false。二元组手工
+    /// 比较（不加 derive 不触 state.rs，ConflictInfo 无 PartialEq）。
+    /// 复位安全性依据 = io_gate 串行——新冲突的检出必在旧动作 apply 完成
+    /// （io_gate 释放）之后，复位时旧动作必然已收口，不存在「复位放行第二
+    /// 次 spawn 打架」。① 门开判定前与 ② 门开每帧共用本检查。
+    fn conflict_generation_refresh(&mut self, pending: &Option<crate::state::ConflictInfo>) {
+        let Some(info) = pending else {
+            return;
+        };
+        let content_differs = match &self.conflict_info_cache {
+            Some(c) => {
+                c.disk_block != info.disk_block || c.expected_block != info.expected_block
+            }
+            None => true,
+        };
+        if content_differs || self.conflict_saw_pending_none {
+            self.conflict_info_cache = Some(info.clone());
+            self.conflict_in_flight = false;
+            self.conflict_action_error = None;
+            self.conflict_saw_pending_none = false;
+        }
+    }
+
+    /// 冲突模态（三选，换库 ContentDialog，20-api §5.2）：primary=覆盖重写 /
+    /// secondary=导入为条目 / close=暂不处理（Esc 同归 Some(None) 点击帧）；
+    /// default 不设（Enter 无操作）；点烟层不再 = 暂不处理（D6）。
     /// 按钮只触发动作，**不清 pending**——清置由 state 层「实际写盘成功」统一
-    /// 收敛（单一收敛点，防窗口期被另一 Ask apply 重新置位）
+    /// 收敛（单一收敛点，防窗口期被另一 Ask apply 重新置位）。
+    ///
+    /// 状态收敛模型（20-api §3，最高优先纪律）：
+    /// - 渲染门（conflict_modal_open）与库 open 值分离——清零信号只认
+    ///   「传入 true 且库写回 false」的转换帧（r2-C-r2-1：程序关闭分支被
+    ///   Closing 相位门禁排除，退场窗口内调用方置 open=false 不收敛无信号）；
+    /// - 门开期间每帧必调库（dismissed 不在调库前早退；content 一律从
+    ///   conflict_info_cache 渲染——退场帧 pending 可能已被清，r3-I-r3-4）；
+    /// - 程序关闭触发 = `!conflict_routed && pending-None`（读显式字段，
+    ///   r3-I-r3-1/r5-I-r5-1）；
+    /// - 代际切换检测（r4-C-r4-1/r5-I-r5-2）：门开每帧 + 门关①判定前各查一次。
     fn draw_conflict_modal(&mut self, ui: &mut egui::Ui) {
-        let Some(info) = self.app.read_state().pending_conflict.clone() else {
-            // 已收敛/解决 → 复位动作态
+        let pending = self.app.read_state().pending_conflict.clone();
+        // 帧尾见证置位（r5-I-r5-2）：观察 None 即置位、Some 帧不清（|= 单向）。
+        // 置位在 ⑤ 早退 return 之前执行（r6-M-r6-2 钉死落位——含 ⑤ 早退帧）
+        self.conflict_saw_pending_none |= pending.is_none();
+        // ⑤ pending-None 且门关 → 原样 return（in_flight/error 复位保留 =
+        // 成功路径 in_flight 复位唯一承载点，r4-I-r4-1；stamp 无挂——门没开过
+        // 就没有 stamp）
+        if pending.is_none() && !self.conflict_modal_open {
             self.conflict_in_flight = false;
             self.conflict_action_error = None;
             return;
-        };
-        if self.app.read_state().conflict_dismissed {
-            return; // 暂不处理态：不自动弹
+        }
+        if self.conflict_modal_open {
+            // ② 门开期间：帧首代际检查（判据同①含 saw_pending_none 臂）——
+            // 命中新代刷 cache（内容当帧跟随，活视图语义保持）
+            self.conflict_generation_refresh(&pending);
+        } else {
+            // ① 打开门判定：代际检查先行（门关时也查，r4-C-r4-1）
+            self.conflict_generation_refresh(&pending);
+            let dismissed = self.app.read_state().conflict_dismissed;
+            // 守卫三兄弟全关（单实例 stamp 唯一持有者判定的正向守卫，D7）+
+            // 结果已知门**析取式**（r3-C-r3-1）：首开/手动重开 in_flight=false
+            // 走第二支放行；失败重弹 error=Some 走第一支放行；「error=None &&
+            // in_flight=true」（动作已点结果未知）两支皆不满足不开门（防闪弹）
+            let siblings_closed = self.delete_confirm.is_none()
+                && self.import_preview.is_none()
+                && self.import_error_ui.is_none();
+            let result_known =
+                self.conflict_action_error.is_some() || !self.conflict_in_flight;
+            if pending.is_none()
+                || dismissed
+                || !siblings_closed
+                || !result_known
+            {
+                return;
+            }
+            // 门开成功帧：open=true + routed=false + cache=pending + saw=false
+            self.conflict_modal_open = true;
+            self.conflict_routed = false;
+            self.conflict_info_cache = pending.clone();
+            self.conflict_saw_pending_none = false;
+        }
+        // ④a 程序关闭触发（r5-I-r5-1）：门开期间 state 层收敛清 pending
+        //（MCP 覆写成功/外部还原后 apply 成功）且从未路由 → 传 open=false
+        //（库程序关闭分支只看相位不看 open 值 :421-431——模态立即消失无退场
+        // 动画，现状 pending-None 即消失语义保持）
+        let mut open = self.conflict_modal_open;
+        if !self.conflict_routed && pending.is_none() {
+            open = false;
         }
         let p = theme::palette(ui.ctx().theme());
-        let mut action = 0u8; // 1=覆盖重写 2=导入为条目 3=暂不处理
-        let res = egui::Modal::new(Id::unique("conflict-modal")).show(ui.ctx(), |ui| {
-            ui.set_min_width(560.0);
-            ui.set_max_width(640.0); // 双夹防 Area 默认宽（§8.5）
-
-            ui.heading("系统 hosts 区块被外部修改");
-            ui.separator();
-            ui.label("本工具上次写入的托管区块与磁盘当前内容不一致（可能被手工编辑或其他工具改写），继续应用会覆盖这些修改。");
-            ui.weak("区块完整内容亦可在「系统 hosts」视图查看；选择覆盖时，原内容会先存入滚动备份 hosts.bak。");
-            egui::ScrollArea::vertical()
-                .max_height(180.0)
-                .id_salt("conflict-disk-preview")
-                .show(ui, |ui| match &info.disk_block {
-                    Some(b) => Self::draw_hosts_code_view(ui, b),
-                    None => {
-                        ui.colored_label(p.warning, "（托管区块标记已不存在——整块被外部移除）");
-                    }
+        let dialog = theme::ContentDialog::new("系统 hosts 区块被外部修改")
+            .primary("覆盖重写")
+            .secondary("导入为条目")
+            .close("暂不处理")
+            .primary_enabled(!self.conflict_in_flight)
+            .secondary_enabled(!self.conflict_in_flight);
+        // close=暂不处理恒可用（官方无 IsCloseButtonEnabled——「保证永远有出路」）
+        let ret = theme::content_dialog(
+            ui.ctx(),
+            Id::unique("conflict-modal"),
+            &mut open,
+            &dialog,
+            |ui| {
+                // content 一律从 conflict_info_cache 渲染（退场窗口内 state 层
+                // 可能已清 pending——每帧 clone pending 的做法在退场帧无数据源，
+                // r3-I-r3-4）
+                let Some(info) = self.conflict_info_cache.clone() else {
+                    return;
+                };
+                ui.label("本工具上次写入的托管区块与磁盘当前内容不一致（可能被手工编辑或其他工具改写），继续应用会覆盖这些修改。");
+                ui.weak("区块完整内容亦可在「系统 hosts」视图查看；选择覆盖时，原内容会先存入滚动备份 hosts.bak。");
+                egui::ScrollArea::vertical()
+                    .max_height(180.0)
+                    .id_salt("conflict-disk-preview")
+                    .show(ui, |ui| match &info.disk_block {
+                        Some(b) => Self::draw_hosts_code_view(ui, b),
+                        None => {
+                            ui.colored_label(
+                                p.warning,
+                                "（托管区块标记已不存在——整块被外部移除）",
+                            );
+                        }
+                    });
+                // 本工具上次写入的区块（expected）折叠预览：用户可肉眼对比两侧
+                // 差异（设计 §2.4「写明谁检测到什么」的内容层兑现）。开合态自管
+                let collapsing = egui::CollapsingHeader::new("本工具上次写入的区块（展开对比）")
+                    .id_salt("conflict-expected-preview")
+                    .open(Some(self.conflict_expected_open))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(180.0)
+                            .id_salt("conflict-expected-code")
+                            .show(ui, |ui| match &info.expected_block {
+                                Some(b) => Self::draw_hosts_code_view(ui, b),
+                                None => {
+                                    ui.weak("（无快照）");
+                                }
+                            });
+                    });
+                if collapsing.header_response.clicked() {
+                    self.conflict_expected_open = !self.conflict_expected_open;
+                }
+                // 可访问性名：CollapsingHeader 的三角钮 egui 内建不带 label（读屏/
+                // kittest 均不可辨），补标题语义名
+                collapsing.header_response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        "本工具上次写入的区块（展开对比）".to_string(),
+                    )
                 });
-            // 本工具上次写入的区块（expected）折叠预览：用户可肉眼对比两侧差异
-            // （设计 §2.4「写明谁检测到什么」的内容层兑现；此前 expected_block
-            // 无 UI 读者成死重，审计 dead_code ②）。开合态自管（见字段注）
-            let collapsing = egui::CollapsingHeader::new("本工具上次写入的区块（展开对比）")
-                .id_salt("conflict-expected-preview")
-                .open(Some(self.conflict_expected_open))
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(180.0)
-                        .id_salt("conflict-expected-code")
-                        .show(ui, |ui| match &info.expected_block {
-                            Some(b) => Self::draw_hosts_code_view(ui, b),
-                            None => {
-                                ui.weak("（无快照）");
-                            }
-                        });
-                });
-            if collapsing.header_response.clicked() {
-                self.conflict_expected_open = !self.conflict_expected_open;
+                if let Some(e) = &self.conflict_action_error {
+                    ui.colored_label(p.danger, format!("操作失败：{e}"));
+                }
+            },
+            Option::<fn(theme::ContentDialogResult)>::None,
+        );
+        // ③ 路由（点击帧；任一 Some(_) 帧同时置 routed=true——r3-I-r3-1）
+        if let Some(r) = ret {
+            self.conflict_routed = true;
+            match r {
+                theme::ContentDialogResult::Primary => self.conflict_overwrite(),
+                theme::ContentDialogResult::Secondary => {
+                    // disk_block 取自 conflict_info_cache——与所见一致
+                    //（display-what-you-act-on，r6-M-r6-3）
+                    let disk = self
+                        .conflict_info_cache
+                        .as_ref()
+                        .and_then(|i| i.disk_block.clone());
+                    self.conflict_import(disk.as_deref());
+                }
+                theme::ContentDialogResult::None => {
+                    self.app.write_state().conflict_dismissed = true;
+                }
             }
-            // 可访问性名：CollapsingHeader 的三角钮 egui 内建不带 label（读屏/
-            // kittest 均不可辨），补标题语义名
-            collapsing.header_response.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::Role::Button,
-                    true,
-                    "本工具上次写入的区块（展开对比）".to_string(),
-                )
-            });
-            if let Some(e) = &self.conflict_action_error {
-                ui.colored_label(p.danger, format!("操作失败：{e}"));
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    if theme::filled_button(ui, "覆盖重写", p.accent, !self.conflict_in_flight)
-                        .clicked()
-                    {
-                        action = 1;
-                    }
-                    if ui
-                        .add_enabled(!self.conflict_in_flight, egui::Button::new("导入为条目"))
-                        .clicked()
-                    {
-                        action = 2;
-                    }
-                    if ui
-                        .add_enabled(!self.conflict_in_flight, egui::Button::new("暂不处理"))
-                        .clicked()
-                    {
-                        action = 3;
-                    }
-                });
-            });
-        });
-        if res.should_close() && action == 0 && !self.conflict_in_flight {
-            action = 3; // Esc / 点击模态外部 = 暂不处理
         }
-        match action {
-            1 => self.conflict_overwrite(),
-            2 => self.conflict_import(info.disk_block.as_deref()),
-            3 => self.app.write_state().conflict_dismissed = true,
-            _ => {}
+        // ④ 收敛（互斥二选一）：转换帧（prev=true → 库写回 false 或程序关闭）
+        // → 门清 + routed 随门复位；**cache 不清**（留作代际见证，r4-C-r4-1）
+        if self.conflict_modal_open && !open {
+            self.conflict_modal_open = false;
+            self.conflict_routed = false;
         }
     }
 
@@ -2996,89 +3152,97 @@ impl UiApp {
     }
 
     /// 导入文件级错误弹窗（UE 审计 #10：>10MB/非 UTF-8/非归档 JSON 只进状态栏 =
-    /// 选完文件毫无动静；升级为 Modal 显式呈现）
+    /// 选完文件毫无动静；换库 ContentDialog 单钮右半列形态，20-api §5.3）
     fn draw_import_error(&mut self, ui: &mut egui::Ui) {
-        let Some(e) = self.import_error_ui.take() else {
+        let Some(mut w) = self.import_error_ui.take() else {
             return;
         };
         let p = theme::palette(ui.ctx().theme());
-        let res = egui::Modal::new(Id::unique("import-error")).show(ui.ctx(), |ui| {
-            ui.set_min_width(360.0);
-            ui.set_max_width(360.0); // 双夹
-
-            ui.heading("导入失败");
-            ui.separator();
-            ui.colored_label(p.danger, &e);
-            ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                if theme::filled_button(ui, "确定", p.accent, true).clicked() {
-                    ui.close();
-                }
-            });
-        });
-        if res.should_close() {
-            self.import_error_ui = None;
-        } else {
-            self.import_error_ui = Some(e);
+        let mut open = w.open;
+        let dialog = theme::ContentDialog::new("导入失败").primary("确定");
+        let _ret = theme::content_dialog(
+            ui.ctx(),
+            Id::unique("import-error"),
+            &mut open,
+            &dialog,
+            |ui| {
+                ui.colored_label(p.danger, &w.text);
+            },
+            Option::<fn(theme::ContentDialogResult)>::None,
+        );
+        // Some(Primary)（确定点击）帧零动作：库点击必关自收敛（零外部写 open）；
+        // Esc → Some(None) 点击帧 → 同样自动退场
+        if w.open && !open {
+            return; // 转换帧收敛（prev=true 且库写回 false）：清 import_error_ui
         }
+        w.open = open;
+        self.import_error_ui = Some(w);
     }
 
+    /// 导入预览（换库 ContentDialog，20-api §5.4）：title=「确认导入」与
+    /// primary 钮同文案两处都迁（r5-M-r5-1）；primary enabled=非空 + default=
+    /// Primary（Enter 确认等价）；确认点击即关（行为变化——现状留存至 async
+    /// 完成，r1-M5：现状无防双发隐患随之消失）。
     fn draw_import_dialog(&mut self, ui: &mut egui::Ui) {
-        let Some(parse) = self.import_preview.take() else {
+        let Some(mut w) = self.import_preview.take() else {
             return;
         };
+        // 打开抑制门（r3-I-r3-3——异步材料化反向撞单实例）：兄弟开着不调库
+        // 不写回不收敛（wrapper.open 保持 true，兄弟全关的首帧传 true 自然开）
+        //——烟层拦得住点击拦不住已出发的异步链（原生文件对话框不受烟层约束，
+        // poll_import_parse 先于 draws 无守卫材料化）
+        if w.open
+            && (self.delete_confirm.is_some()
+                || self.import_error_ui.is_some()
+                || self.conflict_modal_open)
+        {
+            self.import_preview = Some(w);
+            return;
+        }
         let p = theme::palette(ui.ctx().theme());
-        let mut confirm = false;
-        let res = egui::Modal::new(Id::unique("import-preview")).show(ui.ctx(), |ui| {
-            ui.set_min_width(460.0);
-            ui.set_max_width(460.0); // 双夹
-
-            ui.heading("确认导入");
-            // Enter = 确认（无条目时不生效）
-            if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !parse.entries.is_empty() {
-                confirm = true;
-            }
-            ui.separator();
-            for w in &parse.warnings {
-                ui.colored_label(p.warning, w);
-            }
-            if parse.invalid_count > 0 {
-                ui.weak(format!(
-                    "另有 {} 条不合法条目已剔除，不导入。",
-                    parse.invalid_count
-                ));
-            }
-            ui.weak(format!("共 {} 条：", parse.entries.len()));
-            egui::ScrollArea::vertical()
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    for e in &parse.entries {
-                        let kind = match e.kind {
-                            EntryKind::Local => "local",
-                            EntryKind::Remote => "remote",
-                        };
-                        ui.label(format!("· {}（{kind}）", e.title));
-                    }
-                });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                    if theme::filled_button(ui, "确认导入", p.accent, !parse.entries.is_empty())
-                        .clicked()
-                    {
-                        confirm = true;
-                    }
-                    if ui.button("取消").clicked() {
-                        ui.close();
-                    }
-                });
-            });
-        });
-        if confirm {
+        let mut open = w.open;
+        let dialog = theme::ContentDialog::new("确认导入")
+            .primary("确认导入")
+            .secondary("取消")
+            .primary_enabled(!w.parse.entries.is_empty())
+            .default_button(theme::ContentDialogButton::Primary);
+        let ret = theme::content_dialog(
+            ui.ctx(),
+            Id::unique("import-preview"),
+            &mut open,
+            &dialog,
+            |ui| {
+                for warning in &w.parse.warnings {
+                    ui.colored_label(p.warning, warning);
+                }
+                if w.parse.invalid_count > 0 {
+                    ui.weak(format!(
+                        "另有 {} 条不合法条目已剔除，不导入。",
+                        w.parse.invalid_count
+                    ));
+                }
+                ui.weak(format!("共 {} 条：", w.parse.entries.len()));
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for e in &w.parse.entries {
+                            let kind = match e.kind {
+                                EntryKind::Local => "local",
+                                EntryKind::Remote => "remote",
+                            };
+                            ui.label(format!("· {}（{kind}）", e.title));
+                        }
+                    });
+            },
+            Option::<fn(theme::ContentDialogResult)>::None,
+        );
+        if ret == Some(theme::ContentDialogResult::Primary) {
+            // Some(Primary) 帧：spawn 批导入（原样，结果走 last_info/last_error
+            // 既有通道）——零写 open（点击必关）
             let app = self.app.clone();
             let err = self.last_error.clone();
             let info = self.last_info.clone();
-            let entries = parse.entries.clone();
+            let entries = w.parse.entries.clone();
             self.spawn(async move {
                 match app
                     .import_entries(entries, crate::apply::ConflictPolicy::Ask)
@@ -3099,11 +3263,12 @@ impl UiApp {
                 }
             });
         }
-        if res.should_close() && !confirm {
-            self.import_preview = None;
-            return;
+        // Some(Secondary)/Some(None)（取消/Esc）：零动作自动退场
+        if w.open && !open {
+            return; // 转换帧收敛（prev=true 且库写回 false）：清 import_preview
         }
-        self.import_preview = Some(parse);
+        w.open = open;
+        self.import_preview = Some(w);
     }
 
     // ------------------------------------------------------------------
@@ -3822,7 +3987,11 @@ fn icon_button(ui: &mut egui::Ui, glyph: char, size: f32, tip: &str) -> egui::Re
     );
     theme::paint_focus_ring(ui, &resp, rect, 4);
     let resp = resp.on_hover_text(tip);
-    resp.widget_info(|| egui::WidgetInfo::new(egui::Role::Button));
+    // label=tip + enabled 透传（本 change A2 断言面：行内 🗑 add_enabled_ui
+    // 的 disabled 态经 ui.is_enabled() 落 accesskit disabled 位，kittest By
+    // predicate 可查；同时补齐 icon_button 的可访问性名——读屏可辨）
+    let enabled = ui.is_enabled();
+    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip.to_string()));
     resp
 }
 
@@ -4236,26 +4405,26 @@ mod snapshot_tests {
             vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
             ThemePref::Dark,
         );
-        // 跳过首帧 startup apply（写盘成功会统一收敛，把注入的 pending 冲掉）
-        h.state_mut().startup_apply_done = true;
-        h.state_mut().app.write_state().pending_conflict = Some(ConflictInfo {
-            disk_block: Some(marked_block("127.0.0.1 disk-now.local")),
-            expected_block: Some(marked_block("127.0.0.1 last-write.local")),
-        });
-        h.step();
-        h.step();
-        // 新出现的 Area（模态）首帧可能落在 sizing/discard pass，快照前补一帧
+        // 跳过首帧 startup apply（写盘成功会统一收敛，把注入的 pending 冲掉）+
+        // 关 flushdns（守卫注入家规）
+        guard_no_apply(&mut h);
+        inject_pending(&mut h, "127.0.0.1 disk-now.local", "127.0.0.1 last-write.local");
+        // 门开帧 t=1.0，入场动画全长（250+83ms）钉 time 推帧走完（动效相位
+        // 确定——Modal 旧版无动画，ContentDialog 换库后必须钉帧）
+        push_frames(&mut h, 1.0, 20);
         h.snapshot("app-conflict-modal-dark");
         // 展开态快照走状态注入：CollapsingHeader 的 clicked 在 headless 事件注入
         // 下不翻转（kittest 事件时序与 egui 折叠头兼容缺口，实机点击正常）——
         // 真实点击交互归实机第 3 层验证（r5b-plan §8.1 留痕）；「暂不处理」钮的
         // 构造点击已证有效（下方断言），点击机制本身有覆盖
         h.state_mut().conflict_expected_open = true;
-        h.run();
+        push_frames(&mut h, 2.5, 3);
         h.snapshot("app-conflict-expected-expanded-dark");
-        // 暂不处理 → dismissed 置位、pending 保留（状态栏待处理段依赖）
+        // 暂不处理 → Some(None) 点击帧当帧置 dismissed、pending 保留（状态栏
+        // 待处理段依赖）
         h.get_by_label("暂不处理").click();
-        h.run();
+        h.input_mut().time = Some(3.5);
+        h.step();
         let st = h.state_mut().app.read_state();
         assert!(
             st.conflict_dismissed && st.pending_conflict.is_some(),
@@ -4856,5 +5025,949 @@ mod snapshot_tests {
             saved.title, "新标题",
             "Enter 保存应把条目标题更新为注入异值"
         );
+    }
+
+    // ---- 内容对话框换库（change 2026-11-18-fluent2-content-dialog）------------
+    // A1-A6 交互断言（40-acceptance §A）+ 快照 3 张（§B2）。
+    // 时序家规：钉 time 推帧照库 tests/content_dialog.rs push_frames——egui
+    // time = raw.time.unwrap_or(prev + dt)，每帧显式钉完全确定；点击帧断
+    // 路由动作（Some 值当帧），open 写回/状态清断在退场完成后帧（167ms）。
+    // 异步断言家规：确定性轮询 yield_now+step 上限 100（delete_result /
+    // conflict_result / 批导入消费）+ 钉 time 推帧（退场时序）两组手法并用。
+    // 守卫注入家规：startup_apply_done=true 跳过首帧启动 apply +
+    // flush_dns_after_apply=false（触发真实 apply 的测试不跑 flushdns 子进程）。
+
+    /// 钉 time 推帧（库 push_frames 同款）。
+    fn push_frames(h: &mut egui_kittest::Harness<'static, UiApp>, base: f64, n: usize) {
+        for i in 0..n {
+            h.input_mut().time = Some(base + i as f64 * (1.0 / 60.0));
+            h.step();
+        }
+    }
+
+    /// 守卫注入（真实 apply 触发类测试共用）：跳过首帧启动 apply + 关 flushdns
+    fn guard_no_apply(h: &mut egui_kittest::Harness<'static, UiApp>) {
+        h.state_mut().startup_apply_done = true;
+        h.state_mut().app.write_state().settings.flush_dns_after_apply = false;
+    }
+
+    /// 注入删除确认弹窗（open=true，open 字段供 ContentDialog 退场写回检测）
+    fn inject_delete_confirm(h: &mut egui_kittest::Harness<'static, UiApp>, id: &str) {
+        guard_no_apply(h);
+        h.state_mut().delete_confirm = Some(DeleteConfirm {
+            id: id.to_string(),
+            title: "开发环境".to_string(),
+            summary: "local · 127.0.0.1 dev.local · 1 行 · 当前已生效".to_string(),
+            open: true,
+        });
+    }
+
+    /// 注入冲突 pending（disk/expected 各一行标记区块，写入即整包替换——
+    /// state 层 Some→Some 无条件覆盖语义，20-api §5.2 代际检测的现实来源）
+    fn inject_pending(
+        h: &mut egui_kittest::Harness<'static, UiApp>,
+        disk_line: &str,
+        expected_line: &str,
+    ) {
+        guard_no_apply(h);
+        h.state_mut().app.write_state().pending_conflict = Some(ConflictInfo {
+            disk_block: Some(marked_block(disk_line)),
+            expected_block: Some(marked_block(expected_line)),
+        });
+    }
+
+    /// 行内 🗑 disabled 面查询（By predicate 直查 accesskit is_disabled 位——
+    /// A2 add_enabled 断言面；icon_button 的 widget_info 需携带 label+enabled）
+    fn inline_delete_disabled(h: &egui_kittest::Harness<'static, UiApp>) -> bool {
+        h.query(
+            egui_kittest::kittest::By::new()
+                .role(egui::Role::Button)
+                .label("删除条目（不可恢复）")
+                .predicate(|n| n.is_disabled()),
+        )
+        .is_some()
+    }
+
+    /// A1 主链路：Primary 点击帧 spawn（delete_in_flight 置位）→ 退场窗口内
+    /// delete_result 被 poll 消费后 delete_confirm 仍 Some（poll 零写弹窗状态
+    /// ——误恢复「poll 成功清 delete_confirm」= stamp 孤儿 brick，此断言红，
+    /// r8-I-r8-1）→ 写回帧清 → 同 harness 重开成功（stamp 完整性钉）。
+    /// A2 尾段：非 in_flight 期行内 🗑 可用。
+    #[tokio::test]
+    async fn t_content_dialog_delete_primary_exit_and_stamp_reopen() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        inject_delete_confirm(&mut h, "a1");
+        push_frames(&mut h, 1.0, 20); // 门开帧 t=1.0，入场全长钉帧走完
+        assert!(
+            h.query_by_role_and_label(egui::Role::Dialog, "删除条目")
+                .is_some(),
+            "前置：删除确认对话框应已打开"
+        );
+        // Primary 点击帧（t=2.0 = 退场 anim_start 锚）
+        h.get_by_role_and_label(egui::Role::Button, "删除").click();
+        h.input_mut().time = Some(2.0);
+        h.step();
+        assert!(
+            h.state().delete_in_flight,
+            "Primary 点击帧应置 delete_in_flight（spawn 路由）"
+        );
+        assert!(
+            h.state().delete_confirm.is_some(),
+            "点击帧 delete_confirm 仍 Some（库点击必关——退场动画期未写回）"
+        );
+        // 先推一帧（不先 yield——spawn 闭包在 current-thread runtime 上无
+        // yield 不前进，in_flight 期画面确定）：A2 核心断言，行内 🗑 disabled
+        h.input_mut().time = Some(2.0 + 1.0 / 60.0);
+        h.step();
+        assert!(
+            h.state().delete_in_flight,
+            "退场首帧删除仍在途（未 yield 异步未推进）"
+        );
+        assert!(
+            inline_delete_disabled(&h),
+            "A2：in_flight 期行内 🗑 应 disabled（add_enabled 双发防护，r1-C1.5）"
+        );
+        // 退场窗口中间帧（t < anim_start+167ms）：delete_result 被 poll 消费
+        //（in_flight 复位可观测）而 delete_confirm 仍 Some
+        let mut consumed = false;
+        for i in 2..=8usize {
+            tokio::task::yield_now().await;
+            h.input_mut().time = Some(2.0 + i as f64 / 60.0);
+            h.step();
+            if !h.state().delete_in_flight {
+                consumed = true;
+                break;
+            }
+        }
+        assert!(
+            consumed,
+            "退场窗口内 delete_result 应被 poll 消费（delete_in_flight 复位）"
+        );
+        assert!(
+            h.state().delete_confirm.is_some(),
+            "poll 消费后 delete_confirm 仍 Some（poll 零写弹窗状态——误清即 stamp 孤儿，r2-C-r2-1）"
+        );
+        // 写回帧（t=2.5 > anim_start+167ms）：退场完成 → open 写回 → 转换帧清门
+        push_frames(&mut h, 2.5, 20);
+        assert!(
+            h.state().delete_confirm.is_none(),
+            "退场写回收敛帧 delete_confirm 应清"
+        );
+        // 异步删除本体落地（成功路径：条目移除）
+        for _ in 0..100 {
+            if h.state().app.read_state().entries.iter().all(|e| e.id != "a1") {
+                break;
+            }
+            tokio::task::yield_now().await;
+            h.run();
+        }
+        assert!(
+            h.state().app.read_state().entries.iter().all(|e| e.id != "a1"),
+            "异步删除应落地（条目移除）"
+        );
+        // 同 harness 重开成功（前一只 stamp 已由退场写回分支清——撞单实例
+        // debug_assert 即红）
+        inject_delete_confirm(&mut h, "a1");
+        push_frames(&mut h, 4.0, 20);
+        assert!(
+            h.query_by_role_and_label(egui::Role::Dialog, "删除条目")
+                .is_some(),
+            "写回收敛后重开应正常打开（stamp 完整性）"
+        );
+        // A2 尾段：非 in_flight 期行内 🗑 可用（模态下 a11y 树仍含主界面）
+        assert!(
+            !inline_delete_disabled(&h),
+            "非 in_flight 期行内 🗑 应可用"
+        );
+    }
+
+    /// A1 失败路径 + A2 恢复：hosts 文件缺失 → 真实异步删除失败 → last_error
+    /// 状态栏（spawn 既有通道，30-spec §3 修订）+ delete_in_flight 复位 +
+    /// 行内 🗑 恢复可用；弹窗本体照常退场关闭（点击必关模型，失败不回弹窗）。
+    #[tokio::test]
+    async fn t_content_dialog_delete_failure_status_bar() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        std::fs::remove_file(testutil::hosts_file()).expect("移除 hosts 触发 apply 失败");
+        inject_delete_confirm(&mut h, "a1");
+        push_frames(&mut h, 1.0, 20);
+        assert!(!inline_delete_disabled(&h), "前置：行内 🗑 初始可用");
+        h.get_by_role_and_label(egui::Role::Button, "删除").click();
+        h.input_mut().time = Some(2.0);
+        h.step();
+        assert!(h.state().delete_in_flight, "点击帧置 in_flight");
+        // 异步失败落地 → poll 消费（in_flight 复位 + last_error 已由 spawn set）
+        let mut failed = false;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            h.run();
+            if !h.state().delete_in_flight {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "删除失败应经 poll 消费复位 delete_in_flight");
+        // 弹窗照常退场关闭（失败反馈改状态栏，不回弹窗）
+        push_frames(&mut h, 2.5, 20);
+        assert!(
+            h.state().delete_confirm.is_none(),
+            "点击必关模型：失败也不回弹窗（退场写回收敛）"
+        );
+        let fresh = h.state().last_error.fresh();
+        assert!(
+            fresh
+                .as_ref()
+                .is_some_and(|m| m.contains("删除条目失败")),
+            "失败应走 last_error 状态栏通道：{fresh:?}"
+        );
+        assert!(
+            !inline_delete_disabled(&h),
+            "失败复位后行内 🗑 恢复可用（可重试，30-spec §3）"
+        );
+    }
+
+    /// A1 导入预览确认同族（r9-M-r9-1/r8-I-r8-1）：Some(Primary) spawn 批导入
+    ///（结果走 last_info 既有通道，无专用槽）→ 退场期 import_preview 仍 Some
+    /// → 写回帧清。
+    #[tokio::test]
+    async fn t_content_dialog_import_confirm_exit_window() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.state_mut().import_preview = Some(ImportPreviewUi {
+            parse: crate::store::ImportParse {
+                entries: vec![local_entry("i1", "导入条目", "127.0.0.9 imported.local", true)],
+                invalid_count: 0,
+                warnings: vec![],
+            },
+            open: true,
+        });
+        push_frames(&mut h, 1.0, 20);
+        assert!(
+            h.query_by_role_and_label(egui::Role::Dialog, "确认导入").is_some(),
+            "前置：导入预览对话框应已打开"
+        );
+        h.get_by_role_and_label(egui::Role::Button, "确认导入").click();
+        h.input_mut().time = Some(2.0);
+        h.step();
+        // 退场窗口内等批导入结果落 last_info（既有通道可观测消费点）
+        let mut done = false;
+        for i in 1..=8usize {
+            tokio::task::yield_now().await;
+            h.input_mut().time = Some(2.0 + i as f64 / 60.0);
+            h.step();
+            if h.state().last_info.lock().expect("last_info").is_some() {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "批导入结果应落 last_info（既有通道，无专用槽）");
+        assert!(
+            h.state().import_preview.is_some(),
+            "退场窗口内 import_preview 仍 Some（零外部写 open）"
+        );
+        push_frames(&mut h, 2.5, 20);
+        assert!(
+            h.state().import_preview.is_none(),
+            "写回帧 import_preview 清"
+        );
+    }
+
+    /// A3 三钮点击帧路由 + 退场复位 + 双重开入口 error 复位（r3-M-r3-10）：
+    /// Some(Primary)→overwrite / Some(Secondary)→import / Some(None)→dismissed
+    /// 当帧；退场完成帧 conflict_modal_open 复位；「处理冲突」与「重新应用」
+    /// 重开均复位陈旧红字。
+    #[tokio::test]
+    async fn t_content_dialog_conflict_three_button_routing() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        inject_pending(&mut h, "127.0.0.1 disk-a.local", "127.0.0.1 last-write.local");
+        push_frames(&mut h, 1.0, 20);
+        assert!(
+            h.query_by_role_and_label(egui::Role::Dialog, "系统 hosts 区块被外部修改")
+                .is_some(),
+            "前置：冲突模态应已打开"
+        );
+        // Some(Primary) 当帧路由 overwrite
+        h.get_by_role_and_label(egui::Role::Button, "覆盖重写").click();
+        h.input_mut().time = Some(2.0);
+        h.step();
+        {
+            let st = h.state();
+            assert!(st.conflict_in_flight, "Some(Primary) 点击帧应置 conflict_in_flight");
+            assert!(
+                st.conflict_action_error.is_none(),
+                "点击帧置位序含 action_error=None"
+            );
+            assert!(st.conflict_routed, "Some(_) 路由帧应置 conflict_routed（r3-I-r3-1）");
+        }
+        // 退场写回 → 门复位；真实成功收敛（state 层清 pending）→ ⑤ 复位 in_flight
+        push_frames(&mut h, 2.5, 20);
+        for _ in 0..100 {
+            if h.state().app.read_state().pending_conflict.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            h.run();
+        }
+        assert!(
+            !h.state().conflict_modal_open,
+            "退场完成帧 conflict_modal_open 复位"
+        );
+        assert!(
+            !h.state().conflict_in_flight,
+            "成功路径 ⑤ 分支应复位 in_flight（r4-I-r4-1）"
+        );
+        // Some(Secondary) 当帧路由 import
+        inject_pending(&mut h, "127.0.0.1 disk-b.local", "127.0.0.1 last-write.local");
+        push_frames(&mut h, 4.0, 20);
+        h.get_by_role_and_label(egui::Role::Button, "导入为条目").click();
+        h.input_mut().time = Some(5.0);
+        h.step();
+        {
+            let st = h.state();
+            assert!(
+                st.conflict_in_flight,
+                "Some(Secondary) 点击帧路由 conflict_import"
+            );
+            assert!(st.conflict_routed, "Some(_) 路由帧应置 conflict_routed");
+        }
+        push_frames(&mut h, 5.5, 20);
+        for _ in 0..100 {
+            if h.state().app.read_state().pending_conflict.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            h.run();
+        }
+        assert!(
+            h.state()
+                .app
+                .read_state()
+                .entries
+                .iter()
+                .any(|e| e.title.starts_with("导入自系统 hosts")),
+            "导入为条目应落地新 local 条目"
+        );
+        // Some(None) 当帧 dismissed（close 钮 = 暂不处理）
+        inject_pending(&mut h, "127.0.0.1 disk-c.local", "127.0.0.1 last-write.local");
+        push_frames(&mut h, 7.0, 20);
+        h.get_by_role_and_label(egui::Role::Button, "暂不处理").click();
+        h.input_mut().time = Some(8.0);
+        h.step();
+        {
+            let st = h.state().app.read_state();
+            assert!(st.conflict_dismissed, "Some(None) 点击帧当帧置 dismissed");
+            assert!(st.pending_conflict.is_some(), "dismissed 不清 pending（状态栏常驻）");
+        }
+        push_frames(&mut h, 8.5, 20);
+        assert!(
+            !h.state().conflict_modal_open,
+            "dismissed 路由后照常退场写回收敛"
+        );
+        // 双重开入口 error 复位：error 在场 + dismissed 态门不重开 →
+        // 「处理冲突」重开复位 error 且无红字
+        *h.state().conflict_result.lock().expect("conflict_result") =
+            Some("mock 失败".to_string());
+        h.run(); // poll_conflict_result 消费（原样零改动通道）
+        assert_eq!(
+            h.state().conflict_action_error.as_deref(),
+            Some("mock 失败"),
+            "poll_conflict_result 应回填 error 并复位 in_flight"
+        );
+        push_frames(&mut h, 9.0, 3);
+        assert!(
+            !h.state().conflict_modal_open,
+            "dismissed 态不自动重开（防重弹）"
+        );
+        h.get_by_label("处理冲突").click();
+        h.run();
+        {
+            let st = h.state();
+            assert!(
+                st.conflict_action_error.is_none(),
+                "「处理冲突」重开应复位 error（r3-M-r3-10）"
+            );
+            assert!(
+                !st.app.read_state().conflict_dismissed,
+                "「处理冲突」应复位 dismissed"
+            );
+        }
+        push_frames(&mut h, 10.0, 20);
+        assert!(h.state().conflict_modal_open, "重开后模态应打开");
+        assert!(
+            h.query_by_label_contains("操作失败").is_none(),
+            "陈旧红字不显示"
+        );
+        // 「重新应用」入口同款（r8-M-r8-4）：造 error + dismissed + apply_fail
+        *h.state().conflict_result.lock().expect("conflict_result") =
+            Some("mock 失败 2".to_string());
+        h.run();
+        h.get_by_role_and_label(egui::Role::Button, "暂不处理").click();
+        h.input_mut().time = Some(11.0);
+        h.step();
+        push_frames(&mut h, 11.5, 20);
+        h.state_mut().app.write_state().apply_status = Some(crate::state::ApplyStatus {
+            ok: false,
+            at_ms: 1_700_000_000_000,
+            bytes_written: 0,
+            legacy_stripped: false,
+            invalid_lines: 0,
+            error: Some("mock apply 失败".to_string()),
+            post_cmd_error: None,
+        });
+        h.run(); // 状态栏出现「重新应用」钮
+        h.get_by_label("重新应用（重试写入系统 hosts）").click();
+        h.run();
+        {
+            let st = h.state();
+            assert!(
+                st.conflict_action_error.is_none(),
+                "「重新应用」重开应复位 error（r3-M-r3-10）"
+            );
+            assert!(
+                !st.app.read_state().conflict_dismissed,
+                "「重新应用」应复位 dismissed"
+            );
+        }
+    }
+
+    /// A4 (i)-(iv)：失败重弹 / 成功不重弹 / 成功后再开（⑤+代际双保险）/
+    /// ⑤ 直接钉。失败与成功都走真实 apply 管线（hosts 文件移除/恢复）。
+    #[tokio::test]
+    async fn t_content_dialog_conflict_failure_reopen_success_no_reopen() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        inject_pending(&mut h, "127.0.0.1 disk-a.local", "127.0.0.1 last-write.local");
+        push_frames(&mut h, 1.0, 20);
+        // (i) 真实失败链：移除 hosts → 覆盖重写 → apply 失败 → poll 回填 →
+        // 退场写回 → 门关 → 析取门第一支自动重弹红字
+        std::fs::remove_file(testutil::hosts_file()).expect("移除 hosts 触发 apply 失败");
+        h.get_by_role_and_label(egui::Role::Button, "覆盖重写").click();
+        h.input_mut().time = Some(2.0);
+        h.step();
+        assert!(h.state().conflict_in_flight, "点击帧置 in_flight");
+        // 失败落地轮询钉帧步进（<167ms 保不越退场窗——写回后才重弹，时序可辨）
+        let mut failed = false;
+        for i in 1..=8usize {
+            tokio::task::yield_now().await;
+            h.input_mut().time = Some(2.0 + i as f64 / 60.0);
+            h.step();
+            let st = h.state();
+            if !st.conflict_in_flight && st.conflict_action_error.is_some() {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "apply 失败应经 poll_conflict_result 回填 error");
+        push_frames(&mut h, 2.5, 1); // 写回帧（t=2.5 ≥ anim_start+167ms）
+        assert!(
+            !h.state().conflict_modal_open,
+            "失败后门经退场写回关闭（路由过必等写回）"
+        );
+        push_frames(&mut h, 3.0, 3);
+        assert!(
+            h.state().conflict_modal_open,
+            "(i) 失败重弹：error=Some 走析取门第一支自动重开"
+        );
+        assert!(
+            h.query_by_label_contains("操作失败").is_some(),
+            "(i) 重弹模态应显示红字"
+        );
+        assert!(
+            h.state().app.read_state().pending_conflict.is_some(),
+            "真实失败不动 pending（模态错误槽承载）"
+        );
+        // (ii) 真实成功链：恢复 hosts → 覆盖重写 → apply 成功 → state 层清
+        // pending → 退场写回 → 门关且保持关不闪弹
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        h.get_by_role_and_label(egui::Role::Button, "覆盖重写").click();
+        h.input_mut().time = Some(4.0);
+        h.step();
+        assert!(h.state().conflict_in_flight, "(ii) 点击帧置 in_flight");
+        for _ in 0..100 {
+            if h.state().app.read_state().pending_conflict.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            h.run();
+        }
+        assert!(
+            h.state().app.read_state().pending_conflict.is_none(),
+            "(ii) 成功应由 state 层收敛清 pending"
+        );
+        push_frames(&mut h, 4.5, 20);
+        assert!(!h.state().conflict_modal_open, "(ii) 写回帧门关");
+        push_frames(&mut h, 5.0, 3);
+        assert!(
+            !h.state().conflict_modal_open,
+            "(ii) 成功路径保持关不闪弹"
+        );
+        assert!(
+            h.state().conflict_action_error.is_none(),
+            "(ii) 成功路径 error 保持空"
+        );
+        // (iv) ⑤ 直接钉：写回收敛且 pending=None 的次帧 in_flight 必复位
+        //（删 ⑤ 即红，与代际无关，r6-I-r6-1）
+        assert!(
+            !h.state().conflict_in_flight,
+            "(iv) ⑤ pending-None 门关分支应复位 in_flight（删 ⑤ 即红）"
+        );
+        // (iii) 成功后再开：注入异值新 pending → 模态自动重开（⑤ 复位与代际
+        // 复位双保险——两处复位点皆删时此断言红，单删其一被另一掩蔽仍绿）
+        inject_pending(&mut h, "127.0.0.1 disk-new.local", "127.0.0.1 last-write.local");
+        push_frames(&mut h, 6.0, 20);
+        assert!(
+            h.state().conflict_modal_open,
+            "(iii) 成功收敛后注入异值新 pending 应自动重开"
+        );
+    }
+
+    /// A4 同值注入变体（r5-I-r5-2 原始死锁序列复现）：成功收敛落进退场窗口
+    ///（写回帧之前、已有至少一帧观察到 pending=None）注入与旧冲突逐字相同的
+    /// pending → 中间帧断言 ② 代际检查已把 in_flight 复位 + 写回后自动重开
+    ///——身份退回内容相等（删 saw 臂）时 in_flight 滞留此断言红。
+    #[tokio::test]
+    async fn t_content_dialog_conflict_same_value_regeneration() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        inject_pending(&mut h, "127.0.0.1 disk-a.local", "127.0.0.1 last-write.local");
+        push_frames(&mut h, 1.0, 20);
+        // 点击覆盖重写（真实成功链），退场 anim_start = 2.0
+        h.get_by_role_and_label(egui::Role::Button, "覆盖重写").click();
+        h.input_mut().time = Some(2.0);
+        h.step();
+        assert!(h.state().conflict_in_flight, "点击帧置 in_flight");
+        // 退场窗口内等 state 层收敛清 pending（钉帧步进 < 167ms 保不越窗）
+        let mut cleared = false;
+        for i in 1..=8usize {
+            tokio::task::yield_now().await;
+            h.input_mut().time = Some(2.0 + i as f64 / 60.0);
+            h.step();
+            if h.state().app.read_state().pending_conflict.is_none() {
+                cleared = true;
+                break;
+            }
+        }
+        assert!(cleared, "成功收敛应落进退场窗口（钉帧预算内）");
+        assert!(
+            h.state().conflict_saw_pending_none,
+            "观察到 pending=None 的帧应置 saw 见证（r5-I-r5-2）"
+        );
+        // 退场窗口内注入逐字相同 pending（外部工具周期性重断言同值威胁模型）
+        h.state_mut().app.write_state().pending_conflict = Some(ConflictInfo {
+            disk_block: Some(marked_block("127.0.0.1 disk-a.local")),
+            expected_block: Some(marked_block("127.0.0.1 last-write.local")),
+        });
+        // 中间帧（t=2.15 < 2.167）：② 代际检查经 saw 臂判新代 → in_flight 复位
+        h.input_mut().time = Some(2.0 + 9.0 / 60.0);
+        h.step();
+        assert!(
+            !h.state().conflict_in_flight,
+            "② 代际检查（saw 臂）应复位 in_flight——身份退回内容相等时此断言红"
+        );
+        // 写回帧 → 门关 → 析取门第二支（in_flight=false）自动重开
+        push_frames(&mut h, 2.5, 1);
+        assert!(!h.state().conflict_modal_open, "写回帧门关");
+        push_frames(&mut h, 2.6, 20);
+        assert!(
+            h.state().conflict_modal_open,
+            "同值再检出应写回后自动重开（新检测事件身份）"
+        );
+    }
+
+    /// A4 门开代际检查活视图用例（r6-M-r6-6）：门开（无动作，in_flight=false）
+    /// 期间注入异值 pending → content 当帧换新 + in_flight/error 保持复位 +
+    /// 模态保持开不闪（② 与 ① 共用同一检查函数——本用例钉 ② 路径）。
+    #[tokio::test]
+    async fn t_content_dialog_conflict_live_view_generation() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        inject_pending(&mut h, "127.0.0.1 disk-a.local", "127.0.0.1 last-write.local");
+        push_frames(&mut h, 1.0, 20);
+        assert!(
+            h.query_by_label_contains("disk-a.local").is_some(),
+            "前置：门开内容应显示旧冲突"
+        );
+        // 门开期间注入异值 pending（活视图语义——现状每帧 clone pending 被替换
+        // 即跟随，cache 冻结旧预览 = 行为回退）
+        inject_pending(&mut h, "127.0.0.1 disk-live.local", "127.0.0.1 last-write.local");
+        h.input_mut().time = Some(2.0);
+        h.step();
+        {
+            let st = h.state();
+            assert!(st.conflict_modal_open, "活视图：门保持开不闪");
+            assert!(
+                !st.conflict_in_flight && st.conflict_action_error.is_none(),
+                "② 代际复位后 in_flight/error 保持复位态"
+            );
+            let cache = st
+                .conflict_info_cache
+                .as_ref()
+                .expect("② 代际检查应刷 cache");
+            assert!(
+                cache
+                    .disk_block
+                    .as_deref()
+                    .is_some_and(|s| s.contains("disk-live.local")),
+                "② 代际检查应刷 cache（内容当帧跟随新冲突）"
+            );
+        }
+        assert!(
+            h.query_by_label_contains("disk-live.local").is_some(),
+            "content 当帧换新（活视图）"
+        );
+        assert!(
+            h.query_by_label_contains("disk-a.local").is_none(),
+            "旧内容不再渲染"
+        );
+    }
+
+    /// A5 单实例守卫正向 + 反向 + hold 两处：删除确认/导入错误开着 + pending →
+    /// 冲突模态不渲染（守卫），关（退场写回收敛）后补弹；import_error poll 在
+    /// 冲突模态开着时 hold 不消费；冲突模态开着 + import_parse 完成 → 预览
+    /// 不渲染（抑制门），关后补弹；parse hold——预览退场窗口内第二次 parse
+    /// 完成不材料化，写回收敛清后补显。
+    #[tokio::test]
+    async fn t_content_dialog_single_instance_guards_and_holds() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        // ① 守卫：删除确认开着 + pending 注入 → 冲突模态不渲染
+        inject_delete_confirm(&mut h, "a1");
+        inject_pending(&mut h, "127.0.0.1 disk-g.local", "127.0.0.1 last-write.local");
+        push_frames(&mut h, 1.0, 20);
+        assert!(
+            h.query_by_role_and_label(egui::Role::Dialog, "删除条目").is_some(),
+            "前置：删除确认应打开"
+        );
+        assert!(
+            !h.state().conflict_modal_open,
+            "守卫：删除确认开着冲突模态不渲染"
+        );
+        // 删除确认退场写回收敛 → 冲突模态补弹
+        h.get_by_role_and_label(egui::Role::Button, "取消").click();
+        push_frames(&mut h, 2.5, 20);
+        assert!(h.state().delete_confirm.is_none(), "删除确认退场写回收敛");
+        push_frames(&mut h, 3.0, 3);
+        assert!(
+            h.state().conflict_modal_open,
+            "兄弟全关后冲突模态应补弹（每帧重试）"
+        );
+        // ② 冲突模态开着 → import_error poll hold 不消费（槽位保留）
+        *h.state().import_error.lock().expect("import_error") =
+            Some("槽位错误".to_string());
+        push_frames(&mut h, 3.5, 2);
+        assert!(
+            h.state().import_error.lock().expect("import_error").is_some(),
+            "hold：冲突模态开着时 import_error 槽位不被 take"
+        );
+        assert!(
+            h.state().import_error_ui.is_none(),
+            "hold：错误弹窗不置入"
+        );
+        // ③ 冲突模态关闭（dismissed 路由 → 退场写回）→ hold 释放 → 置入
+        h.get_by_role_and_label(egui::Role::Button, "暂不处理").click();
+        h.input_mut().time = Some(4.0);
+        h.step();
+        push_frames(&mut h, 4.5, 20);
+        assert!(!h.state().conflict_modal_open, "冲突模态退场写回收敛");
+        push_frames(&mut h, 5.0, 2);
+        {
+            let st = h.state();
+            let w = st.import_error_ui.as_ref().expect("hold 放行后应置入错误弹窗");
+            assert_eq!(w.text, "槽位错误");
+            assert!(w.open, "置入 open=true");
+        }
+        // ④ 守卫：导入错误开着 + pending 变体 → 冲突模态不渲染
+        inject_pending(&mut h, "127.0.0.1 disk-h.local", "127.0.0.1 last-write.local");
+        h.state_mut().app.write_state().conflict_dismissed = false; // 直置等效「处理冲突」
+        push_frames(&mut h, 6.0, 3);
+        assert!(
+            !h.state().conflict_modal_open,
+            "守卫：导入错误开着冲突模态不渲染"
+        );
+        // 导入错误关闭（确定 click → 退场写回）→ 冲突模态补弹
+        h.get_by_role_and_label(egui::Role::Button, "确定").click();
+        push_frames(&mut h, 7.5, 20);
+        assert!(h.state().import_error_ui.is_none(), "导入错误退场写回收敛");
+        push_frames(&mut h, 8.0, 3);
+        assert!(
+            h.state().conflict_modal_open,
+            "导入错误关闭后冲突模态补弹"
+        );
+        // ⑤ 反向抑制：冲突模态开着 + import_parse 完成 → 预览不渲染（抑制门）
+        *IMPORT_PENDING.lock().expect("import_pending") = Some((
+            "127.0.0.41 first-import.local\n".to_string(),
+            "导入文件".to_string(),
+        ));
+        push_frames(&mut h, 8.5, 2); // logic poll 材料化 import_preview；抑制门不渲染
+        assert!(
+            h.state().import_preview.is_some(),
+            "抑制门不拦材料化：import_preview 已置位"
+        );
+        assert!(
+            h.query_by_role_and_label(egui::Role::Dialog, "确认导入").is_none(),
+            "抑制门：冲突模态开着预览不渲染"
+        );
+        // ⑥ 冲突模态关后 → 预览补弹
+        h.get_by_role_and_label(egui::Role::Button, "暂不处理").click();
+        h.input_mut().time = Some(9.0);
+        h.step();
+        push_frames(&mut h, 9.5, 20);
+        push_frames(&mut h, 10.0, 3);
+        assert!(
+            h.query_by_role_and_label(egui::Role::Dialog, "确认导入").is_some(),
+            "冲突模态关后预览应补弹"
+        );
+        // ⑦ parse hold：预览退场窗口内第二次 parse 完成 → 不材料化不覆盖
+        h.get_by_role_and_label(egui::Role::Button, "确认导入").click();
+        h.input_mut().time = Some(11.0);
+        h.step();
+        *IMPORT_PENDING.lock().expect("import_pending") = Some((
+            "127.0.0.42 second-import.local\n".to_string(),
+            "导入文件二".to_string(),
+        ));
+        // 退场窗口内钉帧：poll_import_parse 被 hold 拦（wrapper 保持第一个）
+        h.input_mut().time = Some(11.0 + 1.0 / 60.0);
+        tokio::task::yield_now().await;
+        h.step();
+        h.input_mut().time = Some(11.0 + 2.0 / 60.0);
+        tokio::task::yield_now().await;
+        h.step();
+        {
+            let st = h.state();
+            let w = st.import_preview.as_ref().expect("退场窗口 wrapper 应仍 Some");
+            assert!(
+                w.parse
+                    .entries
+                    .iter()
+                    .all(|e| !e.content.contains("second-import.local")),
+                "parse hold：第二次 parse 不应覆盖（仍第一个解析）"
+            );
+            assert!(
+                w.parse
+                    .entries
+                    .iter()
+                    .any(|e| e.content.contains("first-import.local")),
+                "parse hold：第一个解析原样保留"
+            );
+        }
+        // 写回收敛清 → poll 放行 → 补显第二个（写回帧先单钉——写回后下帧
+        // poll 即材料化第二个，同循环内断 none 会撞上补显）
+        push_frames(&mut h, 11.5, 1);
+        assert!(h.state().import_preview.is_none(), "写回收敛帧清预览");
+        push_frames(&mut h, 12.0, 2);
+        {
+            let st = h.state();
+            let w = st.import_preview.as_ref().expect("hold 放行后应补显第二个解析");
+            assert!(
+                w.parse
+                    .entries
+                    .iter()
+                    .any(|e| e.content.contains("second-import.local")),
+                "补显的应是第二个解析"
+            );
+        }
+        // ⑧ 守卫：导入预览开着 + pending 注入 → 冲突模态不渲染（A5 预览开态
+        // 守卫支，10-ui §4——③彼时 dismissed=true 走的是 dismissed 阻断，
+        // 本支直置 dismissed=false 钉兄弟守卫本体）
+        inject_pending(&mut h, "127.0.0.1 disk-i.local", "127.0.0.1 last-write.local");
+        h.state_mut().app.write_state().conflict_dismissed = false;
+        push_frames(&mut h, 13.0, 3);
+        assert!(
+            !h.state().conflict_modal_open,
+            "守卫：导入预览开着冲突模态不渲染"
+        );
+    }
+
+    /// A6 D9 铁律回归双用例：(a) 从未路由程序关闭——门开后 pending 被 state
+    /// 层清空且无路由 → 调库 open=false 当帧收敛、stamp 清（后续弹窗正常开）；
+    /// (b) 路由后外部清 pending——Closing 窗口内门未清未收敛无转换，跨 167ms
+    /// 写回帧才清门 + cache 不清（代际见证）+ 后续删除确认正常开。
+    #[tokio::test]
+    async fn t_content_dialog_d9_program_close_vs_routed_close() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        // (a) 从未路由程序关闭
+        inject_pending(&mut h, "127.0.0.1 disk-a.local", "127.0.0.1 last-write.local");
+        push_frames(&mut h, 1.0, 20);
+        assert!(h.state().conflict_modal_open, "前置：门开");
+        h.state_mut().app.write_state().pending_conflict = None;
+        push_frames(&mut h, 2.0, 1);
+        assert!(
+            !h.state().conflict_modal_open,
+            "(a) 程序关闭（!routed && pending-None）应当帧收敛清门"
+        );
+        assert!(
+            h.query_by_role_and_label(egui::Role::Dialog, "系统 hosts 区块被外部修改")
+                .is_none(),
+            "(a) 模态立即消失（无退场动画，现状 pending-None 即消失语义）"
+        );
+        // stamp 已清：后续删除确认正常开
+        inject_delete_confirm(&mut h, "a1");
+        push_frames(&mut h, 3.0, 20);
+        assert!(
+            h.query_by_role_and_label(egui::Role::Dialog, "删除条目").is_some(),
+            "(a) 程序关闭收敛后 stamp 清（后续弹窗正常开）"
+        );
+        // 关掉删除确认恢复干净态
+        h.get_by_role_and_label(egui::Role::Button, "取消").click();
+        push_frames(&mut h, 4.5, 20);
+        assert!(h.state().delete_confirm.is_none());
+        // (b) 路由后外部清 pending
+        inject_pending(&mut h, "127.0.0.1 disk-b.local", "127.0.0.1 last-write.local");
+        push_frames(&mut h, 5.0, 20);
+        h.get_by_role_and_label(egui::Role::Button, "暂不处理").click();
+        h.input_mut().time = Some(6.0);
+        h.step();
+        assert!(h.state().conflict_routed, "(b) 点击帧路由置位");
+        // Closing 窗口内 state 层清 pending（生产真实外部事件 = 成功收敛）
+        h.state_mut().app.write_state().pending_conflict = None;
+        // 钉帧 < 167ms：门未清、未收敛、无转换
+        h.input_mut().time = Some(6.0 + 5.0 / 60.0);
+        h.step();
+        assert!(
+            h.state().conflict_modal_open,
+            "(b) Closing 窗口内门不清（稳定期 None + pending 已清 ≠ 收敛信号）"
+        );
+        // 跨 167ms → 写回帧
+        push_frames(&mut h, 6.5, 20);
+        assert!(!h.state().conflict_modal_open, "(b) 写回帧门清");
+        assert!(
+            h.state().conflict_info_cache.is_some(),
+            "(b) cache 不清（留作代际见证，下次门开帧刷新，r4-C-r4-1）"
+        );
+        // stamp 已清：后续删除确认正常开
+        inject_delete_confirm(&mut h, "a1");
+        push_frames(&mut h, 7.5, 20);
+        assert!(
+            h.query_by_role_and_label(egui::Role::Dialog, "删除条目").is_some(),
+            "(b) 写回收敛后 stamp 清（后续弹窗正常开）"
+        );
+    }
+
+    // ---- B2 快照 3 张（10-ui §5：状态注入 + 动画钉 time 照库 push_frames）----
+
+    /// 删除确认对话框（dark，Open 稳定帧）
+    #[tokio::test]
+    async fn t_snapshot_app_delete_confirm_dark() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        inject_delete_confirm(&mut h, "a1");
+        push_frames(&mut h, 1.0, 20); // 入场全长钉帧走完（动效相位确定）
+        h.snapshot("app-delete-confirm-dark");
+    }
+
+    /// 导入错误对话框（dark，Open 稳定帧）
+    #[tokio::test]
+    async fn t_snapshot_app_import_error_dark() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.state_mut().import_error_ui = Some(ImportErrorUi {
+            text: "文件超过 10 MB 上限，无法导入".to_string(),
+            open: true,
+        });
+        push_frames(&mut h, 1.0, 20);
+        h.snapshot("app-import-error-dark");
+    }
+
+    /// 导入预览对话框（dark，Open 稳定帧）
+    #[tokio::test]
+    async fn t_snapshot_app_import_preview_dark() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.state_mut().import_preview = Some(ImportPreviewUi {
+            parse: crate::store::ImportParse {
+                entries: vec![
+                    local_entry("i1", "开发环境", "127.0.0.1 dev.local", true),
+                    local_entry("i2", "GitHub 加速", "140.82.121.4 github.local", true),
+                ],
+                invalid_count: 1,
+                warnings: vec!["2 条与现有条目同名，已重新生成唯一标题".to_string()],
+            },
+            open: true,
+        });
+        push_frames(&mut h, 1.0, 20);
+        h.snapshot("app-import-preview-dark");
     }
 }

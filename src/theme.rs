@@ -29,10 +29,18 @@ pub use egui_fluent2::{Palette, apply_preference, icon, icon_text, mix_colors, p
 // （列表过滤框 / 编辑弹窗标题与 URL / 设置·apply 后置命令）
 // + 首启导入反馈信息条（库 info_bar，三态 severity 映射）
 // + 三处加载占位进度环（编辑弹窗刷新位 / 验证解析钮位 / 验证面板 in_flight 行）
+// + 四弹窗换库内容对话框（删除确认 / 区块冲突三选 / 导入错误 / 导入预览）：
+//   函数 + 参数集 builder + 命令钮档与结果两枚举
 pub use egui_fluent2::combo_box;
 pub use egui_fluent2::progress_ring;
 pub use egui_fluent2::text_edit_with_hint;
 pub use egui_fluent2::{info_bar, InfoBarSeverity};
+// 枚举核实结论（r1-I3 / r3 自核，对库源码 src/widgets/content_dialog.rs 逐字核对）：
+// ContentDialogButton 四成员 None/Primary/Secondary/Close（None = 未设默认钮，
+//   new 的默认值）；ContentDialogResult 三成员 None/Primary/Secondary——无 Close
+//   成员，关钮点击与 Esc 两路同归 None（官方「非命令关闭」语义），程序关闭不发
+//   Result。两者勿混：Button 档用于 default_button 属性，Result 是返回值/回调面
+pub use egui_fluent2::{content_dialog, ContentDialog, ContentDialogButton, ContentDialogResult};
 // INFOBAR_CLOSE_BUTTON_LABEL 唯一消费位在 cfg(test) 断言（bin 编译单元
 // 零消费触发 unused_imports）——DARK/LIGHT 先例同款局部豁免
 #[allow(unused_imports)]
