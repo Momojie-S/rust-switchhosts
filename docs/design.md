@@ -74,9 +74,9 @@
 
 | 模块 | 职责 | 关键点 |
 |---|---|---|
-| `main.rs` | 启动序：logger → 单实例 mutex → 加载 store（首启则导入）→ 起 tokio runtime（MCP + 刷新循环）→ tray-icon → eframe | 初始化失败要给明确报错 |
+| `main.rs` | 启动序：系统目录解析（config_dir/home_dir，None 即弹窗报错退出——**绝不回退 cwd 猜测**）→ logger → 单实例 mutex → 加载 store（首启则导入）→ 起 tokio runtime（MCP + 刷新循环）→ eframe（AppCreator 内创建托盘） | 初始化失败要给明确报错 |
 | `state.rs` | `AppState{entries, settings, apply_status, mcp_status}` + `Arc<RwLock<…>>` + 条目增删改/开关/apply 触发等操作方法 | 全局唯一真源 |
-| `store.rs` | `config.json` 原子读写（tmp+rename）；首次运行从 `~/.SwitchHosts` 导入 | 导入只读旧目录，绝不回写 |
+| `store.rs` | `config.json` 原子读写（tmp+rename）；首次运行从 `~/.SwitchHosts` 导入 | 导入只读旧目录，绝不回写；目录解析 fail-fast（resolve 函数 + OnceLock，测试走 OVERRIDE） |
 | `hosts.rs` | 系统 hosts 渲染/合并**纯函数**（无 IO） | 单测主战场，规范见 hosts-merge.md |
 | `apply.rs` | merge → 备份 → 原子写系统 hosts → `ipconfig /flushdns` | flushdns 子进程以 CREATE_NO_WINDOW 静默执行，GUI 下不闪控制台窗口；返回 ApplyReport{ok, bytes, backup, error}；规范见 hosts-merge.md §5 |
 | `remote.rs` | reqwest 拉取 remote 条目 + tokio 定时刷新循环 | rustls TLS；超时 30s；失败记录状态下轮重试，不 panic |
