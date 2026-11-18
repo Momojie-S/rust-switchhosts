@@ -1255,12 +1255,19 @@ impl UiApp {
                 });
                 ui.add_space(4.0);
 
-                // 过滤框（仅作用于条目行；两卡片常驻 §8.4）；Esc 清空（UE 审计）
-                let filter_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.filter)
-                        .hint_text(icon_label(icon::SEARCH, "过滤：标题/内容/url", 13.0))
-                        .desired_width(ui.available_width()),
-                );
+                // 过滤框（仅作用于条目行；两卡片常驻 §8.4）；Esc 清空（UE 审计）。
+                // 库 text_edit（阶段二迁移②）：宽度由 text_edit_width spacing 承担
+                // （scope 覆盖为满宽，egui 正典机制，change 20-api §3.1）
+                let filter_resp = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().text_edit_width = ui.available_width();
+                        theme::text_edit_with_hint(
+                            ui,
+                            &mut self.filter,
+                            icon_label(icon::SEARCH, "过滤：标题/内容/url", 13.0),
+                        )
+                    })
+                    .inner;
                 if filter_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.filter.clear();
                 }
@@ -2408,11 +2415,11 @@ impl UiApp {
                     ui.set_min_width(96.0);
                     ui.label("标题");
                 });
-                let title_resp = ui.add(
-                    egui::TextEdit::singleline(&mut dlg.title)
-                        .desired_width(300.0)
-                        .hint_text("必填"),
-                );
+                let title_resp = ui.scope(|ui| {
+                    ui.spacing_mut().text_edit_width = 300.0;
+                    theme::text_edit_with_hint(ui, &mut dlg.title, "必填")
+                })
+                .inner;
                 if title_resp.lost_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                     // Enter 路径守卫（R3 P2#11）：在途保存时再按 Enter 会双发
@@ -2470,11 +2477,10 @@ impl UiApp {
                         ui.set_min_width(96.0);
                         ui.label("URL");
                     });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut dlg.url)
-                            .desired_width(300.0)
-                            .hint_text("https://…"),
-                    );
+                    ui.scope(|ui| {
+                        ui.spacing_mut().text_edit_width = 300.0;
+                        theme::text_edit_with_hint(ui, &mut dlg.url, "https://…")
+                    });
                 });
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -3474,12 +3480,12 @@ impl UiApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let mut buf = s.post_apply_cmd.clone().unwrap_or_default();
-                                        let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut buf)
-                                                .hint_text(
-                                                    "如 taskkill /IM chrome.exe /F（可留空）",
-                                                )
-                                                .desired_width(280.0),
+                                        // 库 text_edit（阶段二迁移②）：默认 text_edit_width
+                                        // 280 与原 desired_width(280) 等宽，spacing 不动
+                                        let resp = theme::text_edit_with_hint(
+                                            ui,
+                                            &mut buf,
+                                            "如 taskkill /IM chrome.exe /F（可留空）",
                                         );
                                         if resp.changed() {
                                             let cmd = buf.trim();
@@ -4690,6 +4696,152 @@ mod snapshot_tests {
         assert!(
             (h.ctx.zoom_factor() - 1.25).abs() < f32::EPSILON,
             "immediate_scale 应即时生效（zoom_factor 佐证）"
+        );
+    }
+
+    // ---- text_edit 换库（change 2026-11-18-fluent2-text-edit）------------------
+    // 交互断言 2 组（10-ui §4 全规程）。守卫注入双份（r4-M1）：remote 夹具 on=true
+    // 首帧会 spawn 启动 apply 真跑 flushdns 子进程——startup_apply_done=true 跳过
+    // 启动分支（conflict-modal 先例）+ settings.flush_dns_after_apply=false 双保险。
+    // 本 change 不加新快照面；12 张既有 app 快照有意重生成（UPDATE_SNAPSHOTS 跑）。
+
+    /// 「清除」字面量：库 egui-fluent2 私有常量 CLEAR_BUTTON_LABEL（src/widgets/
+    /// text_edit.rs:71）无 pub 导出，app 测试用字面量——库值变更时此处同步维护（r3-M2）
+    const CLEAR_BUTTON_LABEL: &str = "清除";
+
+    /// 断言 1（过滤框清除钮）：夹具钉 filter="zzz-no-match" 零命中（"example" 会经
+    /// url 字段自相命中 github 夹具条目，r3-M1——钉子避开）且选中非首项（清除后
+    /// matches_filter("") 恒真、选中保护不切换——「保持不变」须与「切首项」可辨，
+    /// r1-I2）→ 聚焦过滤框（单行 TextInput role 通道唯一——多行编辑器是
+    /// MultilineTextInput 不混入，r2-M7；列表被滤空但编辑区仍渲染选中条目 r1——
+    /// remote 编辑器无单行 TextInput，本断言 role 通道多命中即 panic 响亮兜底）
+    /// → run 后先断清除钮在场（防空转守卫，库 tests/text_edit.rs:89-93 同款）
+    /// → 点清除钮 → 双帧收敛 → 断 filter 空 + 选中 id 保持不变
+    #[tokio::test]
+    async fn t_text_edit_filter_clear_button() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = combo_app_harness(
+            vec![
+                local_entry("a1", "开发环境", "127.0.0.1 dev.local", true),
+                remote_entry("r1", "GitHub 加速", "https://example.com/hosts", Some(90)),
+            ],
+            ThemePref::Dark,
+        );
+        // 守卫注入双份（r4-M1）：跳过首帧启动 apply + 关 flushdns 子进程
+        h.state_mut().startup_apply_done = true;
+        h.state_mut().app.write_state().settings.flush_dns_after_apply = false;
+        // 钉子：filter 零命中（选中被滤掉态）+ 选中非首项
+        {
+            let st = h.state_mut();
+            st.filter = "zzz-no-match".to_string();
+            st.selected_id = Some("r1".to_string());
+        }
+        h.step();
+        h.step();
+        // 聚焦过滤框：单行 TextInput 全窗唯一（库规程 role 通道，r1-M3）
+        h.get_by_role(egui::Role::TextInput).click();
+        h.run();
+        h.run(); // 授焦滞后一帧（库内建机制），补帧收敛清除钮可见性
+        // 防空转守卫：清除钮必须已在场（聚焦+非空），否则后续点击空转假绿（r2-M5）
+        assert!(
+            h.query_by_label(CLEAR_BUTTON_LABEL).is_some(),
+            "前置：聚焦+非空时清除钮应在场"
+        );
+        // 案 B：点击分流于 TextEdit 自身命中区，清空且焦点恒留框内（不转移焦点）
+        h.get_by_role_and_label(egui::Role::Button, CLEAR_BUTTON_LABEL)
+            .click();
+        h.run();
+        h.run(); // 关闭类双帧收敛
+        assert_eq!(h.state().filter, "", "点击清除钮应清空过滤词");
+        assert_eq!(
+            h.state().selected_id.as_deref(),
+            Some("r1"),
+            "清除后选中保护不切换（matches_filter(\"\") 恒真，不是切首项）"
+        );
+    }
+
+    /// 断言 2（标题 Enter 保存）：local 夹具 + 注入 dlg.title 钉异值「新标题」
+    /// （同值 Enter 只是原样重存、断言无可观测差值，r3-I1）+ 三注入守卫
+    /// （startup_apply_done=true 先例 + flush_dns_after_apply=false +
+    /// save_in_flight=false 初始态）。聚焦标题框走 role+value 组合通道（弹窗标题框
+    /// 与主窗过滤框同为单行 TextInput，双匹配——异值 value 唯一辨析）→ Enter
+    /// → 确定性轮询（r3-M5）：yield_now+run 循环至 edit_dialog 关，上限 100 次
+    /// 超限 panic——弹窗关闭发生在异步保存结果被 poll 消费时（非同步态；终止条件
+    /// 不钉 save_in_flight——成功路径不回位，r2-I1）→ 断弹窗关 + entries 标题
+    /// 更新（保存走 app 管线写 testutil 重定向的临时 hosts，非真系统 hosts）
+    #[tokio::test]
+    async fn t_text_edit_title_enter_saves() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = combo_app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        h.state_mut().startup_apply_done = true;
+        h.state_mut().app.write_state().settings.flush_dns_after_apply = false;
+        // 注入异值标题（≠条目现标题「开发环境」，r3-I1）；save_in_flight=false
+        // 初始态（Enter 路径守卫 ui.rs :2419 不因在途保存拒发）
+        h.state_mut().edit_dialog = Some(EditDialog {
+            edit_id: Some("a1".to_string()),
+            title: "新标题".to_string(),
+            kind: EntryKind::Local,
+            url: String::new(),
+            interval: None,
+            interval_custom_label: None,
+            error: None,
+            save_in_flight: false,
+        });
+        h.step();
+        h.step(); // Modal sizing 收敛后再交互（conflict-modal 先例）
+        // 聚焦标题框：弹窗标题框与主窗过滤框同为单行 TextInput——role+value 异值
+        // 组合唯一（By 组合过滤器，每次临时借用不与 h.run() 的 &mut 冲突）
+        h.get(
+            egui_kittest::kittest::By::new()
+                .role(egui::Role::TextInput)
+                .value("新标题"),
+        )
+        .click();
+        h.run();
+        h.run();
+        // 防空转守卫：标题框必须已聚焦（焦点不在则 Enter 不进 lost_focus+Enter 分支）
+        assert!(
+            h.get(
+                egui_kittest::kittest::By::new()
+                    .role(egui::Role::TextInput)
+                    .value("新标题"),
+            )
+            .is_focused(),
+            "前置：标题框应已聚焦（role+value 通道）"
+        );
+        h.key_press(egui::Key::Enter);
+        h.run(); // Enter 帧：单行框 surrender_focus（egui builder.rs:1331）同帧
+                 // lost_focus → save_clicked → spawn 异步保存
+        // 确定性轮询（r3-M5）：异步保存结果被 poll 消费后才关弹窗
+        for _ in 0..100 {
+            if h.state().edit_dialog.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            h.run();
+        }
+        assert!(
+            h.state().edit_dialog.is_none(),
+            "轮询上限 100 次超限：保存未完成、编辑弹窗未关"
+        );
+        let st = h.state().app.read_state();
+        let saved = st
+            .entries
+            .iter()
+            .find(|e| e.id == "a1")
+            .expect("local 条目应仍在场");
+        assert_eq!(
+            saved.title, "新标题",
+            "Enter 保存应把条目标题更新为注入异值"
         );
     }
 }

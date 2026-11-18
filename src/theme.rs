@@ -25,8 +25,10 @@ use egui::{
 pub use egui_fluent2::{DARK, LIGHT};
 pub use egui_fluent2::{Palette, apply_preference, icon, icon_text, mix_colors, palette};
 // 阶段二组件迁移转发（一组件一行，随消费位落门面）：ui.rs 两处下拉
-// （编辑弹窗刷新间隔 / 设置弹窗界面字号）
+// （编辑弹窗刷新间隔 / 设置弹窗界面字号）+ 四处单行文本框
+// （列表过滤框 / 编辑弹窗标题与 URL / 设置·apply 后置命令）
 pub use egui_fluent2::combo_box;
+pub use egui_fluent2::text_edit_with_hint;
 
 // ---------------------------------------------------------------------------
 // hosts 语法高亮 token（hosts 行高亮是本项目专属语义，不进库 Palette）：

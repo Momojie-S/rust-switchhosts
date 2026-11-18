@@ -286,8 +286,9 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   「读注册表跟随系统主题色」列为后续增强
 - **文本光标与选区（2026-11-17 随库接入生效）**：`text_cursor` = accent 1px（唯一采纳
   演进）；`visuals.selection` 整对维持现状（bg=淡 selected_bg 底、stroke=accent 兼选中
-  文字前景与聚焦 TextEdit 边框——库版 accent 实底成对演进经项目装配恢复现状，待阶段二
-  原生 TextEdit 迁库版 text_edit 时重裁定）；`popup_shadow` 维持 egui 基线（裁定延续）
+  文字前景与聚焦 TextEdit 边框——单行四处已迁库（聚焦=accent 下划线，不走本槽），本槽
+  聚焦边框消费位仅剩 hosts 多行编辑器，库版 accent 实底成对演进继续待多行迁库时
+  重裁定）；`popup_shadow` 维持 egui 基线（裁定延续）
 - 窗口默认 **1080×720**
 
 ### 8.2 控件规格
@@ -304,6 +305,13 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   点项即关/点弹层空白不关不选/Escape 关/同窗互斥、宽度自然 hug），规格真源 =
   egui-fluent2 `docs/dev/components/combo-box.md`；非预设置顶映射 = 调用点值枚举
   （Custom 变体进项集，点击保值）
+- **单行输入框（库 text_edit，2026-11-18 随阶段二组件迁移换装）**：过滤框 / 编辑弹窗
+  标题与 URL / 设置·后置命令四处换装（hosts 多行编辑器保持原生，见 §7.2 留痕）。
+  控件形态随库（32px 高 input_bg 底 + 1px 边框圆角 4、聚焦底边 accent 2px 下划线、
+  聚焦+非空清除钮（点击清空、不转移焦点）），规格真源 = egui-fluent2
+  `docs/dev/components/text-edit.md`；宽度经 `text_edit_width` spacing 逐调用点覆盖
+  （过滤框满宽 / 标题与 URL 300 / 后置命令默认 280）；键语义保持：Esc 清过滤、
+  标题 Enter=保存（UE 审计 #6）
 - **分段选择器（连体容器，2026-11-16 R3 视觉审计修订）**：新建条目的类型选择、
   设置弹窗的主题三选（local|remote / 深色|浅色|跟随系统）用 `seg_control`——
   共享 1px 描边 + hover_bg 底座的单容器，段间 2px、active=accent 丸（内缩 2px），
