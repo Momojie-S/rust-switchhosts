@@ -34,6 +34,8 @@ pub use egui_fluent2::{Palette, apply_preference, icon, icon_text, mix_colors, p
 pub use egui_fluent2::combo_box;
 pub use egui_fluent2::progress_ring;
 pub use egui_fluent2::text_edit_with_hint;
+// hosts 正文多行编辑器（阶段二迁移⑥）：官方 TextBox 单模板，Wrap 单档
+pub use egui_fluent2::multiline_text_edit;
 pub use egui_fluent2::{info_bar, InfoBarSeverity};
 // 枚举核实结论（r1-I3 / r3 自核，对库源码 src/widgets/content_dialog.rs 逐字核对）：
 // ContentDialogButton 四成员 None/Primary/Secondary/Close（None = 未设默认钮，
@@ -97,9 +99,10 @@ pub const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold
 /// 两次赋值），随后**两主题各修三差异槽位**（取值自 `ctx.style_of` 克隆后
 /// `set_style_of` 回写）：
 /// - `selection` 整对恢复现状（bg_fill=selected_bg 淡底、stroke=accent）——egui
-///   0.37 此槽双职：`stroke.color` 兼**选中文本前景色**与**聚焦 TextEdit 边框**，
-///   库版「accent 实底 + accent_fg 白字」的成对演进只能随阶段二原生 TextEdit 迁
-///   库版 text_edit（整只换框解耦聚焦边框）时整对裁定——**阶段二控件迁移时重审**
+///   0.37 此槽双职：`stroke.color` 兼**选中文本前景色**与**聚焦 TextEdit 边框**；
+///   单行四处与 hosts 多行编辑器均已迁库（聚焦=accent 下划线，不走本槽），
+///   本槽聚焦边框消费位清零——「库版 accent 实底成对演进」议题随之消解，
+///   整对维持现状恢复点（stroke=accent 兼选中文字色，2026-11-19 裁定）
 /// - `popup_shadow` 恢复 egui 基线——项目 Modal 弹窗（Frame::popup）与 tooltip
 ///   消费此槽，ui-style.md §1「window/popup 阴影保留 egui 默认」裁定延续
 ///   ——**阶段二弹层语言重议时重审**
@@ -336,11 +339,12 @@ mod tests {
         assert_eq!(d.visuals.window_fill, DARK.window_bg);
         assert_eq!(d.visuals.panel_fill, DARK.panel_bg);
         assert_eq!(d.visuals.extreme_bg_color, DARK.input_bg);
-        // 差异点（装配恢复现状，阶段二控件迁移时重审）：选区淡底 + accent 描边整对
+        // 差异点（装配恢复现状恢复点，2026-11-19 裁定：聚焦边框消费位已随单行
+        // 四处+多行编辑器迁库清零——描边兼选中文字色，非聚焦环语义）
         assert_eq!(d.visuals.selection.bg_fill, DARK.selected_bg);
         assert_eq!(
             d.visuals.selection.stroke.color, DARK.accent,
-            "TextEdit 聚焦环 = accent"
+            "选区描边 = accent（兼选中文字色）"
         );
         // 差异点（装配恢复现状，阶段二控件迁移时重审）：弹层阴影恢复 egui 基线
         assert_eq!(d.visuals.popup_shadow, Visuals::dark().popup_shadow);

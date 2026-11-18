@@ -1782,8 +1782,9 @@ impl UiApp {
         });
     }
 
-    /// local 编辑器（§8.5 自动生效）：行号列 + 可编辑正文（单 ScrollArea 内并排，
-    /// 防错位三硬约束见 §8.4）；标题行状态徽章 …/✓/✗
+    /// local 编辑器（§8.5 自动生效）：可编辑正文（库 multiline_text_edit，2026-11-19
+    /// 随阶段二组件迁移⑥换装——Wrap 折行、无行号，行数统计由标题行「N 行 · M B」
+    /// 承接）；标题行状态徽章 …/✓/✗
     fn draw_local_editor(&mut self, ui: &mut egui::Ui, entry: &Entry) {
         let p = theme::palette(ui.ctx().theme());
         // 草稿惰性初始化 + 外部变更跟随（评审：MCP 改文后 UI 草稿不得误报 dirty）
@@ -1853,76 +1854,41 @@ impl UiApp {
         self.draw_verify_panel(ui, &entry.id);
 
         let mut changed_this_frame = false;
-        // 无独立 footer：ScrollArea 占满标题行下全部剩余（滚动到底 = 内容底）
+        // 无独立 footer：编辑器封顶态占满标题行下全部剩余（滚动职责移库内建纵向
+        // 滚动，视口 = 可用高−2 边框）；120 地板防面板极矮时编辑区不可用
         let edit_height = ui.available_height().max(120.0);
-        let text_id = Id::unique(("local-edit", entry.id.as_str()));
-        egui::ScrollArea::both()
-            .auto_shrink(false)
-            .max_height(edit_height)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    // 行号列（单 ScrollArea 内并排；item_spacing.y=0，顶部补偿
-                    // TextEdit frame inner_margin；wrap Extend 防逻辑行≠视觉行）
-                    let line_count = self
-                        .drafts
-                        .get(&entry.id)
-                        .map(|d| d.text.lines().count())
-                        .unwrap_or(1)
-                        .max(1);
-                    const MAX_LINES: usize = 5000;
-                    let shown_lines = line_count.min(MAX_LINES);
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::same(6))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.set_min_width(34.0);
-                            let mut job = egui::text::LayoutJob::default();
-                            for i in 1..=shown_lines {
-                                if i > 1 {
-                                    job.text.push('\n');
-                                }
-                                job.append(
-                                    &format!("{i:>3}"),
-                                    0.0,
-                                    egui::TextFormat::simple(
-                                        egui::FontId::monospace(13.0),
-                                        p.text_muted,
-                                    ),
-                                );
-                            }
-                            ui.label(job);
-                        });
-                    if let Some(draft) = self.drafts.get_mut(&entry.id) {
-                        let mut no_wrap = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _w: f32| {
-                            let mut job = egui::text::LayoutJob::simple(
-                                text.as_str().to_owned(),
-                                egui::FontId::monospace(13.0),
-                                p.text_primary,
-                                f32::INFINITY,
-                            );
-                            job.wrap = egui::text::TextWrapping::no_max_width();
-                            ui.fonts_mut(|f| f.layout_job(job))
-                        };
-                        let resp = egui::TextEdit::multiline(&mut draft.text)
-                            .id(text_id)
-                            .code_editor()
-                            .layouter(&mut no_wrap)
-                            .desired_width(ui.available_width())
-                            .show(ui)
-                            .response;
-                        // 可访问性名：egui 内建 multiline 不自带 label（读屏/kittest
-                        // 均不可辨），补「条目正文」语义名
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::Role::TextInput,
-                                true,
-                                "条目正文",
-                            )
-                        });
-                        changed_this_frame = resp.changed();
-                    }
-                });
-            });
+        // per-entry id 作用域（UiBuilder::scope_id = Explicit IdSource，子 Ui 计数
+        // 与父计数解耦）：库件 auto-id 落在 scope 基上——跨条目 undoer 隔离（否则
+        // A/B 条目共享 id，B 中 Ctrl+Z 把 A 内容写进 B 缓冲 → changed→base→800ms
+        // 自动 apply 落脏 hosts）+ 兄弟控件移位免疫（dup 警示/验证面板行数变化
+        // 不改编辑器 id → 焦点/撤销历史/滚动不丢）
+        ui.scope_builder(
+            egui::UiBuilder::new().scope_id(Id::unique(("local-edit", entry.id.as_str()))),
+            |inner| {
+                // 宽度通道：库内层 TextEdit 无宽度设置，egui 对 desired_width=None 取
+                // spacing.text_edit_width（默认 280px 窄条）——覆盖为可用宽（spacing
+                // 经 scope 子 Ui style 继承可达库内层；单行四处同款惯例）
+                inner.spacing_mut().text_edit_width = inner.available_width();
+                if let Some(draft) = self.drafts.get_mut(&entry.id) {
+                    let resp = theme::multiline_text_edit(
+                        inner,
+                        &mut draft.text,
+                        "输入 hosts 条目，一行一条…",
+                        Some(edit_height),
+                    );
+                    // 可访问名覆盖：显式传 MultilineTextInput（传 TextInput 会把库
+                    // 内建 role 打回）+ label「条目正文」——读屏/kittest 断言名不变
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::MultilineTextInput,
+                            true,
+                            "条目正文",
+                        )
+                    });
+                    changed_this_frame = resp.changed();
+                }
+            },
+        );
 
         if changed_this_frame {
             // 用户已输入：外部变更跟随失效（base 语义）——以当前输入为准
@@ -5969,5 +5935,304 @@ mod snapshot_tests {
         });
         push_frames(&mut h, 1.0, 20);
         h.snapshot("app-import-preview-dark");
+    }
+
+    // ---- multiline_text_edit 换库（change 2026-11-19-fluent2-multiline-text-edit）
+    // ----
+    // 交互断言 A1/A2/A4（40-acceptance §A，接线类随行断言——change→base→800ms
+    // 防抖→pending_flush 语义链零变化的回归钉）。守卫注入双份（家规）：
+    // startup_apply_done=true 跳过首帧启动 apply + flush_dns_after_apply=false。
+    // A3 行号列零残留：代码级 grep（无 code_editor / 行号 Frame / 旧 text_id）
+    // + 重生成快照画面双证，下方 A1 再带行号 Label 形负证兜底
+    // （原行号列 = Frame 内 Label，首行文本「  1」——退行即证）。
+    //
+    // 帧时序家规（本组断言特有，实现批实证沉淀）：编辑事件帧内 changed→base→
+    // pending_flush 同步完成，断言紧跟该帧（step 单帧）；输入后的下一帧会命中
+    // 草稿外部变更跟随块（ui.rs draw_local_editor 头部，text==base 且
+    // base!=entry.content → 重置草稿）——这是本 change 面外的先存行为
+    // （新旧编辑器逐帧实证一致，详 impl-report），多帧 settle（run()）会把它
+    // 卷进断言面，故本组输入后一律 step 单帧断言，不用 run() settle。
+    // A2/A4 焦点类断言不受该块影响，照常 run()。
+
+    /// A1 编辑链路 + A3 负证：label 寻址 + accesskit Focus action 聚焦（A1 设计
+    /// 双通道之二；封顶态框内实际 TextEdit 只占顶部内容自然高——kittest click 打
+    /// 框中心会落在 ScrollArea 空白错过控件，Focus action 与几何无关）→ End 键
+    /// 光标移行尾 → 输入「X」→ changed → draft.text 更新 + base == 输入值
+    /// （输入即更新 base 语义钉）+ pending_flush 置位（800ms 防抖链起点）
+    /// + edit_status = Pending——全部断言事件帧内成立（组头帧时序家规）
+    #[tokio::test]
+    async fn t_multiline_edit_chain_base_and_flush() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        // A3 负证：行号列 Label（首行「  1」）零残留
+        assert!(
+            h.query(
+                egui_kittest::kittest::By::new()
+                    .role(egui::Role::Label)
+                    .label("  1")
+            )
+            .is_none(),
+            "A3：编辑区不应再有行号列 Label"
+        );
+        // 聚焦编辑器：accesskit Focus action（组头帧时序家规同源：click 通道
+        // 几何陷阱），授焦滞后一帧（库内建机制）→ run 双帧
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .focus();
+        h.run();
+        h.run();
+        assert!(
+            h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+                .is_focused(),
+            "A1 前置：编辑器应持焦点"
+        );
+        // 输入：End 移光标到行尾（Wrap 下单行文本行尾 = 文本尾，确定性追加），
+        // 再输入「X」→ 单帧（step）断言事件帧
+        h.key_press(egui::Key::End);
+        h.run();
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .type_text("X");
+        h.step();
+        let st = h.state();
+        let draft = st.drafts.get("a1").expect("A1 前置：草稿应在场");
+        assert_eq!(draft.text, "127.0.0.1 dev.localX", "A1：输入应进草稿正文");
+        assert_eq!(
+            draft.base, draft.text,
+            "A1：changed 即更新 base（输入以当前输入为准）"
+        );
+        assert!(
+            st.pending_flush.contains_key("a1"),
+            "A1：changed 应置位 pending_flush（800ms 防抖链起点）"
+        );
+        assert!(
+            matches!(
+                st.edit_status.lock().expect("edit_status").get("a1"),
+                Some(EditStatus::Pending)
+            ),
+            "A1：编辑状态徽章应转 Pending"
+        );
+    }
+
+    /// A2 可访问名：MultilineTextInput + label「条目正文」可寻址且全窗唯一
+    /// （消费侧覆盖显式传 MultilineTextInput——传 TextInput 会把库内建 role 打回，
+    /// r1-I-r1-1；单行 TextInput role 通道不混入，过滤框断言先例同口径）
+    #[tokio::test]
+    async fn t_multiline_editor_a11y_addressable() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        h.step();
+        // get_ 通道零/多命中均 panic 响亮兜底（role 通道唯一先例）——命中即证
+        // role=MultilineTextInput + label=「条目正文」同节点双达
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文");
+        // 负证：同 label 不得再挂旧 Role::TextInput（覆盖打回 role 即红）
+        assert!(
+            h.query(
+                egui_kittest::kittest::By::new()
+                    .role(egui::Role::TextInput)
+                    .predicate(|n| n.label().as_deref() == Some("条目正文")),
+            )
+            .is_none(),
+            "A2：「条目正文」不得以 TextInput role 重复在场（role 未被打回）"
+        );
+    }
+
+    /// A4(a) 跨条目隔离（r1-C-r1-3 数据破坏通路回归钉）：A 输入 → 切 B → B 聚焦
+    /// 独立 + Ctrl+Z 无 A 的 undo 历史（不把 A 内容写进 B）+ A 草稿不受切换影响。
+    /// 判别力：若 id 共享（缺陷态），B 编辑器会加载 A 的 TextEditState——A 撤销
+    /// 栈存有 A 正文（≠B 正文）→ has_undo 成立 → Ctrl+Z 把 A 内容写进 B 缓冲并
+    /// 触发 changed 链（pending_flush a2 置位）；per-entry scope_id 下 B 撤销栈
+    /// 仅含 B 自身首帧状态（back==当前）→ Ctrl+Z 空操作
+    #[tokio::test]
+    async fn t_multiline_editor_per_entry_isolation() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![
+                local_entry("a1", "开发环境", "127.0.0.1 dev.local", true),
+                local_entry("a2", "测试环境", "127.0.0.2 test.local", false),
+            ],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        // A 条目输入「X」（Focus action 聚焦，几何陷阱见组头；输入后 run settle
+        // ——撤销栈留有 A 正文残迹（缺陷态下即串文载荷），草稿被先存跟随块
+        // 回置原文，两态均实证见 impl-report）
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .focus();
+        h.run();
+        h.run();
+        h.key_press(egui::Key::End);
+        h.run();
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .type_text("X");
+        h.run();
+        let st = h.state();
+        assert_eq!(
+            st.drafts.get("a1").map(|d| d.text.as_str()),
+            Some("127.0.0.1 dev.local"),
+            "A4(a) 前置：A 编辑链已跑过（草稿回置原文=跟随块先存行为）"
+        );
+        assert!(
+            st.pending_flush.contains_key("a1"),
+            "A4(a) 前置：输入帧 changed 已置位 pending"
+        );
+        // 清 stale pending，让「Ctrl+Z 不触发 changed 链」可观测
+        h.state_mut().pending_flush.clear();
+        // 切 B 条目（状态注入 selected_id，t_text_edit_filter_clear_button 先例）
+        h.state_mut().selected_id = Some("a2".to_string());
+        h.step();
+        // B 编辑器聚焦独立：切条目后焦点不残留，Focus action 可独立聚焦
+        assert!(
+            !h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+                .is_focused(),
+            "A4(a)：切条目后编辑器不应残留焦点"
+        );
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .focus();
+        h.run();
+        h.run();
+        assert!(
+            h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+                .is_focused(),
+            "A4(a) 前置：B 编辑器应可独立聚焦"
+        );
+        // B 无 A 的 undo 历史：Ctrl+Z 不串文（step 单帧断言，组头帧时序家规）
+        h.key_combination_modifiers(egui::Modifiers::COMMAND, &[egui::Key::Z]);
+        h.step();
+        let st = h.state();
+        assert_eq!(
+            st.drafts.get("a2").map(|d| d.text.as_str()),
+            Some("127.0.0.2 test.local"),
+            "A4(a)：Ctrl+Z 不应把 A 内容写进 B（per-entry undoer 隔离）"
+        );
+        assert!(
+            !st.pending_flush.contains_key("a2"),
+            "A4(a)：空 undo 历史上的 Ctrl+Z 不应触发 changed 链"
+        );
+        assert_eq!(
+            st.drafts.get("a1").map(|d| d.text.as_str()),
+            Some("127.0.0.1 dev.local"),
+            "A4(a)：A 条目草稿不受切换影响"
+        );
+    }
+
+    /// A4(b) id 稳定性：验证面板出现/消失（行数变化）前后编辑器焦点保持 + 面板
+    /// 在场时编辑器仍在线（输入照常进草稿）——per-entry scope_id 与兄弟控件数
+    /// 解耦，否则面板增删行移位编辑器 auto-id（TextEditState 按 id 持久化：
+    /// 焦点/撤销历史/滚动全丢）。撤销历史保持与焦点保持同机制同根因（egui 状态
+    /// 按 id 寻址——id 不移位即同一 TextEditState），焦点面已钉 id 稳定；
+    /// 撤销栈内容不可独立观测（undo 点成熟需状态稳定 1s/连续 30s，先存跟随块
+    /// 每帧回置正文使成熟不可达——impl-report 疑点节），A4(a) 的 Ctrl+Z 空操作
+    /// 已承担 undoer 隔离的判别面
+    #[tokio::test]
+    async fn t_multiline_editor_id_stable_across_verify_panel() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        // 聚焦 + 输入「X」（Focus action 聚焦，几何陷阱见组头）
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .focus();
+        h.run();
+        h.run();
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .type_text("X");
+        h.step();
+        assert_eq!(
+            h.state().drafts.get("a1").map(|d| d.text.as_str()),
+            Some("127.0.0.1 dev.localX"),
+            "A4(b) 前置：输入已进草稿"
+        );
+        // 验证面板出现（2 行注入态，verify-panel 快照同款）：编辑器上方凭空
+        // 多出卡片 → 兄弟控件数变化
+        *h.state_mut().verify_result.lock().expect("verify_result") = Some(VerifyState {
+            entry_id: "a1".to_string(),
+            rows: vec![
+                VerifyRow {
+                    hostname: "dev.local".to_string(),
+                    expected: vec!["127.0.0.1".to_string()],
+                    verdict: crate::resolve::Verdict::Pass,
+                },
+                VerifyRow {
+                    hostname: "stale.local".to_string(),
+                    expected: vec!["127.0.0.1".to_string()],
+                    verdict: crate::resolve::Verdict::Mismatch(vec!["10.9.8.7".to_string()]),
+                },
+            ],
+            truncated_note: None,
+        });
+        h.step();
+        assert!(
+            h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+                .is_focused(),
+            "A4(b)：面板出现（行数变化）后编辑器焦点应保持"
+        );
+        // 面板在场时编辑器仍在线：输入「Y」照常进草稿（id 不移位的功能面证）
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .type_text("Y");
+        h.step();
+        assert_eq!(
+            h.state().drafts.get("a1").map(|d| d.text.as_str()),
+            Some("127.0.0.1 dev.localY"),
+            "A4(b)：面板在场输入仍应进草稿（编辑器状态连续）"
+        );
+        // 行数再变化（2 行 → 3 行）：焦点仍保持
+        *h.state_mut().verify_result.lock().expect("verify_result") = Some(VerifyState {
+            entry_id: "a1".to_string(),
+            rows: vec![
+                VerifyRow {
+                    hostname: "dev.local".to_string(),
+                    expected: vec!["127.0.0.1".to_string()],
+                    verdict: crate::resolve::Verdict::Pass,
+                },
+                VerifyRow {
+                    hostname: "stale.local".to_string(),
+                    expected: vec!["127.0.0.1".to_string()],
+                    verdict: crate::resolve::Verdict::Mismatch(vec!["10.9.8.7".to_string()]),
+                },
+                VerifyRow {
+                    hostname: "empty.invalid".to_string(),
+                    expected: vec!["127.0.0.1".to_string()],
+                    verdict: crate::resolve::Verdict::Fail("解析失败".to_string()),
+                },
+            ],
+            truncated_note: None,
+        });
+        h.step();
+        assert!(
+            h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+                .is_focused(),
+            "A4(b)：面板行数增减后编辑器焦点应保持"
+        );
+        // 面板消失：焦点仍保持
+        *h.state_mut().verify_result.lock().expect("verify_result") = None;
+        h.step();
+        assert!(
+            h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+                .is_focused(),
+            "A4(b)：面板消失后编辑器焦点应保持"
+        );
     }
 }
