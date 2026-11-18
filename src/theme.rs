@@ -27,8 +27,14 @@ pub use egui_fluent2::{Palette, apply_preference, icon, icon_text, mix_colors, p
 // 阶段二组件迁移转发（一组件一行，随消费位落门面）：ui.rs 两处下拉
 // （编辑弹窗刷新间隔 / 设置弹窗界面字号）+ 四处单行文本框
 // （列表过滤框 / 编辑弹窗标题与 URL / 设置·apply 后置命令）
+// + 首启导入反馈信息条（库 info_bar，三态 severity 映射）
 pub use egui_fluent2::combo_box;
 pub use egui_fluent2::text_edit_with_hint;
+pub use egui_fluent2::{info_bar, InfoBarSeverity};
+// INFOBAR_CLOSE_BUTTON_LABEL 唯一消费位在 cfg(test) 断言（bin 编译单元
+// 零消费触发 unused_imports）——DARK/LIGHT 先例同款局部豁免
+#[allow(unused_imports)]
+pub use egui_fluent2::INFOBAR_CLOSE_BUTTON_LABEL;
 
 // ---------------------------------------------------------------------------
 // hosts 语法高亮 token（hosts 行高亮是本项目专属语义，不进库 Palette）：

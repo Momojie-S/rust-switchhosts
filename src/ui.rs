@@ -1656,15 +1656,17 @@ impl UiApp {
     // 编辑区（CentralPanel）
     // ------------------------------------------------------------------
 
-    /// 首启导入反馈 InfoBar（r5b-plan §4.2，Win11 InfoBar 单行形态）：左
-    /// severity 图标 + 文案（超宽截断 + hover 全文）+ 右 ✕ 关闭。本次会话
-    /// 常驻直到手动关闭（失败提示不得静默溜走），不跨会话
+    /// 首启导入反馈信息条（库 info_bar 直译形态，ui-style.md §8.2「信息条」；
+    /// severity 映射见 startup_severity）：本次会话常驻直到手动关闭（失败
+    /// 提示不得静默溜走），不跨会话
     fn draw_startup_notice(&mut self, ui: &mut egui::Ui) {
         let Some(notice) = self.app.read_state().startup_notice.clone() else {
             return;
         };
-        let p = theme::palette(ui.ctx().theme());
-        let (glyph, icon_color, msg) = match &notice {
+        let Some(severity) = startup_severity(&notice) else {
+            return; // Loaded 防御（main 已过滤）
+        };
+        let msg = match &notice {
             store::StartupLoad::Imported {
                 entries,
                 remote_pending,
@@ -1673,97 +1675,36 @@ impl UiApp {
                 if *remote_pending > 0 {
                     m.push_str(&format!("，{remote_pending} 个 remote 条目正在拉取"));
                 }
-                (theme::icon::INFO, p.accent, m)
+                m
             }
-            store::StartupLoad::NoLegacyEntries => (
-                theme::icon::INFO,
-                p.accent,
-                "未发现旧版 SwitchHosts 条目，已从空白配置开始".to_string(),
-            ),
-            store::StartupLoad::ImportFailed { reason } => (
-                theme::icon::WARNING,
-                p.warning,
+            store::StartupLoad::NoLegacyEntries => {
+                "未发现旧版 SwitchHosts 条目，已从空白配置开始".to_string()
+            }
+            store::StartupLoad::ImportFailed { reason } => {
                 // 文案诚实（评审 F）：不承诺自动重试——重试仅在 config.json 仍未
                 // 生成时成立，会话内产生任何写操作即生成 config，下次启动走 Loaded
                 format!(
                     "导入旧版 SwitchHosts 数据失败：{reason}。本次以空配置启动，\
                      旧版数据未被改动；不做任何修改直接重启将重试导入"
-                ),
-            ),
-            // main 已过滤（Loaded 不写入），防御兜底
+                )
+            }
+            // severity 守卫已滤（main 已过滤），match 穷尽性防御兜底
             store::StartupLoad::Loaded => return,
         };
-        const INFOBAR_H: f32 = 34.0;
-        const PAD_X: f32 = 10.0;
-        const ICON_SIZE: f32 = 16.0;
-        const GAP: f32 = 8.0;
-        const CLOSE_SIZE: f32 = 26.0;
-        const TEXT_SIZE: f32 = 13.0;
-        let avail = ui.available_width();
-        let (rect, resp) =
-            ui.allocate_exact_size(egui::vec2(avail, INFOBAR_H), egui::Sense::hover());
-        // 底条：faint_bg 浮起 + 1px 边框 + 左缘 3px severity 色条
-        ui.painter_at(rect)
-            .rect_filled(rect, egui::CornerRadius::same(4), p.faint_bg);
-        ui.painter_at(rect).rect_stroke(
-            rect,
-            egui::CornerRadius::same(4),
-            egui::Stroke::new(1.0, p.border_default),
-            egui::StrokeKind::Inside,
-        );
-        ui.painter_at(rect).rect_filled(
-            egui::Rect::from_min_size(rect.left_top(), egui::Vec2::new(3.0, INFOBAR_H))
-                .intersect(rect),
-            egui::CornerRadius::same(4),
-            icon_color,
-        );
-        // severity 图标
-        let icon_x = rect.left() + PAD_X + ICON_SIZE / 2.0;
-        ui.painter().text(
-            egui::pos2(icon_x, rect.center().y),
-            egui::Align2::CENTER_CENTER,
-            glyph.to_string(),
-            egui::FontId::proportional(ICON_SIZE),
-            icon_color,
-        );
-        // 文案（clip 到文案区，超出裁掉、无省略号——全文 hover 兜底，同 §8.4
-        // 「hover 完整标题」权衡先例）
-        let text_x = rect.left() + PAD_X + ICON_SIZE + GAP;
-        let close_x = rect.right() - PAD_X - CLOSE_SIZE;
-        let clip = egui::Rect::from_min_max(
-            egui::pos2(text_x, rect.top()),
-            egui::pos2((close_x - GAP).max(text_x), rect.bottom()),
-        );
-        let galley = ui.painter().layout_no_wrap(
-            msg.clone(),
-            egui::FontId::proportional(TEXT_SIZE),
-            p.text_primary,
-        );
-        ui.painter_at(clip).galley(
-            egui::pos2(text_x, rect.center().y - galley.size().y / 2.0),
-            galley,
-            p.text_primary,
-        );
-        // ✕ 关闭（绝对坐标命中，titlebar 同款手法）
-        let close_rect = egui::Rect::from_min_size(
-            egui::pos2(close_x, rect.center().y - CLOSE_SIZE / 2.0),
-            egui::Vec2::splat(CLOSE_SIZE),
-        );
-        if caption_button_at(
+        // open 持态（D1 A1 每帧派生）：startup_notice Option 即开合真值，局部
+        // bool 只是库 API 的临时桥——点关库置 false，当帧写回 None 下帧不渲染
+        let mut open = true;
+        theme::info_bar(
             ui,
-            close_rect,
-            theme::icon::CLOSE,
-            10.0,
-            p.hover_bg,
-            false,
-            "关闭首启提示",
-        )
-        .on_hover_text("关闭")
-        .clicked()
-        {
+            &mut open,
+            severity,
+            None::<&str>,
+            msg,
+            None::<fn(&mut egui::Ui)>,
+        );
+        if !open {
             self.app.write_state().startup_notice = None;
         }
-        resp.on_hover_text(&msg);
     }
 
     fn draw_editor(&mut self, ui: &mut egui::Ui) {
@@ -3822,6 +3763,19 @@ fn caption_button_at(
     resp
 }
 
+/// 首启信息条 severity 映射（库 InfoBar 四档色面，D2 三档语义）：Imported→
+/// Success（导入成功用对勾）/ NoLegacyEntries→Informational（中性信息）/
+/// ImportFailed→Warning（非阻断失败不变档）；Loaded 防御兜底 None（main
+/// 已过滤不写入，渲染前双保险）。纯函数可单测（t_startup_severity_mapping）
+fn startup_severity(notice: &store::StartupLoad) -> Option<theme::InfoBarSeverity> {
+    match notice {
+        store::StartupLoad::Imported { .. } => Some(theme::InfoBarSeverity::Success),
+        store::StartupLoad::NoLegacyEntries => Some(theme::InfoBarSeverity::Informational),
+        store::StartupLoad::ImportFailed { .. } => Some(theme::InfoBarSeverity::Warning),
+        store::StartupLoad::Loaded => None, // 防御兜底（main 已过滤）
+    }
+}
+
 /// 行内小图标按钮（✏ 🗑 等）：自绘 Fluent subtle 状态（§8.2 交互反馈）——
 /// hover 淡入 0.08s 底色、pressed 深一档 + 下移 1px；egui Button frame(false)
 /// 无任何状态底，是「悬浮没反应」的根因（2026-11-15 用户反馈）
@@ -4170,6 +4124,38 @@ mod snapshot_tests {
         crate::hosts::render_block(&entries)
     }
 
+    #[test]
+    fn t_startup_severity_mapping() {
+        // D2 severity 映射（change 20-api §3.1）：三态各归档 + Loaded 防御
+        // 兜底 None（main 已过滤不写入，渲染前双保险，r1-M1 口径）
+        use crate::store::StartupLoad;
+        assert_eq!(
+            startup_severity(&StartupLoad::Imported {
+                entries: 3,
+                remote_pending: 1,
+            }),
+            Some(theme::InfoBarSeverity::Success),
+            "Imported → Success（导入成功语义）"
+        );
+        assert_eq!(
+            startup_severity(&StartupLoad::NoLegacyEntries),
+            Some(theme::InfoBarSeverity::Informational),
+            "NoLegacyEntries → Informational（中性信息）"
+        );
+        assert_eq!(
+            startup_severity(&StartupLoad::ImportFailed {
+                reason: "旧版条目树非法: tree.json".to_string(),
+            }),
+            Some(theme::InfoBarSeverity::Warning),
+            "ImportFailed → Warning（非阻断失败不变档）"
+        );
+        assert_eq!(
+            startup_severity(&StartupLoad::Loaded),
+            None,
+            "Loaded → None（防御兜底，不渲染）"
+        );
+    }
+
     #[tokio::test]
     async fn t_snapshot_app_startup_imported_dark() {
         let _g = testutil::io_lock();
@@ -4191,12 +4177,14 @@ mod snapshot_tests {
         );
         h.step();
         h.snapshot("app-startup-imported-dark");
-        // 交互断言：✕ 关闭 → startup_notice 清空（第 1 层）
-        h.get_by_label("关闭首启提示").click();
+        // 交互断言：库关闭钮（Role=Button + INFOBAR_CLOSE_BUTTON_LABEL，role
+        // 辨析沿 combo 家规设防）→ click 后 run（时序家规）→ 清空（第 1 层）
+        h.get_by_role_and_label(egui::Role::Button, theme::INFOBAR_CLOSE_BUTTON_LABEL)
+            .click();
         h.run();
         assert!(
             h.state_mut().app.read_state().startup_notice.is_none(),
-            "InfoBar ✕ 应清空 startup_notice"
+            "InfoBar 关闭钮应清空 startup_notice"
         );
     }
 

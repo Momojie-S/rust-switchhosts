@@ -63,6 +63,11 @@
 | `warning` | `#fce100` | 未保存修改、invalid_lines>0；同时落 `visuals.warn_fg_color`（WinUI SystemFill Caution dark） |
 | `danger` | `#ff99a4` | 错误、删除按钮；同时落 `visuals.error_fg_color`（WinUI SystemFill Critical dark） |
 | `danger.press` | `#c42b1c` | 标题栏 ✕ hover（Win11 close 红，v0.5 §8.3；深浅同值） |
+| `info.bg` | `#242629` | InfoBar Informational 档底 |
+| `success.bg` | `#393d1b` | InfoBar Success 档底 |
+| `warning.bg` | `#433519` | InfoBar Warning 档底 |
+| `error.bg` | `#442726` | InfoBar Error 档底（暂无项目消费位，随库收录保完整） |
+| `text.inverse` | `#000000` | InfoBar 盘上反色字形（库内部消费） |
 | `faint.bg` | `#1a1c1f` | `visuals.faint_bg_color`（Grid striped） |
 | `code.bg` | `#1a1c1f` | `visuals.code_bg_color` |
 
@@ -89,6 +94,11 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
 | `accent / accent.fg` | `#005FB8` / `#ffffff` |
 | `success/warning/danger` | `#0f7b0f` / `#9d5d00` / `#c42b1c`（WinUI SystemFill Success/Caution/Critical light） |
 | `danger.press` | `#c42b1c` | 标题栏 ✕ hover（Win11 close 红，v0.5 §8.3；深浅同值） |
+| `info.bg` | `#fafafa`（InfoBar Informational 档底） |
+| `success.bg` | `#dff6dd`（InfoBar Success 档底） |
+| `warning.bg` | `#fff4ce`（InfoBar Warning 档底） |
+| `error.bg` | `#fde7e9`（InfoBar Error 档底；暂无项目消费位，随库收录保完整） |
+| `text.inverse` | `#ffffff`（InfoBar 盘上反色字形，库内部消费） |
 | `faint.bg / code.bg` | `#f0f1f3` / `#f0f1f3` |
 
 ### 2.3 几何与字阶
@@ -279,7 +289,7 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   `pub use` 转发），仅保留有消费位的条目（E713 齿轮 / E710 新增 / E74D 删除 / E72C 刷新 /
   E721 搜索 / E896 下载 / E8B5 导入 / E774 globe / E7C3 页 / E7F4 显示器 / E70F 编辑铅笔 /
   E711 关闭 / E706 亮度☀ / **E708 月亮🌙** / **E921/E922/E923/E8BB 标题栏四钮** /
-  **E946 信息 ⓘ / E7BA 警告 ⚠ / E73E 对勾**（InfoBar 两档与验证解析面板）——码位依据
+  **E946 信息 ⓘ / E7BA 警告 ⚠ / E73E 对勾**（InfoBar 三档与验证解析面板；E73E = Success 盘字形）——码位依据
   [Microsoft Learn MDL2 字形表](https://learn.microsoft.com/en-us/windows/apps/design/iconography/segoe-ui-symbol-font)
   + 本机 cmap 实测；2026-11-15 复核纠错：E971 是 ChevronUpMed 上箭头，月亮 = E708 QuietHours）
 - **accent**：深色 `#0078D4` / **浅色 `#005FB8`**（Win11 系统强调蓝，用户选蓝）；hover/淡底派生。
@@ -312,6 +322,16 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   `docs/dev/components/text-edit.md`；宽度经 `text_edit_width` spacing 逐调用点覆盖
   （过滤框满宽 / 标题与 URL 300 / 后置命令默认 280）；键语义保持：Esc 清过滤、
   标题 Enter=保存（UE 审计 #6）
+- **信息条（库 info_bar，2026-11-18 随阶段二组件迁移换装）**：首启导入
+  反馈横幅（编辑区顶部）换装，三档 severity 映射——Imported→Success
+  （CHECKMARK 盘）、NoLegacyEntries→Informational（INFO 盘）、
+  ImportFailed→Warning（WARNING 盘）。控件形态随库（最小高 48、
+  severity 底色整片 + 1px 边框圆角 4、实心盘反色字形图标、14px 文案
+  （横排单行，宽度不足整组换向纵向、段内自动换行）、
+  官方 38×38 关闭钮「关闭」），规格
+  真源 = egui-fluent2 `docs/dev/components/info-bar.md`；开合由
+  startup_notice Option 持态（点关置 None，会话内常驻不跨会话）；
+  动作钮槽不消费。
 - **分段选择器（连体容器，2026-11-16 R3 视觉审计修订）**：新建条目的类型选择、
   设置弹窗的主题三选（local|remote / 深色|浅色|跟随系统）用 `seg_control`——
   共享 1px 描边 + hover_bg 底座的单容器，段间 2px、active=accent 丸（内缩 2px），
