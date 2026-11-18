@@ -59,7 +59,10 @@
 | `text.muted` | `#5f6368` | **仅 palette 手绘位用**（禁用/占位性手绘文字）；egui 禁用态走 `disabled_alpha`（保持默认 0.5） |
 | `accent` | `#0078D4` | `selection.stroke`/`hyperlink_color`/手绘指示/主按钮填充 |
 | `accent.fg` | `#ffffff` | accent 底上的反白文字（主按钮 helper 用，egui 无 primary 槽位） |
-| `success` | `#6ccb5f` | apply 成功、MCP running、条目 on（WinUI SystemFill Success dark） |
+| `toggle.off.bg` | `#1a1c1f` | 拨动开关 off 轨道底（库 palette，Fluent 直译） |
+| `toggle.off.hover.bg` | `#27292c` | 拨动开关 off hover 档（库 toggle_switch 消费） |
+| `toggle.off.pressed.bg` | `#2d2f32` | 拨动开关 off pressed 档（库 toggle_switch 消费） |
+| `success` | `#6ccb5f` | apply 成功、MCP running（WinUI SystemFill Success dark） |
 | `warning` | `#fce100` | 未保存修改、invalid_lines>0；同时落 `visuals.warn_fg_color`（WinUI SystemFill Caution dark） |
 | `danger` | `#ff99a4` | 错误、删除按钮；同时落 `visuals.error_fg_color`（WinUI SystemFill Critical dark） |
 | `danger.press` | `#c42b1c` | 标题栏 ✕ hover（Win11 close 红，v0.5 §8.3；深浅同值） |
@@ -92,6 +95,9 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
 | `border.focus` | `#c9cdd3` |
 | `text.primary/secondary/muted` | `#24292f` / `#57606a` / `#6e7781` |
 | `accent / accent.fg` | `#005FB8` / `#ffffff` |
+| `toggle.off.bg` | `#f9f9f9`（拨动开关 off 轨道底，库 palette） |
+| `toggle.off.hover.bg` | `#f0f0f0`（拨动开关 off hover 档） |
+| `toggle.off.pressed.bg` | `#e7e7e7`（拨动开关 off pressed 档） |
 | `success/warning/danger` | `#0f7b0f` / `#9d5d00` / `#c42b1c`（WinUI SystemFill Success/Caution/Critical light） |
 | `danger.press` | `#c42b1c` | 标题栏 ✕ hover（Win11 close 红，v0.5 §8.3；深浅同值） |
 | `info.bg` | `#fafafa`（InfoBar Informational 档底） |
@@ -304,8 +310,17 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
 
 ### 8.2 控件规格
 
-- **ToggleSwitch**：40×20 胶囊、圆钮 12px、on=accent、off=灰、0.12s 滑动动画
-  （替换 v0.4 的 38×22 绿）
+- **拨动开关（库 toggle_switch，2026-11-19 随阶段二组件迁移换装）**：
+  40×20 胶囊轨道 + knob 双态（rest 12×12 / hover 14 / pressed 17×14
+  锚定拉伸：Off 向右伸 On 向左伸——官方直译）、off=`toggle.off.bg`
+  （hover/pressed 档 token）+ 描边 border.strong、on=accent（hover/
+  pressed mix 档）、命中区 40×30（官方 margin 0,5 直译）、83ms 位移
+  动画（尺寸档三档直切/颜色档直切——库坑注有意偏离留档）、Tab +
+  Enter/Space 合成点击 + 库焦点环（轨道外沿环角 10）、a11y `Switch`
+  role + selected(bool)；规格真源 = egui-fluent2
+  `docs/dev/components/toggle-switch.md`；消费位 = 条目行拨动开关 +
+  设置弹窗四行（纯件形态，label 组合交调用方——条目行 label 带条目
+  标题「拨动开关：{条目标题}」消歧义，设置四行用各自行文本）
 - **列表选中（Win11 ListView 规范）**：淡 accent 底（accent 35% alpha 叠加）+
   **左缘 3px accent 竖条**；hover = faint_bg；弃 §7 的整行实心胶囊
 - **预设下拉（库 combo_box，2026-11-18 随阶段二组件迁移换装）**：刷新间隔与界面字号
@@ -375,8 +390,7 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   `frame(false)` 按钮零反馈——图标钮 `icon_button` 自绘（hover 底 0.08s 淡入 +
   pressed 下移 1px，Fluent Bare-Minimum Fade 83ms 取整）；全局 `w.active` 档 =
   pressed_bg（不再混用 selected_bg）、`w.open` = hovered（弹层/浮窗展开态高亮；
-  消费位：导出浮窗聚焦标题栏高亮）；ToggleSwitch off 态 hover = rest（border_focus）加深 14% 黑
-  ——两主题同向加深；不能用 hover_bg（深色下它比 rest 更暗，hover 反而消失）
+  消费位：导出浮窗聚焦标题栏高亮）
 - **seg_button 高度 28**（=控件行 interact_size），25 会与同段下拉/输入框错位
 - **键盘可达（egui 0.37 Sense::click 含 FOCUSABLE，自绘控件焦点会隐形）**：
   自绘控件 `has_focus()` 画 1.5px accent 圆角描边（`paint_focus_ring`）；resize
