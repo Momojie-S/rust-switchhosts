@@ -32,12 +32,17 @@ use tray_icon::{MouseButton, TrayIconEvent};
 /// 自动生效防抖间隔（ui-style.md §8.5：输入停顿 ~800ms 落盘）
 const AUTO_APPLY_DEBOUNCE: Duration = Duration::from_millis(800);
 
-/// local 编辑草稿：text 是用户输入，base 是草稿生成时的正文快照——
-/// base ≠ 当前正文且 text == base 说明外部改了正文（如 MCP），草稿未被动过则跟随
+/// local 编辑草稿三分语义：text 是用户输入，base 是草稿生成/最近输入时的正文
+/// 快照，edited 是用户编辑标记——
+/// 未编辑（false）：外部改文（base ≠ entry.content）→ 草稿跟随（如 MCP 改文）；
+/// 编辑中/已编辑未落盘（true）：不跟随，输入为准（外部跟随失效）；
+/// 编辑已收敛（text == base == entry.content）：复位 false，恢复跟随
 #[derive(Clone)]
 struct LocalDraft {
     text: String,
     base: String,
+    /// 用户动过草稿（changed 帧）→ 外部跟随失效；落盘收敛后帧头复位
+    edited: bool,
 }
 
 /// local 自动生效状态徽章（标题行 …/✓/✗，§8.5）。跨线程共享：async 写入，
@@ -1787,17 +1792,28 @@ impl UiApp {
     /// 承接）；标题行状态徽章 …/✓/✗
     fn draw_local_editor(&mut self, ui: &mut egui::Ui, entry: &Entry) {
         let p = theme::palette(ui.ctx().theme());
-        // 草稿惰性初始化 + 外部变更跟随（评审：MCP 改文后 UI 草稿不得误报 dirty）
+        // 草稿惰性初始化 + 外部变更跟随（评审：MCP 改文后 UI 草稿不得误报 dirty）。
+        // edited 三分语义（editor-draft-follow-bug）：text==base 曾与「未编辑」判据
+        // 共用一字段，被 changed 帧的 base:=text 自我破坏——输入次帧即回置丢字
+        // （假「✓ 已生效」），改为显式 edited 标记裁决跟随
         {
             let draft = self.drafts.entry(entry.id.clone()).or_insert(LocalDraft {
                 text: entry.content.clone(),
                 base: entry.content.clone(),
+                edited: false,
             });
-            if draft.text == draft.base && draft.base != entry.content {
-                // 用户没改过，外部已更新 → 跟随
+            if draft.edited && draft.text == draft.base && draft.base == entry.content {
+                // 编辑已收敛（落盘成功/删回原文）：复位编辑标记，重新武装跟随。
+                // 挂 draw 帧头 = 只对当前显示条目惰性生效（flush 失败时 state 层
+                // content 已先写不回滚，同样收敛复位——语义见 change 档案 D6）
+                draft.edited = false;
+            }
+            if !draft.edited && draft.base != entry.content {
+                // 用户没改过（未编辑或已收敛），外部已更新 → 跟随
                 *draft = LocalDraft {
                     text: entry.content.clone(),
                     base: entry.content.clone(),
+                    edited: false,
                 };
             }
         }
@@ -1891,9 +1907,11 @@ impl UiApp {
         );
 
         if changed_this_frame {
-            // 用户已输入：外部变更跟随失效（base 语义）——以当前输入为准
+            // 用户已输入：置编辑标记 + base 同步输入（外部跟随失效）——以当前输入
+            // 为准；undo（Ctrl+Z）同走 changed 帧，语义一致
             if let Some(draft) = self.drafts.get_mut(&entry.id) {
                 draft.base = draft.text.clone();
+                draft.edited = true;
             }
             self.pending_flush.insert(entry.id.clone(), Instant::now());
             self.edit_status
@@ -5947,12 +5965,13 @@ mod snapshot_tests {
     // （原行号列 = Frame 内 Label，首行文本「  1」——退行即证）。
     //
     // 帧时序家规（本组断言特有，实现批实证沉淀）：编辑事件帧内 changed→base→
-    // pending_flush 同步完成，断言紧跟该帧（step 单帧）；输入后的下一帧会命中
-    // 草稿外部变更跟随块（ui.rs draw_local_editor 头部，text==base 且
-    // base!=entry.content → 重置草稿）——这是本 change 面外的先存行为
-    // （新旧编辑器逐帧实证一致，详 impl-report），多帧 settle（run()）会把它
-    // 卷进断言面，故本组输入后一律 step 单帧断言，不用 run() settle。
-    // A2/A4 焦点类断言不受该块影响，照常 run()。
+    // pending_flush 同步完成，断言紧跟该帧（step 单帧）。输入后的下一帧会命中
+    // 草稿外部变更跟随块（ui.rs draw_local_editor 头部）——editor-draft-follow-bug
+    // 批修复前该块按 text==base 判定会回置编辑态草稿（多帧 settle 卷进断言面，
+    // 故旧例一律 step 单帧）；修复后跟随只对未编辑草稿生效（edited 三分语义），
+    // 本组输入帧使 edited=true，run() settle 不再回置——step 单帧纪律保留
+    //（事件帧断言口径），follow-bug 批的 A1-A6 则有意 run() 多帧命中跟随/收敛帧。
+    // A2/A4 焦点类断言照常 run()。
 
     /// A1 编辑链路 + A3 负证：label 寻址 + accesskit Focus action 聚焦（A1 设计
     /// 双通道之二；封顶态框内实际 TextEdit 只占顶部内容自然高——kittest click 打
@@ -6071,8 +6090,8 @@ mod snapshot_tests {
         guard_no_apply(&mut h);
         h.step();
         // A 条目输入「X」（Focus action 聚焦，几何陷阱见组头；输入后 run settle
-        // ——撤销栈留有 A 正文残迹（缺陷态下即串文载荷），草稿被先存跟随块
-        // 回置原文，两态均实证见 impl-report）
+        // ——撤销栈留有 A 正文残迹（缺陷态下即串文载荷）；editor-draft-follow-bug
+        // 批修复后编辑态草稿不再被跟随块回置，输入幸存）
         h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
             .focus();
         h.run();
@@ -6085,8 +6104,8 @@ mod snapshot_tests {
         let st = h.state();
         assert_eq!(
             st.drafts.get("a1").map(|d| d.text.as_str()),
-            Some("127.0.0.1 dev.local"),
-            "A4(a) 前置：A 编辑链已跑过（草稿回置原文=跟随块先存行为）"
+            Some("127.0.0.1 dev.localX"),
+            "A4(a) 前置：A 输入幸存（编辑态不回置，editor-draft-follow-bug 新语义）"
         );
         assert!(
             st.pending_flush.contains_key("a1"),
@@ -6127,8 +6146,8 @@ mod snapshot_tests {
         );
         assert_eq!(
             st.drafts.get("a1").map(|d| d.text.as_str()),
-            Some("127.0.0.1 dev.local"),
-            "A4(a)：A 条目草稿不受切换影响"
+            Some("127.0.0.1 dev.localX"),
+            "A4(a)：A 条目草稿不受切换影响（含幸存输入 X）"
         );
     }
 
@@ -6137,8 +6156,9 @@ mod snapshot_tests {
     /// 解耦，否则面板增删行移位编辑器 auto-id（TextEditState 按 id 持久化：
     /// 焦点/撤销历史/滚动全丢）。撤销历史保持与焦点保持同机制同根因（egui 状态
     /// 按 id 寻址——id 不移位即同一 TextEditState），焦点面已钉 id 稳定；
-    /// 撤销栈内容不可独立观测（undo 点成熟需状态稳定 1s/连续 30s，先存跟随块
-    /// 每帧回置正文使成熟不可达——impl-report 疑点节），A4(a) 的 Ctrl+Z 空操作
+    /// 撤销栈内容不可独立观测（undo 点成熟需状态稳定 1s/连续 30s；先存跟随块
+    /// 每帧回置正文曾使成熟不可达——该障碍随 editor-draft-follow-bug 修复消除，
+    /// 编辑态正文已稳定，成熟面是否补测属后续 change），A4(a) 的 Ctrl+Z 空操作
     /// 已承担 undoer 隔离的判别面
     #[tokio::test]
     async fn t_multiline_editor_id_stable_across_verify_panel() {
@@ -6195,8 +6215,8 @@ mod snapshot_tests {
         h.step();
         assert_eq!(
             h.state().drafts.get("a1").map(|d| d.text.as_str()),
-            Some("127.0.0.1 dev.localY"),
-            "A4(b)：面板在场输入仍应进草稿（编辑器状态连续）"
+            Some("127.0.0.1 dev.localXY"),
+            "A4(b)：面板在场输入仍应进草稿（编辑器状态连续；X 幸存 + Y 追加，editor-draft-follow-bug 新语义）"
         );
         // 行数再变化（2 行 → 3 行）：焦点仍保持
         *h.state_mut().verify_result.lock().expect("verify_result") = Some(VerifyState {
@@ -6233,6 +6253,366 @@ mod snapshot_tests {
             h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
                 .is_focused(),
             "A4(b)：面板消失后编辑器焦点应保持"
+        );
+    }
+
+    // ---- local 草稿外部跟随 edited 三分语义（change 2026-11-19-editor-draft-follow-bug）
+    // ----
+    // 修 bug 类（AGENTS.md §6.3）复现测试先行：A1 幸存断言子集先跑红（红因 =
+    // 帧头跟随块把草稿回置为 entry.content，输入丢失），T2 修复转绿。
+    // 推进手法（50-plan 执行注意钉死，不得改用其他手法）：pending_flush 存墙钟
+    // Instant、消费 tick 用 Instant::elapsed——kittest 仿真时间推不动，唯一可行
+    // = 真 sleep ≥900ms + run 轮询（yield_now 让出推进 spawn 任务）；全仓无
+    // flush 链测试先例，本组为首个（sleep 成本 ~1s/测，A2/A5/A6 三处 ~3s）。
+
+    /// A1+A2：输入幸存（编辑态不回置）→ 防抖到期真 flush → entry.content ==
+    /// 输入值 + 徽章 Applied（非假 ✓）。fixture 用空正文条目（r2-M-r2-3 口径）：
+    /// End 锚光标后逐键输入的累计终态「127.0.0.1 test」即草稿全文，断言值免拼接。
+    /// 修复前 A1 红：输入帧 changed 同步 base:=text，下一帧帧头跟随块判定
+    /// text==base && base!=entry.content → 草稿整体回置，输入丢失。
+    #[tokio::test]
+    async fn t_local_draft_typing_survives_and_auto_applies() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        // 聚焦编辑器（Focus action 通道，几何陷阱见 multiline 组头）+ End 锚光标
+        //（行尾确定性先例，r1-M）
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .focus();
+        h.run();
+        h.run();
+        assert!(
+            h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+                .is_focused(),
+            "A1 前置：编辑器应持焦点"
+        );
+        h.key_press(egui::Key::End);
+        h.run();
+        // 逐键输入（kittest type_text = Text 事件通道）：空正文下累计终态即全文
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .type_text("127.0.0.1 test");
+        // run 多帧（≥2）：输入帧 changed 同步 base，下一帧帧头命中跟随块——
+        // 修复前此帧回置丢输入（A1 红因），修复后 edited 短路、输入幸存
+        h.run();
+        h.run();
+        let st = h.state();
+        let draft = st.drafts.get("a1").expect("A1 前置：草稿应在场");
+        assert_eq!(
+            draft.text, "127.0.0.1 test",
+            "A1：输入应在多帧后幸存（修复前红：帧头跟随块回置 entry.content，输入丢失）"
+        );
+        assert_eq!(
+            draft.base, "127.0.0.1 test",
+            "A1：base 应随输入同步（回置会把 base 一并抹回 entry.content）"
+        );
+        assert!(
+            draft.edited,
+            "A1：changed 帧应置编辑标记（外部跟随失效，输入为准）"
+        );
+        assert!(
+            st.pending_flush.contains_key("a1"),
+            "A1：changed 应置位 pending_flush（防抖链起点）"
+        );
+
+        // A2：防抖推进 = 真 sleep ≥900ms + run 轮询（墙钟 Instant 链路，kittest
+        // 仿真时间推不动——50-plan 执行注意钉死；yield_now 让出推进 flush spawn）
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let mut applied = false;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            h.run();
+            if matches!(
+                h.state().edit_status.lock().expect("edit_status").get("a1"),
+                Some(EditStatus::Applied)
+            ) {
+                applied = true;
+                break;
+            }
+        }
+        assert!(
+            applied,
+            "A2：防抖到期应真 flush 且 apply 成功（徽章 Applied，非修复前的假 ✓）"
+        );
+        assert_eq!(
+            h.state()
+                .app
+                .read_state()
+                .entries
+                .iter()
+                .find(|e| e.id == "a1")
+                .map(|e| e.content.as_str()),
+            Some("127.0.0.1 test"),
+            "A2：flush 应把输入落盘（entry.content == 输入值）"
+        );
+    }
+
+    /// A3：未编辑跟随保持（原评审诉求回归钉）——不编辑，state 层直写
+    /// entry.content（模拟 MCP，write_state 通道）→ 下帧帧头跟随块生效，草稿
+    /// 显示新文且 edited 保持 false（不误报 dirty）
+    #[tokio::test]
+    async fn t_local_draft_follows_external_change_when_unedited() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        assert_eq!(
+            h.state().drafts.get("a1").map(|d| d.text.as_str()),
+            Some("127.0.0.1 dev.local"),
+            "A3 前置：草稿应惰性初始化为条目正文"
+        );
+        assert!(
+            !h.state().drafts.get("a1").expect("草稿应在场").edited,
+            "A3 前置：未编辑 edited=false"
+        );
+        // 模拟 MCP 改文：state 层直写（write_state 注入先例），下帧
+        // current_entry 从 state 读即见新值
+        {
+            let mut st = h.state_mut().app.write_state();
+            st.entries
+                .iter_mut()
+                .find(|e| e.id == "a1")
+                .expect("条目在场")
+                .content = "10.0.0.1 mcp.local".to_string();
+        }
+        h.step();
+        let draft = h.state().drafts.get("a1").expect("A3：草稿应在场");
+        assert_eq!(
+            draft.text, "10.0.0.1 mcp.local",
+            "A3：未编辑草稿应跟随外部改文"
+        );
+        assert_eq!(draft.base, "10.0.0.1 mcp.local", "A3：跟随回置应同步 base");
+        assert!(!draft.edited, "A3：跟随不置编辑标记（不得误报 dirty）");
+    }
+
+    /// A4：编辑中不跟随——输入置 edited=true 后外部改文，草稿保持用户输入
+    /// （外部跟随失效，输入为准）
+    #[tokio::test]
+    async fn t_local_draft_no_follow_while_editing() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .focus();
+        h.run();
+        h.run();
+        h.key_press(egui::Key::End);
+        h.run();
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .type_text("X");
+        h.run();
+        h.run();
+        {
+            let draft = h.state().drafts.get("a1").expect("A4 前置：草稿应在场");
+            assert_eq!(
+                draft.text, "127.0.0.1 dev.localX",
+                "A4 前置：输入应幸存（编辑态不回置）"
+            );
+            assert!(draft.edited, "A4 前置：输入应置编辑标记");
+        }
+        // 外部改文落在编辑态：不跟随
+        {
+            let mut st = h.state_mut().app.write_state();
+            st.entries
+                .iter_mut()
+                .find(|e| e.id == "a1")
+                .expect("条目在场")
+                .content = "10.0.0.1 mcp.local".to_string();
+        }
+        h.step();
+        let draft = h.state().drafts.get("a1").expect("A4：草稿应在场");
+        assert_eq!(
+            draft.text, "127.0.0.1 dev.localX",
+            "A4：编辑中外部改文不应跟随（输入为准）"
+        );
+        assert!(draft.edited, "A4：编辑标记应保持（未收敛不复位）");
+    }
+
+    /// A5：落盘收敛复位 → 后续 MCP 改文恢复跟随。全链推进同 A2 手法：输入 →
+    /// 真 sleep 防抖 flush（apply 成功 content 收敛）→ 帧头三值相等复位 edited
+    /// → 再直写 content → 未编辑跟随恢复
+    #[tokio::test]
+    async fn t_local_draft_rearm_follow_after_converge() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .focus();
+        h.run();
+        h.run();
+        h.key_press(egui::Key::End);
+        h.run();
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .type_text("X");
+        h.run();
+        h.run();
+        assert_eq!(
+            h.state()
+                .drafts
+                .get("a1")
+                .expect("A5 前置：草稿应在场")
+                .text,
+            "127.0.0.1 dev.localX",
+            "A5 前置：输入幸存"
+        );
+        // 防抖 flush（推进同 A2：真 sleep + run 轮询）
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let mut applied = false;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            h.run();
+            if matches!(
+                h.state().edit_status.lock().expect("edit_status").get("a1"),
+                Some(EditStatus::Applied)
+            ) {
+                applied = true;
+                break;
+            }
+        }
+        assert!(applied, "A5 前置：防抖 flush 应成功（Applied）");
+        assert_eq!(
+            h.state()
+                .app
+                .read_state()
+                .entries
+                .iter()
+                .find(|e| e.id == "a1")
+                .map(|e| e.content.as_str()),
+            Some("127.0.0.1 dev.localX"),
+            "A5 前置：content 已随 flush 收敛"
+        );
+        // 收敛复位：flush 完成后下一帧头 text==base==content → edited=false
+        h.run();
+        {
+            let draft = h.state().drafts.get("a1").expect("A5：草稿应在场");
+            assert!(!draft.edited, "A5：收敛后编辑标记应复位（重新武装跟随）");
+            assert_eq!(draft.text, "127.0.0.1 dev.localX", "A5：复位不动草稿文");
+        }
+        // MCP 再改文 → 未编辑 → 跟随恢复
+        {
+            let mut st = h.state_mut().app.write_state();
+            st.entries
+                .iter_mut()
+                .find(|e| e.id == "a1")
+                .expect("条目在场")
+                .content = "10.0.0.1 mcp.local".to_string();
+        }
+        h.step();
+        let draft = h.state().drafts.get("a1").expect("A5：草稿应在场");
+        assert_eq!(
+            draft.text, "10.0.0.1 mcp.local",
+            "A5：收敛复位后外部改文应恢复跟随"
+        );
+        assert!(!draft.edited, "A5：跟随不置编辑标记");
+    }
+
+    /// A6：输入后删回原文（End + Backspace 逐字删——键事件通道）→ 防抖 flush
+    /// 走 draft_dirty=false 早退分支置 Applied（UE 审计 #2 保持）+ 收敛复位
+    /// edited（推进同 A2 手法）
+    #[tokio::test]
+    async fn t_local_draft_delete_back_to_original_early_applied() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .focus();
+        h.run();
+        h.run();
+        h.key_press(egui::Key::End);
+        h.run();
+        // 输入「X」再 Backspace 删回原文：两帧均为 changed 帧（step 单帧断言家规
+        // ——事件帧内 changed→base→pending_flush 同步完成）
+        h.get_by_role_and_label(egui::Role::MultilineTextInput, "条目正文")
+            .type_text("X");
+        h.step();
+        assert_eq!(
+            h.state().drafts.get("a1").expect("A6 前置：草稿应在场").text,
+            "127.0.0.1 dev.localX",
+            "A6 前置：输入已进草稿"
+        );
+        h.key_press(egui::Key::Backspace);
+        h.step();
+        assert_eq!(
+            h.state().drafts.get("a1").expect("A6：草稿应在场").text,
+            "127.0.0.1 dev.local",
+            "A6：Backspace 应删回原文"
+        );
+        let st = h.state();
+        assert!(
+            st.pending_flush.contains_key("a1"),
+            "A6：删除帧 changed 应置位 pending_flush"
+        );
+        assert!(
+            matches!(
+                st.edit_status.lock().expect("edit_status").get("a1"),
+                Some(EditStatus::Pending)
+            ),
+            "A6：删除帧编辑状态应转 Pending"
+        );
+        // 防抖推进（真 sleep + run 轮询）：flush 走早退分支（draft_dirty=false）
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let mut applied = false;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            h.run();
+            if matches!(
+                h.state().edit_status.lock().expect("edit_status").get("a1"),
+                Some(EditStatus::Applied)
+            ) {
+                applied = true;
+                break;
+            }
+        }
+        assert!(
+            applied,
+            "A6：删回原文应早退 flush 且徽章置 Applied（UE 审计 #2：Pending 不卡死）"
+        );
+        assert!(
+            !h.state().pending_flush.contains_key("a1"),
+            "A6：flush 早退仍应移除 pending_flush"
+        );
+        // 收敛复位帧：text==base==content 三值相等 → edited=false
+        h.run();
+        assert!(
+            !h.state()
+                .drafts
+                .get("a1")
+                .expect("A6：草稿应在场")
+                .edited,
+            "A6：收敛复位后编辑标记应复位（恢复跟随武装）"
         );
     }
 }
