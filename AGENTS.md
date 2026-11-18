@@ -43,7 +43,7 @@ rust-switchhosts/
 │   ├── resolve.rs      # DNS 解析共享层（GUI「验证解析」与 MCP resolve_hostnames 共用）
 │   ├── tray.rs         # 托盘图标与菜单
 │   ├── theme.rs        # 视觉门面：egui-fluent2 主题层转发 + install_styles 装配包装
-│                       #   + 项目特有件（hosts 语法高亮、filled_button/toggle_switch/focus_ring）
+│                       #   + 项目特有件（hosts 语法高亮、filled_button/focus_ring）
 │   ├── ui.rs           # eframe 主窗口（自绘标题栏 + 左列 + 编辑区 + 状态栏 + 弹窗）
 │   ├── win.rs          # Windows 杂项（单实例 mutex、schtasks 自启、热键线程等）
 │   └── testutil.rs     # 测试专用环境（cfg(test)，重定向 config/hosts/快照路径）

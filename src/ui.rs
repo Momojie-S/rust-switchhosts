@@ -1489,6 +1489,19 @@ impl UiApp {
                 } else {
                     "已停用，点击启用"
                 });
+                // a11y 补名（D3，拨动开关换库 change）：库纯件无文本名——widget_info
+                // 显式覆盖。Role::Switch 必须显式传：egui 帧内同一 builder 二次填充
+                //（response.rs accesskit_node_builder 只插一次），CheckBox+selected=
+                // None 会 set_toggled(Mixed) 打回库值，Switch 不命中该分支、库先写
+                // 的 toggled 保留（label 槽位独立，40-acceptance A2）；label 带条目
+                // 标题消歧义（主视图多条目并存，裸名不足以定位）
+                sw.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Switch,
+                        ui.is_enabled(),
+                        format!("拨动开关：{}", entry.title),
+                    )
+                });
                 if sw.changed() {
                     switch_clicked = true;
                 }
@@ -3550,9 +3563,21 @@ impl UiApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if theme::toggle_switch(ui, &mut s.flush_dns_after_apply)
-                                            .changed()
-                                        {
+                                        // a11y 补名（D3 同条目行）：Switch 显式传防
+                                        // toggled 打回，label = 行文本（设置弹窗内
+                                        // 同 role 四枚并存，行文本天然互异可定位）
+                                        let sw = theme::toggle_switch(
+                                            ui,
+                                            &mut s.flush_dns_after_apply,
+                                        );
+                                        sw.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Switch,
+                                                ui.is_enabled(),
+                                                "写入后自动刷新 DNS",
+                                            )
+                                        });
+                                        if sw.changed() {
                                             changed = true;
                                         }
                                         // 文案随状态（R3 P2#10）：已开启时按钮语义是「停用」
@@ -3665,7 +3690,16 @@ impl UiApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if theme::toggle_switch(ui, &mut s.mcp_enabled).changed() {
+                                        let sw = theme::toggle_switch(ui, &mut s.mcp_enabled);
+                                        // a11y 补名（D3 同条目行）
+                                        sw.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Switch,
+                                                ui.is_enabled(),
+                                                "启动 MCP server（仅 127.0.0.1）",
+                                            )
+                                        });
+                                        if sw.changed() {
                                             changed = true;
                                         }
                                         if flat_text_button(
@@ -3733,7 +3767,16 @@ impl UiApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if theme::toggle_switch(ui, &mut s.autostart).changed() {
+                                        let sw = theme::toggle_switch(ui, &mut s.autostart);
+                                        // a11y 补名（D3 同条目行）
+                                        sw.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Switch,
+                                                ui.is_enabled(),
+                                                "开机自启（schtasks）",
+                                            )
+                                        });
+                                        if sw.changed() {
                                             changed = true;
                                         }
                                         if flat_text_button(
@@ -3756,8 +3799,17 @@ impl UiApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if theme::toggle_switch(ui, &mut s.hotkey_enabled).changed()
-                                        {
+                                        let sw =
+                                            theme::toggle_switch(ui, &mut s.hotkey_enabled);
+                                        // a11y 补名（D3 同条目行）
+                                        sw.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Switch,
+                                                ui.is_enabled(),
+                                                "全局热键唤起 Alt+Shift+S",
+                                            )
+                                        });
+                                        if sw.changed() {
                                             changed = true;
                                         }
                                         if flat_text_button(
@@ -4237,7 +4289,7 @@ mod snapshot_tests {
     use super::*;
     use crate::state::ConflictInfo;
     use crate::testutil;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     /// headless UiApp harness（kittest build_eframe：Frame 由 kittest 自造，不开
     /// 真窗口）。调用方持 io_lock + render_lock 至测试尾
@@ -5009,6 +5061,196 @@ mod snapshot_tests {
             saved.title, "新标题",
             "Enter 保存应把条目标题更新为注入异值"
         );
+    }
+
+    // ---- 拨动开关换库（change 2026-11-19-fluent2-toggle-switch）----------------
+    // A1/A2 条目行交互链 + a11y 双槽、A3 设置行保存链（40-acceptance §A）。
+    // 时序家规：kittest click 只入队不推帧——每次 click 后 run()；flip/保存走
+    // tokio spawn + 墙钟防抖——yield_now+run 轮询 / 真 sleep 过防抖（editor-draft
+    // 组 424a6f1 手法）。
+    // a11y 槽位机制（实现期核实 egui response.rs/context.rs）：帧内同 id 复用同一
+    // accesskit builder（Vacant entry 只插一次）——库件 widget_info 先写 toggled、
+    // 调用点 widget_info 后写 label；Role::Switch 不命中 CheckBox+selected=None 的
+    // set_toggled(Mixed) 打回分支（response.rs :1040-1043），双槽并存。
+
+    /// A1+A2（条目行开关）：双条目 fixture 两枚 Switch role 并存——get_by_role
+    /// 单节点契约遇多节点必 panic（verify-busy 先例），计数走 query_all 变体、
+    /// 定位走 role+label「拨动开关：{条目标题}」（D3 消歧义）→ 双槽断言（label
+    /// 可查 + accesskit toggled 直达）→ 点击 → yield_now+run 轮询驱动 spawn_flip
+    /// 的 tokio 任务（step 单帧不 poll runtime，r2-M-4）→ entry.on 翻转 +
+    /// toggled 随态；另一枚不受影响。
+    #[tokio::test]
+    async fn t_entry_row_switch_flip_and_a11y() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![
+                local_entry("a1", "开发环境", "127.0.0.1 dev.local", true),
+                local_entry("a2", "测试环境", "127.0.0.2 test.local", false),
+            ],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.state_mut().selected_id = Some("a1".to_string());
+        h.step();
+        // 前置：role 计数恰 2（同 role 多节点 get_by_role 必 panic）
+        assert_eq!(
+            h.query_all_by_role(egui::Role::Switch).count(),
+            2,
+            "前置：双条目 fixture 两枚 Switch 并存"
+        );
+        // A2 双槽并存：label 槽（get_by_role_and_label 单节点命中）+ toggled 直达
+        assert_eq!(
+            h.get_by_role_and_label(egui::Role::Switch, "拨动开关：开发环境")
+                .accesskit_node()
+                .toggled(),
+            Some(egui::accesskit::Toggled::True),
+            "A2：库 toggled 直达（widget_info label 覆盖不擦 toggled）"
+        );
+        assert_eq!(
+            h.get_by_role_and_label(egui::Role::Switch, "拨动开关：测试环境")
+                .accesskit_node()
+                .toggled(),
+            Some(egui::accesskit::Toggled::False),
+            "A2：off 枚 toggled=False 同通道可断"
+        );
+        // A1：点击 → 轮询 flip 消费（entry.on 翻转）
+        h.get_by_role_and_label(egui::Role::Switch, "拨动开关：开发环境")
+            .click();
+        let mut flipped = false;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            h.run();
+            if h
+                .state()
+                .app
+                .read_state()
+                .entries
+                .iter()
+                .find(|e| e.id == "a1")
+                .map(|e| e.on)
+                == Some(false)
+            {
+                flipped = true;
+                break;
+            }
+        }
+        assert!(flipped, "A1：点击开关应经 spawn_flip 翻转 entry.on");
+        // a11y 随态：toggled 翻 False；另一枚不受影响
+        assert_eq!(
+            h.get_by_role_and_label(egui::Role::Switch, "拨动开关：开发环境")
+                .accesskit_node()
+                .toggled(),
+            Some(egui::accesskit::Toggled::False),
+            "A1：翻转后 toggled 随态"
+        );
+        assert_eq!(
+            h.state()
+                .app
+                .read_state()
+                .entries
+                .iter()
+                .find(|e| e.id == "a2")
+                .map(|e| e.on),
+            Some(false),
+            "A1：未点击的另一枚不受影响"
+        );
+    }
+
+    /// A3（设置行开关交互链）：设置弹窗打开 → 四开关各自点击（label = 各自行
+    /// 文本，同 role 四并存一律 role+label 通道）→ changed 当帧直写 pending
+    /// （r4-I1 同源）→ 保存走墙钟 500ms 防抖 + tokio spawn（kittest 仿真时间
+    /// 推不动 Instant——真 sleep ≥600ms + run 轮询，editor-draft 组手法）→
+    /// state 落地 + pending 清空（flush_pending_settings「state 追上即停」收敛）。
+    /// autostart 预置 true、点击翻回 false（净零——update_settings 的 autostart
+    /// 分支不触发，避开真 schtasks 子进程）；底部卡片在滚动折叠线下（settings
+    /// 快照实证）——先 scroll_to_me 再点击。
+    #[tokio::test]
+    async fn t_settings_switches_click_saves() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        h.state_mut().startup_apply_done = true;
+        let mut s = h.state().app.read_state().settings.clone();
+        s.autostart = true;
+        h.state_mut().pending_settings = Some((s, Instant::now()));
+        h.state_mut().show_settings = true;
+        h.step();
+        h.step(); // Modal sizing 收敛（S3 先例）
+        assert_eq!(
+            h.query_all_by_role(egui::Role::Switch).count(),
+            5,
+            "前置：设置弹窗四枚 Switch + 烟层下主视图条目行一枚（弹窗类画面条目列表仍入树，r2-I-1 口径）"
+        );
+        for label in [
+            "写入后自动刷新 DNS",
+            "启动 MCP server（仅 127.0.0.1）",
+            "开机自启（schtasks）",
+            "全局热键唤起 Alt+Shift+S",
+        ] {
+            h.get_by_role_and_label(egui::Role::Switch, label)
+                .scroll_to_me();
+            h.run();
+            h.get_by_role_and_label(egui::Role::Switch, label).click();
+            h.run();
+        }
+        // 点击当帧直写 pending：四字段翻转（flush true→false、mcp false→true、
+        // autostart 翻回 state 值 false、hotkey true→false）
+        {
+            let pending = &h
+                .state()
+                .pending_settings
+                .as_ref()
+                .expect("pending_settings 应在场")
+                .0;
+            assert!(
+                !pending.flush_dns_after_apply,
+                "A3：点击应翻转 pending flush_dns_after_apply"
+            );
+            assert!(pending.mcp_enabled, "A3：点击应翻转 pending mcp_enabled");
+            assert!(!pending.autostart, "A3：autostart 应翻回 false（净零）");
+            assert!(
+                !pending.hotkey_enabled,
+                "A3：点击应翻转 pending hotkey_enabled"
+            );
+        }
+        // 保存链：真 sleep 过 500ms 防抖 + run 轮询至 state 字段落地。收敛信号
+        // 必须用 state（pending None 不可用：弹窗开着时 flush 的「state 追上即清」
+        // 与 draw 侧「pending 缺席即从 state 重派生」（backdated 1s）恒等 ping-pong，
+        // pending 永不可观测为 None——实现期诊断实证）
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let mut saved = false;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            h.run();
+            let st = h.state().app.read_state();
+            if !st.settings.flush_dns_after_apply
+                && st.settings.mcp_enabled
+                && !st.settings.hotkey_enabled
+            {
+                saved = true;
+                break;
+            }
+        }
+        assert!(saved, "A3：防抖到期应真提交（update_settings）且 state 落地");
+        let st = h.state().app.read_state();
+        assert!(
+            !st.settings.flush_dns_after_apply,
+            "A3：flush_dns_after_apply 落地"
+        );
+        assert!(st.settings.mcp_enabled, "A3：mcp_enabled 落地");
+        assert!(
+            !st.settings.autostart,
+            "A3：autostart 保持 false（未触发 schtasks）"
+        );
+        assert!(!st.settings.hotkey_enabled, "A3：hotkey_enabled 落地");
     }
 
     // ---- 内容对话框换库（change 2026-11-18-fluent2-content-dialog）------------

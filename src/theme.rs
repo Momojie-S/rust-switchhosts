@@ -3,7 +3,7 @@
 //!   本模块 `pub use` 转发，调用点零改动；token 变更只改库侧
 //! - 项目特有件：install_styles 项目装配包装（库版 + 三差异槽位恢复，10-ui §1）、
 //!   SyntaxColors（hosts 语法高亮两 token，项目专属语义）、hosts_line_job、
-//!   filled_button / toggle_switch / paint_focus_ring（阶段二控件迁移时统一到库）
+//!   filled_button / paint_focus_ring（阶段二控件迁移时统一到库）
 //! - Inter 兜底字节常量留项目（assets/fonts/）：main.rs 经 FontFallback 传入库
 //!   install_fonts（字体栈安装规则见库 fonts.rs 模块文档）
 //!
@@ -36,6 +36,10 @@ pub use egui_fluent2::progress_ring;
 pub use egui_fluent2::text_edit_with_hint;
 // hosts 正文多行编辑器（阶段二迁移⑥）：官方 TextBox 单模板，Wrap 单档
 pub use egui_fluent2::multiline_text_edit;
+// 拨动开关（阶段二迁移⑦）：库纯件 40×30 命中精确占位、Switch role + toggled
+// 直达——自绘版（40×20 胶囊）随迁删除；label 组合交调用方（ui.rs 五调用点
+// widget_info 覆盖，40-acceptance A2 双槽并存）
+pub use egui_fluent2::toggle_switch;
 pub use egui_fluent2::{info_bar, InfoBarSeverity};
 // 枚举核实结论（r1-I3 / r3 自核，对库源码 src/widgets/content_dialog.rs 逐字核对）：
 // ContentDialogButton 四成员 None/Primary/Secondary/Close（None = 未设默认钮，
@@ -174,49 +178,6 @@ pub fn filled_button(
     );
     paint_focus_ring(ui, &resp, rect, 4);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.clone()));
-    resp
-}
-
-/// Fluent ToggleSwitch（§8.2 用户拍板规格）：40×20 胶囊 + 12px 圆钮，
-/// 0.12s 滑动动画；on = accent（蓝）、off = 灰。
-/// 点击翻转（返回后的 Response 已 consumed 点击），widget_info 标注状态。
-/// 库重建 toggle-switch 控件后迁出（阶段二）
-pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
-    let size = Vec2::new(40.0, 20.0);
-    let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-    let ctx = ui.ctx().clone();
-    let p = palette(ctx.theme());
-    // 滑动动画：0 → 1（off → on）
-    let t = ctx.animate_value_with_time(resp.id, if *on { 1.0 } else { 0.0 }, 0.12);
-    // hover 档（§8.2）：off 态 rest=border_focus，hover 加深一档（两主题同向；
-    // 深色下 hover_bg 比 rest 更暗会互相抵消，不能用 hover_bg），on 态 accent 保持
-    let off_bg = if resp.hovered() {
-        mix_colors(p.border_focus, Color32::BLACK, 0.14)
-    } else {
-        p.border_focus
-    };
-    let bg = mix_colors(off_bg, p.accent, t);
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::same(size.y as u8 / 2), bg);
-    let knob_r = 6.0; // 12px 直径
-    let knob_x = egui::lerp(
-        (rect.left() + 4.0 + knob_r)..=(rect.right() - 4.0 - knob_r),
-        t,
-    );
-    painter.circle_filled(egui::pos2(knob_x, rect.center().y), knob_r, p.accent_fg);
-    paint_focus_ring(ui, &resp, rect, 10);
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::CheckBox,
-            ui.is_enabled(),
-            *on,
-            if *on { "开启" } else { "关闭" },
-        )
-    });
     resp
 }
 
