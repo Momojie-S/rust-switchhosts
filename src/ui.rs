@@ -1898,7 +1898,7 @@ impl UiApp {
         let p = theme::palette(ui.ctx().theme());
         let mut refresh_clicked = false;
         // RTL 布局：先加的在右——刷新钮贴右缘，标题组靠左（Modal 头部同款已验证）；
-        // 刷新中 = Spinner 占位防重连点（§8.4 刷新零反馈修复）
+        // 刷新中 = 进度环占位防重连点（§8.4 刷新零反馈修复）
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
             if self
                 .refreshing
@@ -1906,12 +1906,18 @@ impl UiApp {
                 .expect("refreshing")
                 .contains(&entry.id)
             {
-                // 26×26 与 icon_button 命中区等尺寸占位（ui.put 固定矩形），
-                // 刷新开始/结束行高不跳（布局审计 #2-7）
+                // 26×26 与 icon_button 命中区等尺寸占位，刷新开始/结束行高
+                // 不跳（布局审计 #2-7）；环经子 Ui 限位槽 rect 居中绘制
+                //（progress_ring 是立即绘制函数，ui.put 不可编译——new_child
+                // 复刻 put 的居中布局语义）
                 let (rect, _) =
                     ui.allocate_exact_size(egui::Vec2::splat(26.0), egui::Sense::hover());
-                ui.put(rect, egui::Spinner::new().size(14.0))
-                    .on_hover_text("正在刷新…");
+                let mut slot = ui.new_child(
+                    egui::UiBuilder::new().max_rect(rect).layout(
+                        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                    ),
+                );
+                theme::progress_ring(&mut slot, None, 16.0).on_hover_text("正在刷新…");
             } else if icon_button(ui, icon::REFRESH, 14.0, "立即刷新（写入缓存）").clicked()
             {
                 refresh_clicked = true;
@@ -2865,17 +2871,23 @@ impl UiApp {
     }
 
     /// 「验证解析」标题行按钮（local 与 remote 共用）：in_flight 显示等尺寸
-    /// Spinner 占位（行高不跳，§8.4 刷新钮同款）
+    /// 进度环占位（行高不跳，§8.4 刷新钮同款）
     fn draw_verify_button(&mut self, ui: &mut egui::Ui, entry_id: &str, content: String) {
         let busy = {
             let g = self.verify_in_flight.lock().expect("verify_in_flight");
             g.as_deref().map(|id| id == entry_id).unwrap_or(false)
         };
         if busy {
+            // 84×26 与「验证解析」按钮等宽占位（行高不跳）；环经子 Ui 限位
+            // 槽 rect 居中绘制（new_child 复刻 put 居中语义，刷新钮同款）
             let (rect, _) =
                 ui.allocate_exact_size(egui::Vec2::new(84.0, 26.0), egui::Sense::hover());
-            ui.put(rect, egui::Spinner::new().size(14.0))
-                .on_hover_text("正在验证解析…");
+            let mut slot = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
+            );
+            theme::progress_ring(&mut slot, None, 16.0).on_hover_text("正在验证解析…");
         } else if ui.button("验证解析").clicked() {
             let global_busy = self.verify_in_flight.lock().expect("verify_in_flight").is_some();
             if global_busy {
@@ -2891,7 +2903,7 @@ impl UiApp {
     }
 
     /// 「验证解析」结果卡片（标题行下内联）：逐行 `hostname 期望 → 判定`；
-    /// ✕ 关闭；in_flight 行内 Spinner；空映射行提示空态
+    /// ✕ 关闭；in_flight 行内进度环；空映射行提示空态
     fn draw_verify_panel(&mut self, ui: &mut egui::Ui, entry_id: &str) {
         let in_flight = {
             let g = self.verify_in_flight.lock().expect("verify_in_flight");
@@ -2976,7 +2988,7 @@ impl UiApp {
                 }
                 if in_flight {
                     ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0));
+                        theme::progress_ring(ui, None, 16.0);
                         ui.weak("正在验证…（系统解析器，单项 5s 超时）");
                     });
                 }
@@ -4306,6 +4318,46 @@ mod snapshot_tests {
         });
         h.step();
         h.snapshot("app-verify-panel-dark");
+    }
+
+    #[tokio::test]
+    async fn t_snapshot_app_verify_busy_dark() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        // 跳过首帧 apply（状态稳定）；busy 直接注入（不经 spawn_verify，无
+        // 异步竞态面）——同帧双环画面：钮位占位环 + 面板 in_flight 行环由
+        // 同一 verify_in_flight 驱动无互斥（r1-C2 口径）
+        h.state_mut().startup_apply_done = true;
+        *h.state_mut().verify_in_flight.lock().expect("verify_in_flight") =
+            Some("a1".to_string());
+        // 不确定环动画相位钉死（t=1.0 → 相位 0.5 → 确定半弧）；含不确定环
+        // 的画面禁 run()（request_repaint 使 settle 永不退出，库 progress.md
+        // 坑注家规）——本测试无 click 断言，全程 step 单帧
+        h.input_mut().time = Some(1.0);
+        h.step();
+        h.snapshot("app-verify-busy-dark");
+        // role 计数恰 2：get_by_role 单节点契约遇双环必 panic，计数用
+        // get_all 变体（r1-C2）
+        assert_eq!(
+            h.get_all_by_role(egui::Role::ProgressIndicator).count(),
+            2,
+            "busy 同帧双环（验证解析钮位 + 面板 in_flight 行）"
+        );
+        // 解除注入 → 环消失（钮位回按钮分支、面板整体不渲染）；空匹配
+        // 计数必须 query_all 变体（get_all 空匹配即 panic 假红，r2-M-1）
+        *h.state_mut().verify_in_flight.lock().expect("verify_in_flight") = None;
+        h.step();
+        assert_eq!(
+            h.query_all_by_role(egui::Role::ProgressIndicator).count(),
+            0,
+            "busy 解除后画面无进度环"
+        );
     }
 
     #[tokio::test]

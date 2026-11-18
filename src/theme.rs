@@ -28,7 +28,9 @@ pub use egui_fluent2::{Palette, apply_preference, icon, icon_text, mix_colors, p
 // （编辑弹窗刷新间隔 / 设置弹窗界面字号）+ 四处单行文本框
 // （列表过滤框 / 编辑弹窗标题与 URL / 设置·apply 后置命令）
 // + 首启导入反馈信息条（库 info_bar，三态 severity 映射）
+// + 三处加载占位进度环（编辑弹窗刷新位 / 验证解析钮位 / 验证面板 in_flight 行）
 pub use egui_fluent2::combo_box;
+pub use egui_fluent2::progress_ring;
 pub use egui_fluent2::text_edit_with_hint;
 pub use egui_fluent2::{info_bar, InfoBarSeverity};
 // INFOBAR_CLOSE_BUTTON_LABEL 唯一消费位在 cfg(test) 断言（bin 编译单元
