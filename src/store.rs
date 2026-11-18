@@ -33,12 +33,59 @@ pub fn set_test_sh_dir(dir: PathBuf) {
     let _ = OVERRIDE_SH_DIR.set(dir);
 }
 
+// ---------------------------------------------------------------------------
+// 系统目录解析（fail-fast，绝不回退 cwd 猜测——config-dir-failfast）
+// ---------------------------------------------------------------------------
+
+/// 启动序解析结果缓存：main `run()` 第一步经 resolve 外壳各 set 一次，
+/// 此后全进程只读。测试环境经 OVERRIDE 分支取值，不依赖此处
+static RESOLVED_CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
+static RESOLVED_HOME_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// 纯函数：系统应用数据目录 → config 目录。None（Known Folder 不可用，
+/// 极端环境损坏）= 显式报错；Some = join `rust-switchhosts`。
+/// dirs 外部函数不可注入，None 分支的单测走这里（D4）
+fn resolve_config_from(dirs: Option<PathBuf>) -> Result<PathBuf> {
+    match dirs {
+        Some(p) => Ok(p.join("rust-switchhosts")),
+        None => Err(anyhow::anyhow!("无法确定配置目录（系统应用数据目录不可用）")),
+    }
+}
+
+/// 纯函数：用户主目录 → 恒等返回。`.SwitchHosts` 拼接属
+/// [`switchhosts_dir`] 取值层的 RESOLVED 分支（与 testutil OVERRIDE 预拼
+/// 语义一致），纯函数层不做 join（r2-I-1）
+fn resolve_home_from(dirs: Option<PathBuf>) -> Result<PathBuf> {
+    match dirs {
+        Some(p) => Ok(p),
+        None => Err(anyhow::anyhow!("无法确定用户主目录")),
+    }
+}
+
+/// 启动序第一步：解析系统配置目录。失败返回 Err（→ main 消息框报错退出，
+/// **绝不回退 cwd 猜测**）；`set` 幂等让位（OnceLock 被占返回 Err 不 panic，
+/// 重复调用安全，D8）
+pub fn resolve_config_dir() -> Result<()> {
+    let dir = resolve_config_from(dirs::config_dir())?;
+    let _ = RESOLVED_CONFIG_DIR.set(dir);
+    Ok(())
+}
+
+/// 启动序：解析用户主目录（首启导入源 `~/.SwitchHosts` 依赖）。语义同
+/// [`resolve_config_dir`]
+pub fn resolve_home_dir() -> Result<()> {
+    let dir = resolve_home_from(dirs::home_dir())?;
+    let _ = RESOLVED_HOME_DIR.set(dir);
+    Ok(())
+}
+
 /// `%APPDATA%\rust-switchhosts`
 pub fn config_dir() -> PathBuf {
     OVERRIDE_CONFIG_DIR.get().cloned().unwrap_or_else(|| {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("rust-switchhosts")
+        RESOLVED_CONFIG_DIR
+            .get()
+            .cloned()
+            .expect("配置目录未解析：main 启动序缺失或测试缺 test_root")
     })
 }
 
@@ -149,8 +196,10 @@ pub fn load_or_import() -> Result<(Config, Vec<String>, StartupLoad)> {
 
 fn switchhosts_dir() -> PathBuf {
     OVERRIDE_SH_DIR.get().cloned().unwrap_or_else(|| {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
+        RESOLVED_HOME_DIR
+            .get()
+            .cloned()
+            .expect("用户主目录未解析：main 启动序缺失或测试缺 test_root")
             .join(".SwitchHosts")
     })
 }
@@ -980,5 +1029,54 @@ mod tests {
         assert_eq!(p.entries.len(), 1);
         assert_eq!(p.entries[0].id, "ok");
         assert_eq!(p.invalid_count, 1);
+    }
+
+    // -- 目录解析 fail-fast（config-dir-failfast）------------------------------
+    // D8 口径：只测纯函数 resolve_*_from，不触 resolve_config_dir() /
+    // resolve_home_dir() 外壳——RESOLVED OnceLock 一旦 set 全进程不可变，
+    // 测试不得污染全局（否则同进程其余测试的非确定性依赖）
+
+    #[test]
+    fn t_resolve_config_from_none_is_err() {
+        // bug 复现：旧行为 None 静默回退 "."（配置落点随进程 cwd 漂移），
+        // 新行为显式 Err 且消息可读
+        let err = resolve_config_from(None).unwrap_err();
+        assert!(
+            err.to_string().contains("无法确定配置目录"),
+            "消息可读: {err}"
+        );
+    }
+
+    #[test]
+    fn t_resolve_config_from_some_joins() {
+        let p = PathBuf::from(r"C:\Users\demo\AppData\Roaming");
+        assert_eq!(
+            resolve_config_from(Some(p.clone())).unwrap(),
+            p.join("rust-switchhosts"),
+            "config 目录 = 系统应用数据目录 + rust-switchhosts"
+        );
+    }
+
+    #[test]
+    fn t_resolve_home_from_none_is_err() {
+        // 同病复现：旧行为 home None 静默回退 "."（cwd 误读 → 找不到旧目录
+        // → NoLegacyEntries → 首启导入一次语义下永久放弃旧版数据导入）
+        let err = resolve_home_from(None).unwrap_err();
+        assert!(
+            err.to_string().contains("无法确定用户主目录"),
+            "消息可读: {err}"
+        );
+    }
+
+    #[test]
+    fn t_resolve_home_from_some_is_identity() {
+        // 恒等：home 纯函数不做 join——.SwitchHosts 拼接属 switchhosts_dir
+        // 的 RESOLVED 分支（与 testutil OVERRIDE 预拼语义一致，r2-I-1）
+        let p = PathBuf::from(r"C:\Users\demo");
+        assert_eq!(
+            resolve_home_from(Some(p.clone())).unwrap(),
+            p,
+            "恒等返回，无 join"
+        );
     }
 }

@@ -1,7 +1,10 @@
 //! 启动序（design.md §5 main.rs）：
-//! logger → 单实例 mutex → 加载 store（首启则导入）→ tokio runtime
-//! （MCP supervisor + remote 刷新循环）→ tray-icon → eframe。
-//! 初始化失败给明确报错（消息框 + 日志）。
+//! 系统目录解析（config_dir/home_dir，失败即消息框报错退出——绝不回退
+//! cwd 猜测）→ logger → 单实例 mutex → 加载 store（首启则导入）→ tokio
+//! runtime（MCP supervisor + remote 刷新循环）→ eframe（AppCreator 内
+//! 创建托盘）。
+//! 初始化失败给明确报错：目录解析步早于 logger 初始化，该失败路径仅
+//! 消息框可见；其余初始化失败路径消息框 + 日志。
 
 mod apply;
 mod hosts;
@@ -33,6 +36,12 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    // 系统目录解析（启动序第一步，先于 init_logger：init_logger → logs_dir
+    // → config_dir 依赖解析结果）。失败时 logger 尚未初始化，log::error 是
+    // no-op，报错可见性全靠 main 的消息框——绝不回退 cwd 猜测
+    store::resolve_config_dir()?;
+    store::resolve_home_dir()?;
+
     init_logger();
 
     info!("rust-switchhosts {} 启动", env!("CARGO_PKG_VERSION"));
