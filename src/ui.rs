@@ -4105,6 +4105,13 @@ mod snapshot_tests {
         egui_kittest::Harness::builder()
             .with_size(egui::vec2(1080.0, 720.0))
             .allow_missing_glyphs()
+            // with_theme 钉真主题：kittest from_builder 在 app 构造后无条件
+            // set_theme(builder 默认 Dark)，覆写 new_headless 的 apply_preference，
+            // 不显式钉则 theme_pref 参数无视觉效果
+            .with_theme(match theme_pref {
+                ThemePref::Light => egui::Theme::Light,
+                ThemePref::Dark | ThemePref::System => egui::Theme::Dark,
+            })
             .with_context_setup(theme::install_styles)
             .build_eframe(move |cc| {
                 UiApp::new_headless(app, flag, &cc.egui_ctx).expect("headless UiApp 构造失败")
@@ -4387,40 +4394,6 @@ mod snapshot_tests {
     // Role=MenuItem——开层后同名场景按 role+label 查唯一，get_by_label 双匹配
     // 必 panic。
 
-    /// combo 换库专用 harness：同 app_harness 但显式 `with_theme` 钉主题。
-    /// 必要性：kittest `from_builder` 在 app 构造之后无条件
-    /// `ctx.set_theme(builder 默认 Dark)`，覆写 new_headless 的
-    /// apply_preference——app_harness 不带 with_theme，注入的 ThemePref 在
-    /// build_eframe 路径下无视觉效果（既有 app-startup-nolegacy-light 基线
-    /// 即深色渲染的既成状态）；浅色基线必须显式钉。旧 app_harness 零触碰，
-    /// 保旧基线零漂移。
-    fn combo_app_harness(
-        entries: Vec<Entry>,
-        theme_pref: ThemePref,
-    ) -> egui_kittest::Harness<'static, UiApp> {
-        let mut config = crate::state::Config {
-            entries,
-            ..Default::default()
-        };
-        config.settings.theme = theme_pref;
-        config.settings.mcp_enabled = false;
-        let handle = tokio::runtime::Handle::current();
-        let (settings_tx, _settings_rx) = tokio::sync::watch::channel(config.settings.clone());
-        let app = App::new(config, handle, settings_tx, crate::remote::new_client());
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1080.0, 720.0))
-            .allow_missing_glyphs()
-            .with_theme(match theme_pref {
-                ThemePref::Light => egui::Theme::Light,
-                ThemePref::Dark | ThemePref::System => egui::Theme::Dark,
-            })
-            .with_context_setup(theme::install_styles)
-            .build_eframe(move |cc| {
-                UiApp::new_headless(app, flag, &cc.egui_ctx).expect("headless UiApp 构造失败")
-            })
-    }
-
     /// remote 条目夹具（id 与 edit_dialog.edit_id 对齐——「上次刷新」行走
     /// current_entry 查找，条目须在场防空态干扰；last_refresh_ms 固定绝对
     /// 时间，fmt_ms 输出确定）
@@ -4479,7 +4452,7 @@ mod snapshot_tests {
         let _r = testutil::render_lock();
         testutil::test_root();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut h = combo_app_harness(
+        let mut h = app_harness(
             vec![remote_entry(
                 "r1",
                 "GitHub 加速",
@@ -4501,7 +4474,7 @@ mod snapshot_tests {
         let _r = testutil::render_lock();
         testutil::test_root();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut h = combo_app_harness(
+        let mut h = app_harness(
             vec![remote_entry(
                 "r1",
                 "GitHub 加速",
@@ -4523,7 +4496,7 @@ mod snapshot_tests {
         let _r = testutil::render_lock();
         testutil::test_root();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut h = combo_app_harness(
+        let mut h = app_harness(
             vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
             ThemePref::Dark,
         );
@@ -4540,7 +4513,7 @@ mod snapshot_tests {
         let _r = testutil::render_lock();
         testutil::test_root();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut h = combo_app_harness(
+        let mut h = app_harness(
             vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
             ThemePref::Light,
         );
@@ -4560,7 +4533,7 @@ mod snapshot_tests {
         let _r = testutil::render_lock();
         testutil::test_root();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut h = combo_app_harness(
+        let mut h = app_harness(
             vec![remote_entry(
                 "r1",
                 "GitHub 加速",
@@ -4593,7 +4566,7 @@ mod snapshot_tests {
         let _r = testutil::render_lock();
         testutil::test_root();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut h = combo_app_harness(
+        let mut h = app_harness(
             vec![remote_entry(
                 "r1",
                 "GitHub 加速",
@@ -4631,7 +4604,7 @@ mod snapshot_tests {
         let _r = testutil::render_lock();
         testutil::test_root();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut h = combo_app_harness(
+        let mut h = app_harness(
             vec![remote_entry(
                 "r1",
                 "GitHub 加速",
@@ -4668,7 +4641,7 @@ mod snapshot_tests {
         let _r = testutil::render_lock();
         testutil::test_root();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut h = combo_app_harness(
+        let mut h = app_harness(
             vec![remote_entry(
                 "r1",
                 "GitHub 加速",
@@ -4712,7 +4685,7 @@ mod snapshot_tests {
         let _r = testutil::render_lock();
         testutil::test_root();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut h = combo_app_harness(
+        let mut h = app_harness(
             vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
             ThemePref::Dark,
         );
@@ -4763,7 +4736,7 @@ mod snapshot_tests {
         let _r = testutil::render_lock();
         testutil::test_root();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut h = combo_app_harness(
+        let mut h = app_harness(
             vec![
                 local_entry("a1", "开发环境", "127.0.0.1 dev.local", true),
                 remote_entry("r1", "GitHub 加速", "https://example.com/hosts", Some(90)),
@@ -4818,7 +4791,7 @@ mod snapshot_tests {
         let _r = testutil::render_lock();
         testutil::test_root();
         testutil::write_hosts("127.0.0.1 localhost\n");
-        let mut h = combo_app_harness(
+        let mut h = app_harness(
             vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
             ThemePref::Dark,
         );
