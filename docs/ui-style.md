@@ -340,6 +340,19 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   ProgressIndicator role 不确定态无 value——与原 Spinner 同 role），
   规格真源 = egui-fluent2 `docs/dev/components/progress.md`；两处固定
   槽位（行高不跳语义，布局审计 #2-7）与 hover 文案逐字保持。
+- **内容对话框（库 ContentDialog，2026-11-18 随阶段二组件迁移换装）**：
+  四处标准模态换装（删除确认 / 区块冲突三选 / 导入错误 / 导入预览；
+  编辑与设置弹窗为复杂表单保持原生 egui::Modal）。控件形态随库（烟层
+  30% 黑纯模态**点烟层不关**、居中框 clamp(320,548)×(184,756)、标题
+  20 SemiBold、内容区提亮底 + 命令钮行三钮等分/两钮对半/单钮右半列、
+  默认钮 accent 实底 + accent 让位焦点、出入场动画 250/167/83ms、
+  Esc 关钮链、**命令钮点击必关**（无 keep-open——动作后反馈走重开
+  或状态栏）、modal 层单实例），规格真源 = egui-fluent2
+  `docs/dev/components/content-dialog.md`。语义映射：冲突模态
+  「暂不处理」= close 钮（点击与 Esc 同归 None→dismissed）+ 恒可用
+  （官方「保证永远有出路」）；冲突动作失败 → dismissed 不置自动重弹
+  显示错误；删除钮 danger 红 → accent 实底（官方无 danger 命令钮档）、
+  删除失败走状态栏（§8.5 修订）；冲突模态点烟层不再等同暂不处理。
 - **分段选择器（连体容器，2026-11-16 R3 视觉审计修订）**：新建条目的类型选择、
   设置弹窗的主题三选（local|remote / 深色|浅色|跟随系统）用 `seg_control`——
   共享 1px 描边 + hover_bg 底座的单容器，段间 2px、active=accent 丸（内缩 2px），
@@ -350,7 +363,8 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   任何可交互控件 hover 必须有可见反馈、pressed 比 hover 再深一档——
   `hover_bg`（浅 #ECEEF0 / 深 #26282C）→ `pressed_bg`（浅 #E2E4E8 / 深 #2C2F33，
   新 token）；egui 0.37 显式 `.fill()` 会覆盖全局状态档，accent/danger 实底按钮
-  一律走自绘 `filled_button`（hover 提亮 10% / pressed 压暗 12% + 下移 1px）；
+  一律走自绘 `filled_button`（hover 提亮 10% / pressed 压暗 12% + 下移 1px；
+  例外：内容对话框命令钮为库 ContentDialog 渲染，见 §8.2 内容对话框条）；
   `frame(false)` 按钮零反馈——图标钮 `icon_button` 自绘（hover 底 0.08s 淡入 +
   pressed 下移 1px，Fluent Bare-Minimum Fade 83ms 取整）；全局 `w.active` 档 =
   pressed_bg（不再混用 selected_bg）、`w.open` = hovered（弹层/浮窗展开态高亮；
@@ -472,7 +486,7 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   - remote「立即刷新」：进行中进度环占位防重连点；完成 → 状态栏蓝字
     「刷新完成：内容已更新 / 与缓存一致」，失败红字
   - ✏ 保存失败**留在弹窗**（in-flight 禁保存钮显示「保存中…」，结果回传
-    `edit_save_result`，对齐删除弹窗模式）；新建 remote 保存成功立即首拉
+    `edit_save_result`）；新建 remote 保存成功立即首拉
     （不等 30s 定时循环），未拉取时编辑区显示「等待首次拉取…」
   - 开关 flip 失败：state 层回滚 `on` 到原值并回写 config（UI ≠ hosts 脱节治理），
     行右缘 3s danger 红条警示；local 编辑稿删回原文 → 「…（编辑中）」徽章立即
@@ -485,9 +499,10 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   - ✕ 隐藏到托盘：隐藏期间托盘 tooltip = 「已驻留托盘，左键图标唤回窗口」，
     唤回还原；✕ 悬停提示「隐藏到托盘（不退出）」
 - **删除（用户拍板「行内图标按钮，不用右键」）**：🗑 点击 → 确认弹窗「删除条目？
-  删除后不可恢复」[取消/删除] → 物理删除（persist + apply 移出区块）；persist/apply
-  失败 → 红字留在确认弹窗 + 状态栏详情（AGENTS §4.4，不静默）。误删兜底 =
-  hosts.bak 滚动备份与导出归档
+  删除后不可恢复」[删除/取消]（库 ContentDialog Primary 左首）→ 物理删除
+  （persist + apply 移出区块）；persist/apply 失败 → 弹窗关闭 + 状态栏红字详情
+  （AGENTS §4.4，不静默；ContentDialog 点击必关模型；重试 = 重新点行内删除钮，
+  删除进行中行内钮禁用）。误删兜底 = hosts.bak 滚动备份与导出归档
 - **✏ 配置弹窗（新增/编辑共用组件）**：0.37 自带 **`egui::Modal`**（居中 + 自带背景
   压暗 + `should_close()` 统一处理点外部/Esc/✕；勿手写 Window+遮罩旧方案），宽
   ~400px，底部右对齐 [取消][保存（primary accent）]：
