@@ -315,7 +315,8 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   40×20 胶囊轨道 + knob 双态（rest 12×12 / hover 14 / pressed 17×14
   锚定拉伸：Off 向右伸 On 向左伸——官方直译）、off=`toggle.off.bg`
   （hover/pressed 档 token）+ 描边 border.strong、on=accent（hover/
-  pressed mix 档）、命中区 40×30（官方 margin 0,5 直译）、83ms 位移
+  pressed 官方 opacity 阶梯 panel.bg 向 accent 插值 0.9/0.8——2026-11-19
+  随库侧 accent 交互档换轨对齐）、命中区 40×30（官方 margin 0,5 直译）、83ms 位移
   动画（尺寸档三档直切/颜色档直切——库坑注有意偏离留档）、Tab +
   Enter/Space 合成点击 + 库焦点环（轨道外沿环角 10）、a11y `Switch`
   role + selected(bool)；规格真源 = egui-fluent2
@@ -378,17 +379,24 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   删除失败走状态栏（§8.5 修订）；冲突模态点烟层不再等同暂不处理。
 - **分段选择器（连体容器，2026-11-16 R3 视觉审计修订）**：新建条目的类型选择、
   设置弹窗的主题三选（local|remote / 深色|浅色|跟随系统）用 `seg_control`——
-  共享 1px 描边 + hover_bg 底座的单容器，段间 2px、active=accent 丸（内缩 2px），
+  共享 1px 描边 + hover_bg 底座的单容器，段间 2px、active=accent 丸（内缩
+  2px，hover/pressed 官方 opacity 阶梯 panel.bg 向 accent 插值 0.9/0.8——
+  2026-11-19 随库侧 accent 交互档换轨对齐），
   非两颗独立按钮（中缝 8px 无容器语义）；无图标语义的段为纯文本
   （items 的 `glyph: Option<char>`）；段命中=容器 allocate + interact 分段，
   焦点环挂各段；调用侧注意 seg_control 内部 LTR 绘制，RTL 行直接传视觉序
 - **交互状态档（2026-11-15 用户拍板「悬浮必须看得见」+ Fluent 2 调研落地）**：
-  任何可交互控件 hover 必须有可见反馈、pressed 比 hover 再深一档——
-  `hover_bg`（浅 #ECEEF0 / 深 #26282C）→ `pressed_bg`（浅 #E2E4E8 / 深 #2C2F33，
-  新 token）；egui 0.37 显式 `.fill()` 会覆盖全局状态档，accent/danger 实底按钮
-  一律走库 `filled_button`（色档三因子 mix：hover 向 accent_fg 混 10% / pressed
-  向 BLACK 混 12%——官方 Fluent 2 Button 无按下位移；例外：内容对话框命令钮为
-  库 ContentDialog 渲染，见 §8.2 内容对话框条）；`frame(false)` 按钮零反馈——
+  任何可交互控件 hover 必须有可见反馈；中性淡底档 pressed 比 hover 再深
+  一档——`hover_bg`（浅 #ECEEF0 / 深 #26282C）→ `pressed_bg`（浅 #E2E4E8 /
+  深 #2C2F33，新 token）；egui 0.37 显式 `.fill()` 会覆盖全局状态档，
+  accent/danger 实底按钮一律走库 `filled_button`（色档官方 opacity 阶梯：
+  hover = `panel.bg` 向钮底色插值 0.9 / pressed 插值 0.8——dark 两档均比
+  rest 深（hover #026FC2 方向随官方）、light 两档均比 rest 浅（hover
+  #196FBF，pressed 比 hover 更浅——官方阶梯方向随底色）；disabled 底 =
+  官方静态灰（深 #404244 / 浅 #C8C8C8，accent 与 danger 一视同仁）——
+  2026-11-19 随库侧 accent 交互档换轨对齐；官方 Fluent 2 Button 无按下
+  位移；例外：内容对话框命令钮为库 ContentDialog 渲染，见 §8.2 内容
+  对话框条）；`frame(false)` 按钮零反馈——
   图标钮 = 库 `icon_button`（Subtle 中性淡底档 hover_bg/pressed_bg 83ms 淡入、
   26×26、tip 兼读屏名；flat 次级钮同 Subtle 档、常态高 28）；按钮家族规格真源 =
   egui-fluent2 `docs/dev/components/button.md`；全局 `w.active` 档 =

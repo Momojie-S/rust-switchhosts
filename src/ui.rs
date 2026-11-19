@@ -4020,6 +4020,13 @@ fn flat_text_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     egui_fluent2::flat_text_button(ui, text)
 }
 
+/// seg active 丸 hover/pressed 官方 opacity 阶梯（panel.bg 向 accent 插值
+/// 0.9/0.8）——2026-11-19 随库侧 accent 交互档换轨对齐；单源 = 库
+/// indicator.rs ACCENT_HOVER_OPACITY/ACCENT_PRESSED_OPACITY（pub(crate)
+/// 不可引，逐值复制，库换轨须跟随）
+const SEG_ACTIVE_HOVER_MIX: f32 = 0.9;
+const SEG_ACTIVE_PRESSED_MIX: f32 = 0.8;
+
 /// 分段选择器（连体容器版，R3 视觉 P2-3：原两颗独立 seg_button 中缝 8px 不是
 /// Fluent 分段控件语义）——共享 1px 描边圆角容器 + 内嵌各段（active=accent 丸），
 /// 段间 2px。返回被点击段下标；无图标语义的段 glyph 传 None（§8.2/§8.6）
@@ -4073,9 +4080,15 @@ fn seg_control(ui: &mut egui::Ui, items: &[(Option<char>, &str)], active: usize)
         };
         let (fill, dy) = if is_active {
             if seg_resp.is_pointer_button_down_on() {
-                (theme::mix_colors(p.accent, egui::Color32::BLACK, 0.12), 1.0)
+                (
+                    theme::mix_colors(p.panel_bg, p.accent, SEG_ACTIVE_PRESSED_MIX),
+                    1.0,
+                )
             } else if seg_resp.hovered() {
-                (theme::mix_colors(p.accent, p.accent_fg, 0.10), 0.0)
+                (
+                    theme::mix_colors(p.panel_bg, p.accent, SEG_ACTIVE_HOVER_MIX),
+                    0.0,
+                )
             } else {
                 (p.accent, 0.0)
             }
