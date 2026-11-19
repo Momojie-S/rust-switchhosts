@@ -299,6 +299,18 @@ struct AddArgs {
     #[serde(default)]
     refresh_interval_sec: Option<u64>,
 }
+/// `Option<Option<u64>>` 手写解包（ue-feedback-chain 20-api §3）：纯 derive 下
+/// JSON null 经 deserialize_option 直接 visit_none，与缺字段不可区分——null 会
+/// 静默变「跳过」。字段在场必经本函数：null → Some(None)（显式清空）、数字 →
+/// Some(Some(n))（设置）；缺字段走 serde(default) → None（跳过），不经本函数。
+/// 仅 UpdateArgs 使用（AddArgs 的「无定时」由缺省承载，20-api §2）
+fn deserialize_opt_opt_u64<'de, D>(d: D) -> Result<Option<Option<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<u64>::deserialize(d)?))
+}
+
 #[derive(Deserialize)]
 struct UpdateArgs {
     id: String,
@@ -306,8 +318,8 @@ struct UpdateArgs {
     title: Option<String>,
     #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
-    refresh_interval_sec: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_opt_u64")]
+    refresh_interval_sec: Option<Option<u64>>,
 }
 #[derive(Deserialize)]
 struct RefreshArgs {
@@ -693,7 +705,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "update_entry",
             "Update entry settings",
-            "Partial update of one entry's settings: only the provided fields change. title works for both local and remote entries. url and refresh_interval_sec apply to remote entries only (passing them for a local entry is an error); url must start with http:// or https:// and interval must be >=60 seconds; changing the url clears last_refresh_ms so the new address is re-fetched shortly. MCP cannot clear an interval back to \"no schedule\" (no null channel; use the GUI preset \"off\" for that). Persists config and re-applies as usual (hosts content itself is unchanged until the next refresh for remote entries); if the managed block was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"applied\":true}. Fails with isError on empty/blank title, invalid url/interval, non-remote id for url/interval, missing id, or config persistence failure.",
+            "Partial update of one entry's settings: only the provided fields change. title works for both local and remote entries. url and refresh_interval_sec apply to remote entries only (passing them for a local entry is an error, a null refresh_interval_sec included); url must start with http:// or https:// and interval must be >=60 seconds; changing the url clears last_refresh_ms so the new address is re-fetched shortly. refresh_interval_sec is three-state: omit it to leave the interval unchanged, pass null to clear it (turns auto-refresh off, same as the GUI preset \"off\"), or pass a number >=60 to set it. Persists config and re-applies as usual (hosts content itself is unchanged until the next refresh for remote entries); if the managed block was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"applied\":true}. Fails with isError on empty/blank title, invalid url/interval, non-remote id for url/interval, missing id, or config persistence failure.",
             annotations(false, false, true, false),
             json!({
                 "type": "object",
@@ -702,7 +714,7 @@ fn tool_definitions() -> Vec<Value> {
                     "id": { "type": "string", "description": "Entry id as returned by list_entries" },
                     "title": { "type": "string", "description": "New display name, non-empty (applies to both local and remote entries)" },
                     "url": { "type": "string", "description": "New fetch url for remote entries, must start with http:// or https://" },
-                    "refresh_interval_sec": { "type": "integer", "minimum": 60, "description": "New refresh interval in seconds for remote entries, >=60" }
+                    "refresh_interval_sec": { "type": ["integer", "null"], "minimum": 60, "description": "New refresh interval in seconds for remote entries, >=60; null clears the interval (turns auto-refresh off); omit to leave unchanged" }
                 }
             }),
         ),
@@ -1133,11 +1145,30 @@ mod tests {
         assert_eq!(hn["type"], "array");
         assert_eq!(hn["minItems"], json!(1));
         assert_eq!(hn["maxItems"], json!(50));
-        // interval 在 schema 层就是 integer + minimum:60（与 state 层校验一致）
+        // update_entry interval 在 schema 层是三态 ["integer","null"] + minimum:60
+        // （null=清空通道，ue-feedback-chain 20-api §4 #1；与 state 层校验一致）
         let interval =
             by_name("update_entry")["inputSchema"]["properties"]["refresh_interval_sec"].clone();
-        assert_eq!(interval["type"], "integer");
+        assert_eq!(interval["type"], json!(["integer", "null"]));
         assert_eq!(interval["minimum"], json!(60));
+        // A3 schema 断言：属性 description 与工具 description 均带三态语义句，
+        // 且「无 null 通道」旧限制声明不残留（悬挂声明清零）
+        assert!(
+            interval["description"]
+                .as_str()
+                .unwrap()
+                .contains("null clears the interval"),
+            "update_entry schema 属性 description 应带 null 清空语义"
+        );
+        let upd_desc = by_name("update_entry")["description"].as_str().unwrap();
+        assert!(
+            !upd_desc.contains("no null channel"),
+            "update_entry description 不应残留「无 null 通道」旧限制声明"
+        );
+        assert!(
+            upd_desc.contains("pass null to clear"),
+            "update_entry description 应带三态语义句（null clears）"
+        );
         let interval =
             by_name("add_entry")["inputSchema"]["properties"]["refresh_interval_sec"].clone();
         assert_eq!(interval["type"], "integer");
@@ -1309,6 +1340,76 @@ mod tests {
         // 备份存在
         assert!(crate::store::config_dir().join("hosts.bak").exists());
         assert!(crate::store::config_dir().join("hosts.bak-first").exists());
+    }
+
+    /// update_entry refresh_interval_sec 三态端到端（ue-feedback-chain A3，20-api
+    /// §4 #5）：数字 → 设置；缺省 → 不动（MCP 老客户端零变化，20-api §5）；null →
+    /// 清空（手写解包通道 deserialize_opt_opt_u64——纯 derive 下 null 与缺字段不
+    /// 可区分，null 会静默变跳过）；local + null → isError（Some(None)=清空意图
+    /// 被既有校验拒绝，20-api §5 行为 delta 钉住）
+    #[tokio::test]
+    async fn t_update_entry_interval_null_clears() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut r1 = test_entry("r1", "remote-a", EntryKind::Remote, false, "");
+        r1.url = Some("http://x.test/hosts".to_string());
+        r1.refresh_interval_sec = Some(3600);
+        let app = test_app(vec![
+            r1,
+            test_entry("l1", "dev", EntryKind::Local, false, "127.0.0.1 dev.local"),
+        ]);
+        let r = router_for(&app);
+        let interval_of = |app: &App| {
+            app.read_state()
+                .entries
+                .iter()
+                .find(|e| e.id == "r1")
+                .unwrap()
+                .refresh_interval_sec
+        };
+
+        // 数字 → 设置
+        let (_, v) = call_tool(
+            &r,
+            "update_entry",
+            json!({ "id": "r1", "refresh_interval_sec": 600 }),
+        )
+        .await;
+        let (is_err, _) = tool_payload(&v);
+        assert!(!is_err);
+        assert_eq!(interval_of(&app), Some(600), "数字应设置间隔");
+
+        // 缺省 → 不动（serde default → None = 跳过）
+        let (_, v) = call_tool(&r, "update_entry", json!({ "id": "r1" })).await;
+        let (is_err, _) = tool_payload(&v);
+        assert!(!is_err);
+        assert_eq!(interval_of(&app), Some(600), "缺省应跳过不动");
+
+        // null → 清空（手写解包通道：Some(None)；机械中间态下被忽略 → 本断言跑红）
+        let (_, v) = call_tool(
+            &r,
+            "update_entry",
+            json!({ "id": "r1", "refresh_interval_sec": null }),
+        )
+        .await;
+        let (is_err, _) = tool_payload(&v);
+        assert!(!is_err);
+        assert_eq!(
+            interval_of(&app),
+            None,
+            "null 应显式清空间隔（关闭自动刷新）"
+        );
+
+        // local + null → isError（非 remote 拒改 interval 字段的既有校验语义）
+        let (_, v) = call_tool(
+            &r,
+            "update_entry",
+            json!({ "id": "l1", "refresh_interval_sec": null }),
+        )
+        .await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(is_err, "local 条目 + null 必须 isError");
+        assert!(payload["error"].as_str().unwrap().contains("remote"));
     }
 
     #[tokio::test]

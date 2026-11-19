@@ -1103,6 +1103,11 @@ impl UiApp {
                     Sense::CLICK | Sense::DRAG,
                 );
                 if drag.drag_started_by(egui::PointerButton::Primary) {
+                    // 最大化态拖拽标题栏 = 先还原再拖（ui-style.md :456-457 正典
+                    // 承诺兑现，F6/I5——实现此前只有 StartDrag，最大化态拖不动）
+                    if maximized {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+                    }
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
                 if drag.double_clicked() {
@@ -1210,9 +1215,13 @@ impl UiApp {
                 theme_btn
                     .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
                 if theme_btn.clicked() {
-                    let target = match pref {
-                        ThemePref::Dark => ThemePref::Light,
-                        ThemePref::Light | ThemePref::System => ThemePref::Dark,
+                    // §8.3「按实际显示主题取反」（C2 根治，D2）：target 锚显示
+                    // 主题而非偏好——图标/tooltip 亦按显示主题，点击目标与承诺
+                    // 一致；结果恒为显式 Dark/Light（快切后 pref 不再停留
+                    // System，「回到跟随」只能经设置弹窗重选，与现状一致）
+                    let target = match ctx.theme() {
+                        egui::Theme::Dark => ThemePref::Light,
+                        egui::Theme::Light => ThemePref::Dark,
                     };
                     // 视图侧立即应用；持久化走 pending 防抖（与设置弹窗同缓冲，
                     // 直接 spawn 会在 pending 未提交时被其旧 theme 回写覆盖——
@@ -2515,6 +2524,25 @@ impl UiApp {
                         theme::text_edit_with_hint(ui, &mut dlg.url, "https://…")
                     });
                 });
+                // URL 变更提示（§8.5 :586-588 正典承诺兑现，F7/I6）：编辑 remote
+                // 且 URL ≠ 原值（trim 后比较，r1-M6）→ muted 提示句；原值从
+                // entries 读（新建无原值无提示）
+                if !creating {
+                    let original = dlg
+                        .edit_id
+                        .as_deref()
+                        .and_then(|id| self.current_entry(id))
+                        .and_then(|e| e.url.clone());
+                    if let Some(orig) = original {
+                        if dlg.url.trim() != orig.trim() {
+                            ui.label(
+                                egui::RichText::new("URL 已变更，保存后自动拉取新地址")
+                                    .size(11.0)
+                                    .color(p.text_muted),
+                            );
+                        }
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_min_width(96.0);
@@ -2611,13 +2639,22 @@ impl UiApp {
                             ));
                         }
                     }
-                    if ui.button("取消").clicked() {
+                    // 保存中锁窗（F4/I2）：取消钮 disabled——「已取消的修改
+                    // 实际生效 / 失败被吞」双泄漏堵点之一
+                    if ui
+                        .add_enabled(!dlg.save_in_flight, egui::Button::new("取消"))
+                        .clicked()
+                    {
                         ui.close();
                     }
                 });
             });
         });
-        let close = res.should_close();
+        // 保存中锁窗（F4/I2）：Esc / 点烟层统一走 Modal should_close 汇聚点
+        //（egui 0.37 modal.rs:151-163——Esc 经 consume_key 亦达此处），
+        // in-flight 期门控即堵死全部被动关闭通道；保存完成恢复（成功关 /
+        // 失败留窗红字，poll_edit_save_result 既有链路）
+        let close = !dlg.save_in_flight && res.should_close();
         if let Some((title, kind, url, interval)) = save {
             // 保存失败留在弹窗（§8.5，对齐删除弹窗 result 回传模式）：
             // in-flight 禁保存钮，结果由 poll_edit_save_result 消费
@@ -2631,7 +2668,9 @@ impl UiApp {
                 let id = id.clone();
                 let t = Some(title);
                 let u = (kind == EntryKind::Remote).then_some(url);
-                let i = (kind == EntryKind::Remote).then_some(interval).flatten();
+                // 三态（ue-feedback-chain 20-api §2）：remote 时 dlg.interval=None
+                // = 显式清空（「关闭」终于生效）；local 传 None=跳过
+                let i = (kind == EntryKind::Remote).then_some(dlg.interval);
                 self.spawn(async move {
                     let r = match app
                         .update_entry(&id, t, u, i, crate::apply::ConflictPolicy::Ask)
@@ -3049,7 +3088,9 @@ impl UiApp {
     }
 
     /// 「验证解析」标题行按钮（local 与 remote 共用）：in_flight 显示等尺寸
-    /// 进度环占位（行高不跳，§8.4 刷新钮同款）
+    /// 进度环占位（行高不跳，§8.4 刷新钮同款）；他条目验证中（全局单飞）→
+    /// disabled + 指因提示常驻（F3/D3——替换原点击帧瞬态红字：一帧即逝 =
+    /// 无反馈）
     fn draw_verify_button(&mut self, ui: &mut egui::Ui, entry_id: &str, content: String) {
         let busy = {
             let g = self.verify_in_flight.lock().expect("verify_in_flight");
@@ -3067,15 +3108,16 @@ impl UiApp {
             );
             let ring_resp = theme::progress_ring(&mut slot, None, 16.0);
             theme::tooltip(&ring_resp, "正在验证解析…");
-        } else if ui.button("验证解析").clicked() {
+        } else {
             let global_busy = self.verify_in_flight.lock().expect("verify_in_flight").is_some();
+            let btn = ui.add_enabled(!global_busy, egui::Button::new("验证解析"));
             if global_busy {
-                // 其他条目正在验证：全局单飞，本条目暂不可发起（显式反馈不静默）
-                ui.colored_label(
-                    theme::palette(ui.ctx().theme()).text_muted,
-                    "（另一条目验证中…）",
-                );
-            } else {
+                // 全局单飞指因（F3/D3）走 egui 原生 disabled 档 hover 提示：
+                // fluent2 tooltip() 的 open 条件 resp.enabled() 硬门禁，
+                // disabled 钮永不弹（库仓零触碰约束），on_disabled_hover_text
+                // 是 egui 官方 disabled 提示通道
+                btn.on_disabled_hover_text("另一条目验证中…");
+            } else if btn.clicked() {
                 self.spawn_verify(entry_id.to_string(), content);
             }
         }
@@ -3866,6 +3908,22 @@ impl UiApp {
                             }
                         }); // card_frame「系统」
                     }); // ScrollArea 内容体
+                    // 设置保存失败/热键失败就地红字（F5 修订 ui-style.md §8.6，
+                    // 原「失败进状态栏」在烟层后不可见且 10s 过期）：两源在场时
+                    // 各占一行独立呈现——settings_save_error 由 state 层
+                    // update_settings 置位/清除（收口其内部），hotkey_error 沿用
+                    // 热键线程既有生命周期，此处只读呈现；ScrollArea 外常驻可见
+                    //（滚动区内会被顶出视口，失去「就地」意义）；状态栏保留为
+                    // 弹窗已关时的兜底（既有 ErrorSink 链路不变）
+                    {
+                        let st = self.app.read_state();
+                        if let Some(err) = &st.settings_save_error {
+                            ui.colored_label(p.danger, err);
+                        }
+                        if let Some(err) = &st.hotkey_error {
+                            ui.colored_label(p.danger, err);
+                        }
+                    }
             });
             if changed {
                 *at = Instant::now();
@@ -4874,6 +4932,93 @@ mod snapshot_tests {
         assert!(
             (h.ctx.zoom_factor() - 1.25).abs() < f32::EPSILON,
             "immediate_scale 应即时生效（zoom_factor 佐证）"
+        );
+    }
+
+    // ---- interval 清空通道（change 2026-11-20-ue-feedback-chain A2）-----------
+
+    /// C1 复现原路径（断言先行三步法 T1b）：remote 弹窗选「关闭」预设 → 保存 →
+    /// state 真实清空（读回 None）+ 重开弹窗回显「关闭」预设项。T1a 机械中间态
+    /// 下 Some(None) 被 update_entry 忽略 → state 清空断言跑红（清空不生效），
+    /// T1c 转终态后转绿。url 用 127.0.0.1:1（保存成功触发的立即首拉秒拒连，
+    /// 不触外网、不影响断言）；守卫注入双份（guard_no_apply 先例）
+    #[tokio::test]
+    async fn t_edit_dialog_remote_off_preset_clears_interval() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![remote_entry(
+                "r1",
+                "GitHub 加速",
+                "http://127.0.0.1:1/hosts",
+                Some(3600),
+            )],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.state_mut().edit_dialog = Some(EditDialog {
+            edit_id: Some("r1".to_string()),
+            title: "GitHub 加速".to_string(),
+            kind: EntryKind::Remote,
+            url: "http://127.0.0.1:1/hosts".to_string(),
+            interval: Some(3600),
+            interval_custom_label: None,
+            error: None,
+            save_in_flight: false,
+        });
+        h.step();
+        h.step(); // Modal sizing 收敛后再交互
+        // 开层 → 选「关闭」预设（预设项 label 专有唯一）
+        h.get_by_role_and_label(egui::Role::ComboBox, "1 小时")
+            .click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::MenuItem, "关闭（不自动刷新）")
+            .click();
+        h.run();
+        h.run(); // 关闭类双帧收敛（r4-M2）
+        {
+            let dlg = h.state().edit_dialog.as_ref().expect("编辑弹窗应保持开");
+            assert_eq!(
+                dlg.interval, None,
+                "选「关闭」应把弹窗 interval 翻转为 None"
+            );
+            assert!(dlg.interval_custom_label.is_none(), "选预设应清自定义标签");
+        }
+        // 保存 → 确定性轮询（r3-M5）：yield_now+run 循环至 edit_dialog 关
+        h.get_by_role_and_label(egui::Role::Button, "保存").click();
+        for _ in 0..100 {
+            if h.state().edit_dialog.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            h.run();
+        }
+        assert!(
+            h.state().edit_dialog.is_none(),
+            "轮询上限 100 次超限：保存未完成、编辑弹窗未关"
+        );
+        // C1 根治断言：state 真实清空（机械中间态下 interval 仍 Some(3600) → 红跑）
+        let st = h.state().app.read_state();
+        let saved = st
+            .entries
+            .iter()
+            .find(|e| e.id == "r1")
+            .expect("remote 条目应仍在场");
+        assert_eq!(
+            saved.refresh_interval_sec, None,
+            "选「关闭」保存后 interval 应真实清空（C1 根治）"
+        );
+        drop(st);
+        // C1 症状断言：重开弹窗刷新间隔回显「关闭」预设项（缺陷症状=重开显示旧值）
+        h.state_mut().open_edit_dialog(Some("r1"));
+        h.step();
+        h.step();
+        assert!(
+            h.query_by_role_and_label(egui::Role::ComboBox, "关闭（不自动刷新）")
+                .is_some(),
+            "重开弹窗刷新间隔应回显「关闭」预设项"
         );
     }
 
@@ -7086,5 +7231,377 @@ mod snapshot_tests {
         );
         // A3：动态 format! 文案逐字符一致
         h.get_by_label("端口被占用（状态栏同步显示，5s 自动重试）");
+    }
+
+    // ---- ue-feedback-chain 阶段 2（F2-F7，2026-11-20）------------------------
+    // A4/A5/A6/A7/A9 断言（40-acceptance §A）。F2/F4 系修 bug = 断言先行
+    //（三步法：T2/T4 红跑留档 .temp/t2-red.log、.temp/t4-red.log，语义红
+    // 非编译错），F3/F5/F7 接线类随实现钉断言。
+
+    /// 烟层点击（模态内容 rect 外）：PointerMoved 落位 + press/release 同帧
+    /// 成对（kittest Node::click 同款事件序列）；A6 三关闭通道断言专用
+    fn backdrop_click(h: &mut egui_kittest::Harness<'static, UiApp>, pos: egui::Pos2) {
+        let events = &mut h.input_mut().events;
+        events.push(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            });
+        }
+    }
+
+    /// A4（F2 断言先行 T2b）：C2 复现——pref=System + 显示 Dark 下点击主题
+    /// 快切钮 → 应按**显示主题**取反落盘显式 Light（图标/tooltip 已按显示
+    /// 主题承诺「切换到浅色」，正典 §8.3「按实际显示主题取反」）；画面同帧
+    /// 转浅色。现状 target 按 pref 取反（System→Dark）与显示相同 = 画面零
+    /// 变化 → 断言红（语义红非编译错）。Light 分支（pref=Light + 显示
+    /// Light → 显式 Dark）双向钉（现状恰已正确，防修复回归）。
+    #[tokio::test]
+    async fn t_theme_flip_system_pref_inverts_by_display_theme() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        // System 分支（C2 主战场）：app_harness 把 System 钉为显示 Dark
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::System,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        assert_eq!(
+            h.ctx.theme(),
+            egui::Theme::Dark,
+            "前置：System 偏好 harness 应钉显示 Dark"
+        );
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, "切换到浅色主题")
+                .is_some(),
+            "前置：显示 Dark 下快切钮应承诺「切换到浅色主题」"
+        );
+        h.get_by_role_and_label(egui::Role::Button, "切换到浅色主题")
+            .click();
+        h.run();
+        assert_eq!(
+            h.state().applied_theme,
+            ThemePref::Light,
+            "A4：点击应按显示主题取反落盘显式 Light（C2：现状按 pref 取反落 Dark）"
+        );
+        let pending = &h
+            .state()
+            .pending_settings
+            .as_ref()
+            .expect("A4：主题快切应写 pending_settings（持久化防抖缓冲）")
+            .0;
+        assert_eq!(
+            pending.theme, ThemePref::Light,
+            "A4：pending.theme 应落显式 Light（快切后偏好不再停留 System，D2）"
+        );
+        assert_eq!(
+            h.ctx.theme(),
+            egui::Theme::Light,
+            "A4：画面应转浅色（显示主题翻转——C2 症状「画面零变化」的反面）"
+        );
+        // Light 分支：pref=Light + 显示 Light 下点击 → 显式 Dark（双向钉）
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Light,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        assert_eq!(
+            h.ctx.theme(),
+            egui::Theme::Light,
+            "前置：Light 偏好 harness 应钉显示 Light"
+        );
+        h.get_by_role_and_label(egui::Role::Button, "切换到深色主题")
+            .click();
+        h.run();
+        assert_eq!(
+            h.state().applied_theme,
+            ThemePref::Dark,
+            "A4：Light+Light 分支点击应落显式 Dark"
+        );
+        assert_eq!(h.ctx.theme(), egui::Theme::Dark, "A4：画面应转深色");
+    }
+
+    /// A6（F4 断言先行 T4b）：保存中三关闭通道逐一 + 完成恢复。注入
+    /// save_in_flight=true（in-flight 持态不经真实异步链，确定性）：① Esc
+    /// 不关 ② 点烟层不关（两通道同走 Modal should_close 汇聚点）③ 取消钮
+    /// disabled（点击也不关）；注入失败结果消费后恢复——红字留窗、in_flight
+    /// 复位、取消钮回可用、Esc 回复可关。现状无门控：Esc/烟层即关弹窗 →
+    /// 断言红（语义红非编译错，.temp/t4-red.log 留档）。
+    #[tokio::test]
+    async fn t_edit_dialog_save_in_flight_locks_all_close_channels() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.state_mut().edit_dialog = Some(EditDialog {
+            edit_id: Some("a1".to_string()),
+            title: "开发环境".to_string(),
+            kind: EntryKind::Local,
+            url: String::new(),
+            interval: None,
+            interval_custom_label: None,
+            error: None,
+            save_in_flight: true,
+        });
+        h.step();
+        h.step(); // Modal sizing 收敛后再交互（conflict-modal 先例）
+        // ① Esc 不关（egui Modal should_close 统一通道）
+        h.key_press(egui::Key::Escape);
+        h.run();
+        h.run(); // 关闭类双帧收敛
+        assert!(
+            h.state().edit_dialog.is_some(),
+            "A6：保存中 Esc 不应关弹窗（in-flight 关闭泄漏——现状 should_close 无门控即关）"
+        );
+        // ② 点烟层不关（模态内容 rect 外左缘中部——烟层全窗覆盖）
+        backdrop_click(&mut h, egui::pos2(15.0, 400.0));
+        h.run();
+        h.run();
+        assert!(
+            h.state().edit_dialog.is_some(),
+            "A6：保存中点烟层不应关弹窗（烟层点击同走 should_close）"
+        );
+        // ③ 取消钮 disabled（可点感消失）
+        assert!(
+            h.query(
+                egui_kittest::kittest::By::new()
+                    .role(egui::Role::Button)
+                    .label("取消")
+                    .predicate(|n| n.is_disabled()),
+            )
+            .is_some(),
+            "A6：保存中取消钮应 disabled"
+        );
+        h.get_by_role_and_label(egui::Role::Button, "取消").click();
+        h.run();
+        h.run();
+        assert!(
+            h.state().edit_dialog.is_some(),
+            "A6：保存中点取消不应关弹窗（disabled 钮点击空过）"
+        );
+        // 保存完成恢复（失败路径）：注入失败结果 → poll 消费（确定性轮询
+        // r3-M5 家规）→ 红字留窗、in_flight 复位
+        *h.state_mut().edit_save_result.lock().expect("edit_save_result") =
+            Some(("a1".to_string(), Some("boom".to_string())));
+        for _ in 0..100 {
+            if h
+                .state()
+                .edit_dialog
+                .as_ref()
+                .is_none_or(|d| !d.save_in_flight)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+            h.run();
+        }
+        assert!(
+            h.state()
+                .edit_dialog
+                .as_ref()
+                .is_some_and(|d| !d.save_in_flight),
+            "A6：失败结果消费后 in_flight 应复位（轮询上限 100 次超限）"
+        );
+        assert!(
+            h.query_by_label("保存失败：boom").is_some(),
+            "A6：保存失败红字应留弹窗在场（失败回显承诺）"
+        );
+        // 恢复：取消钮回可用
+        assert!(
+            h.query(
+                egui_kittest::kittest::By::new()
+                    .role(egui::Role::Button)
+                    .label("取消")
+                    .predicate(|n| !n.is_disabled()),
+            )
+            .is_some(),
+            "A6：保存完成后取消钮应恢复可用"
+        );
+        // Esc 回复可关
+        h.key_press(egui::Key::Escape);
+        h.run();
+        h.run();
+        assert!(
+            h.state().edit_dialog.is_none(),
+            "A6：保存完成后 Esc 应回复关窗"
+        );
+    }
+
+    /// A5（F3）：全局单飞期他条目验证钮 disabled（可点感消失）+ 指因 tooltip
+    /// 在场；busy 解除后恢复可点且提示不再在场（原瞬态 label 分支已删）。
+    /// tooltip 载体 = egui 原生 on_disabled_hover_text（fluent2 tooltip()
+    /// open 条件 resp.enabled() 硬门禁，disabled 钮不弹 fluent 档——见
+    /// draw_verify_button 注释）；delay=0 置零落位随家规（app 构造后，
+    /// t_tooltip 系 r2-I-2 先例）。
+    #[tokio::test]
+    async fn t_verify_button_disabled_with_reason_while_other_busy() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![
+                local_entry("a1", "开发环境", "127.0.0.1 dev.local", true),
+                local_entry("a2", "测试环境", "127.0.0.2 test.local", true),
+            ],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        // 他条目验证中（全局单飞占用者 = a2 ≠ 选中 a1）；不点真实 spawn
+        //（resolve 走真 DNS，A5 只断按钮态不触网）
+        h.state_mut().selected_id = Some("a1".to_string());
+        *h.state_mut().verify_in_flight.lock().expect("verify_in_flight") =
+            Some("a2".to_string());
+        h.ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        h.step();
+        // disabled（可点感消失）
+        assert!(
+            h.query(
+                egui_kittest::kittest::By::new()
+                    .role(egui::Role::Button)
+                    .label("验证解析")
+                    .predicate(|n| n.is_disabled()),
+            )
+            .is_some(),
+            "A5：他条目验证中本条目验证钮应 disabled"
+        );
+        // hover → 指因 tooltip 在场
+        let rect = h
+            .get_by_role_and_label(egui::Role::Button, "验证解析")
+            .rect();
+        h.hover_at(rect.center());
+        h.run();
+        h.get_by_label("另一条目验证中…");
+        assert!(
+            h.query_by_role(egui::Role::Tooltip).is_some(),
+            "A5：disabled 期 hover 应显指因弹层（Role::Tooltip 在场）"
+        );
+        // busy 解除 → 恢复可点，指因提示不再在场（瞬态 label 分支已删、
+        // tooltip 只挂 disabled 档）
+        *h.state_mut().verify_in_flight.lock().expect("verify_in_flight") = None;
+        h.step();
+        assert!(
+            h.query(
+                egui_kittest::kittest::By::new()
+                    .role(egui::Role::Button)
+                    .label("验证解析")
+                    .predicate(|n| !n.is_disabled()),
+            )
+            .is_some(),
+            "A5：busy 解除后验证钮应恢复可点"
+        );
+        h.hover_at(rect.center());
+        h.run();
+        assert!(
+            h.query_by_label("另一条目验证中…").is_none(),
+            "A5：恢复后不应再有指因提示"
+        );
+    }
+
+    /// A7（F5 渲染断言）：状态注入 settings_save_error + hotkey_error → 设置
+    /// 弹窗打开 → 两源红字各占一行在场可读；hotkey_error 只读呈现（渲染不
+    /// 清除，生命周期归热键线程）；settings_save_error 清空后其错误行消失而
+    /// 热键行保留（分源独立投影）。逻辑断言（DI 桩 + 清除规则）归 state.rs
+    /// t_update_settings_save_error_lifecycle。
+    #[tokio::test]
+    async fn t_settings_dialog_error_lines_two_sources_in_place() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        h.state_mut().app.write_state().settings_save_error =
+            Some("开机自启切换失败（settings 已保存）: schtasks 拒绝".to_string());
+        h.state_mut().app.write_state().hotkey_error =
+            Some("热键注册失败: 已被占用".to_string());
+        inject_settings(&mut h, 0.9);
+        h.step();
+        h.step(); // Modal sizing 收敛（conflict-modal 先例）
+        assert!(
+            h.query_by_label("开机自启切换失败（settings 已保存）: schtasks 拒绝")
+                .is_some(),
+            "A7：settings_save_error 红字应就地显于弹窗底部"
+        );
+        assert!(
+            h.query_by_label("热键注册失败: 已被占用").is_some(),
+            "A7：hotkey_error 应同场独立行呈现"
+        );
+        // 只读呈现：弹窗渲染不清热键源（生命周期归热键线程，A7 不强改）
+        assert!(
+            h.state().app.read_state().hotkey_error.is_some(),
+            "A7：弹窗呈现不得清 hotkey_error（只读呈现）"
+        );
+        // 保存源清空 → 其错误行消失，热键行保留（分源独立）
+        h.state_mut().app.write_state().settings_save_error = None;
+        h.step();
+        assert!(
+            h.query_by_label("开机自启切换失败（settings 已保存）: schtasks 拒绝")
+                .is_none(),
+            "A7：settings_save_error 清除后错误行应消失"
+        );
+        assert!(
+            h.query_by_label("热键注册失败: 已被占用").is_some(),
+            "A7：热键源不受保存源清除影响（分源独立）"
+        );
+    }
+
+    /// A9（F7）：编辑 remote 且 URL ≠ 原值（trim 后比较，r1-M6）→ muted
+    /// 提示句在场；未变 / 仅空白差 → 不显示。原值从 entries 读（r1 夹具
+    /// url 为基准）；新建无原值无提示。
+    #[tokio::test]
+    async fn t_edit_dialog_url_changed_hint() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![remote_entry(
+                "r1",
+                "GitHub 加速",
+                "https://example.com/hosts",
+                Some(90),
+            )],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        // 未变：注入原值 → 无提示
+        inject_edit_dialog(&mut h, Some(90), None);
+        h.step();
+        h.step(); // Modal sizing 收敛（conflict-modal 先例）
+        assert!(
+            h.query_by_label("URL 已变更，保存后自动拉取新地址").is_none(),
+            "A9：URL 未变不应显示提示"
+        );
+        // 变更：改 URL → 提示在场
+        h.state_mut().edit_dialog.as_mut().expect("弹窗在场").url =
+            "https://other.example.com/hosts".to_string();
+        h.step();
+        assert!(
+            h.query_by_label("URL 已变更，保存后自动拉取新地址").is_some(),
+            "A9：URL 变更应显示 muted 提示句（§8.5 :586-588 承诺）"
+        );
+        // trim 语义：仅空白差 ≠ 变更 → 提示消失
+        h.state_mut().edit_dialog.as_mut().expect("弹窗在场").url =
+            "  https://example.com/hosts  ".to_string();
+        h.step();
+        assert!(
+            h.query_by_label("URL 已变更，保存后自动拉取新地址").is_none(),
+            "A9：trim 后相等不算变更（仅空白差无提示）"
+        );
     }
 }

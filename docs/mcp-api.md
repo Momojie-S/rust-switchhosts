@@ -77,7 +77,7 @@
   - `destructiveHint=true`：仅 delete_entry（物理删除不可恢复；其余写工具均为覆盖式可逆更新 → false，与官方 filesystem server 先例一致）
   - `idempotentHint=true`：同参重复调用无额外副作用者。delete_entry 重复调用第二次即「条目不存在」错误 → false；唯一另一 false 是 add_entry（重复调用新增重复条目）
   - `openWorldHint=true`：refresh_remote（访问条目 url 指向的外部世界）与 resolve_hostnames（系统解析器触达外部 DNS）
-- **inputSchema**：无参数工具用官方推荐形式 `{"type":"object","additionalProperties":false}`；所有属性带 `description`；`refresh_interval_sec` 声明为 `integer` + `minimum:60`（与 state 层校验一致，interval 本就是整数秒）
+- **inputSchema**：无参数工具用官方推荐形式 `{"type":"object","additionalProperties":false}`；所有属性带 `description`；update_entry 的 `refresh_interval_sec` 声明为 `["integer","null"]` + `minimum:60`（三态：缺省=不修改 / null=清空 / 数字=设置；与 state 层校验一致，interval 本就是整数秒）；add_entry 的 `refresh_interval_sec` 声明为 `integer` + `minimum:60`（「无定时」由缺省承载，无 null 通道）
 - **`outputSchema`/`structuredContent` 未启用（有意为之）**：规范为可选；本 server 所有返回本就是 text 内 JSON 字符串（单一形状，错误/成功同构），引入 structuredContent 需保证全部错误路径过 schema，收益不抵复杂度；将来需要再开
 
 ### 3.1 工具与元数据表（v0.5：11 工具）
@@ -96,7 +96,7 @@
 | 8 | `refresh_remote` ✍ | Refresh remote entries | idem / openWorld | `id?: string` | 缺省刷新全部 remote 条目；`{"refreshed":[...],"failed":[...]}`；failed 非空时 isError=true 并带详情，refreshed 条目仍生效；单次拉取 10MB / 30s 上限 |
 | 9 | `get_system_hosts` | Get system hosts file | RO / idem | 无 | `{"path":"C:\\Windows\\System32\\drivers\\etc\\hosts","content":"<全文>"}` |
 | 10 | `apply_hosts` ✍ | Force apply to system hosts | idem | 无 | 强制重渲染写入；`{"bytes_written","backup_path","legacy_stripped","invalid_lines"}`（invalid_lines=合并后全文可疑行数，提示性） |
-| 11 | `update_entry` ✍ | Update entry settings | idem | `id: string, title?: string, url?: string, refresh_interval_sec?: integer(≥60)` | 部分更新（仅传的字段生效）：title 通吃两种 kind（空/纯空白 → isError，与 add_entry 同规则）；url/refresh_interval_sec 仅 remote（local 传 url → isError）；url 须 http/https、interval ≥ 60（**state 层单点校验**）；**url 变更时清空 `last_refresh_ms`**（复用 30s 内补拉语义拉新地址，旧缓存正文保留渲染至补拉成功）；MCP 无法把 interval 清空为「关闭」（无 null 通道，description 注明该限制——GUI 预设有「关闭」，已知不对称）；`{"id","applied":true}` |
+| 11 | `update_entry` ✍ | Update entry settings | idem | `id: string, title?: string, url?: string, refresh_interval_sec?: integer(≥60)|null` | 部分更新（仅传的字段生效）：title 通吃两种 kind（空/纯空白 → isError，与 add_entry 同规则）；url/refresh_interval_sec 仅 remote（local 传 url → isError）；url 须 http/https、interval ≥ 60（**state 层单点校验**）；**url 变更时清空 `last_refresh_ms`**（复用 30s 内补拉语义拉新地址，旧缓存正文保留渲染至补拉成功）；`refresh_interval_sec` 三态——缺省=不修改 / null=显式清空（关闭自动刷新，与 GUI「关闭」预设同语义）/ 数字=设置；local 条目传 null 同样按「提供了 interval 字段」拒绝 → isError（2026-11-20 前的静默忽略系缺陷，与 GUI「关闭」无效同源，一并治愈）；`{"id","applied":true}` |
 
 > annotations 列缩写：RO=readOnlyHint=true，idem=idempotentHint=true，destructive=destructiveHint=true，openWorld=openWorldHint=true。全部工具均携带完整四项 hint，表中只标关键项（未标字段的取值以 tools/list 返回为准）。
 >
@@ -144,7 +144,7 @@ curl -s http://127.0.0.1:17877/mcp -H 'Content-Type: application/json' -d '{"jso
 | 测试 | 场景 |
 |---|---|
 | t_initialize_echo | 协议版本回显；未给时缺省；serverInfo.title 与 instructions 存在且内容引导先 list_entries |
-| t_tools_list_schema | 11 个工具齐全（无 restore_entry）；SEP-986 命名字符集；每工具 title/annotations 四项 hint/描述长度；只读、destructive、openWorld 的 hint 值逐一断言；**idempotentHint 逐值断言**（delete_entry=false、add_entry=false、update_entry=true、其余写工具=true）；无参工具（list_entries/get_system_hosts/apply_hosts）schema 为官方推荐形式且**不含已移除参数**；带参工具属性全带 description；interval 的 integer+minimum:60；initialize instructions **不含 trashcan/restore_entry 字样** |
+| t_tools_list_schema | 11 个工具齐全（无 restore_entry）；SEP-986 命名字符集；每工具 title/annotations 四项 hint/描述长度；只读、destructive、openWorld 的 hint 值逐一断言；**idempotentHint 逐值断言**（delete_entry=false、add_entry=false、update_entry=true、其余写工具=true）；无参工具（list_entries/get_system_hosts/apply_hosts）schema 为官方推荐形式且**不含已移除参数**；带参工具属性全带 description；update_entry interval 的 ["integer","null"]+minimum:60 与三态 description（「无 null 通道」旧声明不残留）/ add_entry interval 的 integer+minimum:60；initialize instructions **不含 trashcan/restore_entry 字样** |
 | t_call_dispatch_and_apply_chain | 每个工具走通分发；真实文件 store（testutil 重定向），验证 MCP 返回值与 hosts 文件内容对应、备份与幂等 |
 | t_refresh_remote_via_local_http | 本地 axum 内容服务器 → 刷新 → 自动 apply 全链路（无 id 与带 id 两种参数） |
 | t_call_error_paths | entry 不存在 / remote 只读拒绝 → isError；参数缺失、参数类型错误、未知工具名 → -32602；refresh 单条目失败 → isError + failed 详情 |
@@ -152,6 +152,7 @@ curl -s http://127.0.0.1:17877/mcp -H 'Content-Type: application/json' -d '{"jso
 | t_content_preview_truncation | content_preview 截断到 200 字符 |
 | t_delete_hard_delete | 物理删除全链：删除 → hosts 区块移除 → list 不再出现 → 重复删除 isError「条目不存在」→ delete_entry 无 permanent 参数（schema 断言） |
 | t_update_entry_partial | update_entry 部分更新：只传 title（local 条目也生效）；url/interval（remote）；local 传 url → isError；不传字段不变化 |
+| t_update_entry_interval_null_clears | interval 三态端到端：数字 → 设置；缺省 → 不动；null → 清空（手写解包通道）；local + null → isError（2026-11-20 ue-feedback-chain） |
 | t_resolve_hostnames | localhost 解析（尊重 hosts）、无效域名 error（isError=false）、去重 |
 | t_resolve_hostnames_empty_is_32602 | 空 hostnames 数组（违反 minItems:1）→ -32602 JSON-RPC error，非 isError（审计 I-2 修复） |
 | t_resolve_hostnames_schema_limits | >50 截断到 50（服务端兜底） |

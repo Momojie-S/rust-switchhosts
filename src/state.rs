@@ -197,6 +197,12 @@ pub struct AppState {
     /// 导入失败」反馈；用户 ✕ 关闭即清 None。本次会话常驻，不跨会话。
     /// 运行时字段，不入盘
     pub startup_notice: Option<store::StartupLoad>,
+    /// 设置保存失败就地反馈（ue-feedback-chain F5）：update_settings 失败
+    /// （persist / 自启链）置位、成功清除，置位/清除收口在其内部（最新失败
+    /// 覆盖旧文案）；设置弹窗底部红字呈现，状态栏保留为弹窗已关时的兜底。
+    /// 热键失败不入此源（hotkey_error 自有生命周期，弹窗分源只读呈现）。
+    /// 运行时字段，不入盘
+    pub settings_save_error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -228,8 +234,18 @@ pub struct App {
     pub tokio: tokio::runtime::Handle,
     pub client: reqwest::Client,
     pub settings_tx: watch::Sender<Settings>,
+    /// 自启切换注入缝（ue-feedback-chain F5/D6）：update_settings 宿主，默认
+    /// `default_autostart_runner`（win::set_autostart 包装）；测试同 crate 直改
+    /// 字段注入失败桩（fn 指针 Copy+Send+Sync，Clone 派生不受影响）
+    pub(crate) autostart_runner: fn(bool) -> Result<(), String>,
     /// 进程内写管线互斥（persist 与 apply 全部经由它串行化）
     io_gate: Arc<Mutex<()>>,
+}
+
+/// F5 DI 默认实现：schtasks 直跑路径（win::set_autostart 包装，错误链转
+/// String 与 update_settings 的错误口径一致）
+fn default_autostart_runner(enabled: bool) -> Result<(), String> {
+    crate::win::set_autostart(enabled).map_err(|e| format!("{e:#}"))
 }
 
 impl App {
@@ -254,6 +270,7 @@ impl App {
             pending_conflict: None,
             conflict_dismissed: false,
             startup_notice: None,
+            settings_save_error: None,
         };
         Self {
             state: Arc::new(RwLock::new(state)),
@@ -261,6 +278,7 @@ impl App {
             tokio,
             client,
             settings_tx,
+            autostart_runner: default_autostart_runner,
             io_gate: Arc::new(Mutex::new(())),
         }
     }
@@ -623,15 +641,16 @@ impl App {
 
     /// 部分更新条目配置（GUI ✏ 配置弹窗与 MCP `update_entry` 共用；**仅传的字段
     /// 生效**）：title 通吃两种 kind；url/refresh_interval_sec 仅 remote。
-    /// url 须 http/https、interval ≥ 60、title 空拒绝——state 层单点校验。
-    /// url 变更 → 清空 `last_refresh_ms`（复用 30s 内补拉语义拉新地址，
-    /// ui-style.md §8.5 / mcp-api.md §3.1 #11）
+    /// interval 三态：None=未提供跳过 / Some(None)=显式清空（关闭自动刷新）/
+    /// Some(Some(s))=设置。url 须 http/https、interval ≥ 60、title 空拒绝——
+    /// state 层单点校验。url 变更 → 清空 `last_refresh_ms`（复用 30s 内补拉
+    /// 语义拉新地址，ui-style.md §8.5 / mcp-api.md §3.1 #11）
     pub async fn update_entry(
         &self,
         id: &str,
         title: Option<String>,
         url: Option<String>,
-        refresh_interval_sec: Option<u64>,
+        refresh_interval_sec: Option<Option<u64>>,
         policy: apply::ConflictPolicy,
     ) -> std::result::Result<apply::ApplyReport, String> {
         if let Some(t) = &title {
@@ -644,7 +663,7 @@ impl App {
                 return Err("url 须以 http:// 或 https:// 开头".to_string());
             }
         }
-        if let Some(sec) = refresh_interval_sec {
+        if let Some(Some(sec)) = refresh_interval_sec {
             if sec < 60 {
                 return Err("刷新间隔不得小于 60 秒".to_string());
             }
@@ -664,8 +683,10 @@ impl App {
                 }
                 e.url = Some(u);
             }
+            // 三态 patch（ue-feedback-chain 20-api §1）：None 跳过 / Some(None)
+            // 显式清空（关闭自动刷新）/ Some(Some(s)) 设置
             if let Some(sec) = refresh_interval_sec {
-                e.refresh_interval_sec = Some(sec);
+                e.refresh_interval_sec = sec;
             }
         }
         self.finish_write("config 保存失败", policy).await
@@ -851,18 +872,31 @@ impl App {
         }
         let latest = self.read_state().settings.clone();
         if let Err(e) = self.persist().await {
-            return Err(format!("config 保存失败: {e:#}"));
+            // F5：失败就地置位（设置弹窗底部红字源），状态栏经 UI spawn 位
+            // err.set 兜底；返回 Err 口径不变
+            let msg = format!("config 保存失败: {e:#}");
+            self.write_state().settings_save_error = Some(msg.clone());
+            return Err(msg);
         }
         let _ = self.settings_tx.send(latest.clone());
         if autostart_enabled_changed {
             let enabled = latest.autostart;
+            let runner = self.autostart_runner;
             let r = self
                 .tokio
-                .spawn_blocking(move || crate::win::set_autostart(enabled))
+                .spawn_blocking(move || runner(enabled))
                 .await
-                .map_err(|e| e.to_string())?;
-            r.map_err(|e| format!("开机自启切换失败（settings 已保存）: {e}"))?;
+                .unwrap_or_else(|e| Err(e.to_string()));
+            if let Err(e) = r {
+                // F5：同上，失败就地置位（settings 已持久化不回滚开关，文案保留该语义）
+                let msg = format!("开机自启切换失败（settings 已保存）: {e}");
+                self.write_state().settings_save_error = Some(msg.clone());
+                return Err(msg);
+            }
         }
+        // F5：任意保存成功清除（r2-I-4 分源——settings_save_error 生命周期
+        // 收口于此；hotkey_error 自有生命周期不在此触碰）
+        self.write_state().settings_save_error = None;
         Ok(())
     }
 
@@ -989,7 +1023,11 @@ mod tests {
             "非法请求不得污染状态"
         );
         // 非法间隔 / 空标题 → 拒绝
-        assert!(app.update_entry("r", None, None, Some(30), ask()).await.is_err());
+        assert!(
+            app.update_entry("r", None, None, Some(Some(30)), ask())
+                .await
+                .is_err()
+        );
         assert!(
             app.update_entry("r", Some("   ".into()), None, None, ask())
                 .await
@@ -1016,7 +1054,10 @@ mod tests {
         );
         drop(st);
         // url 未变（同值）→ last_refresh_ms 保留
-        app.update_entry("r", None, None, Some(120), ask()).await.unwrap();
+        app
+            .update_entry("r", None, None, Some(Some(120)), ask())
+            .await
+            .unwrap();
         let e0 = &app.read_state().entries[0];
         assert_eq!(e0.refresh_interval_sec, Some(120));
     }
@@ -1038,6 +1079,46 @@ mod tests {
             app.update_entry("nope", Some("t".into()), None, None, ask())
                 .await
                 .is_err()
+        );
+    }
+
+    /// update_entry interval 三态（ue-feedback-chain A1，断言先行三步法）：
+    /// Some(Some)=设置 / None=跳过 / Some(None)=显式清空（C1 根治——GUI「关闭」
+    /// 与 MCP null 同根治愈）。T1a 机械中间态下 Some(None) 被忽略 → 末段断言
+    /// 跑红（清空不生效，语义失败非编译错），T1c 转终态后转绿
+    #[tokio::test]
+    async fn t_update_entry_interval_three_state() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut e = local("r", "remote", false, "");
+        e.kind = EntryKind::Remote;
+        e.url = Some("http://x.test/hosts".to_string());
+        e.refresh_interval_sec = Some(3600);
+        let app = app_with(vec![e]);
+        let interval_of = |app: &App| {
+            app.read_state()
+                .entries
+                .iter()
+                .find(|e| e.id == "r")
+                .unwrap()
+                .refresh_interval_sec
+        };
+        // Some(Some(120)) → 设置
+        app.update_entry("r", None, None, Some(Some(120)), ask())
+            .await
+            .unwrap();
+        assert_eq!(interval_of(&app), Some(120), "Some(Some) 应设置间隔");
+        // None → 跳过（patch 语义：未提供不动）
+        app.update_entry("r", None, None, None, ask()).await.unwrap();
+        assert_eq!(interval_of(&app), Some(120), "None 应跳过不动");
+        // Some(None) → 显式清空（关闭自动刷新）
+        app.update_entry("r", None, None, Some(None), ask())
+            .await
+            .unwrap();
+        assert_eq!(
+            interval_of(&app),
+            None,
+            "Some(None) 应显式清空间隔（关闭自动刷新）"
         );
     }
 
@@ -1103,6 +1184,58 @@ mod tests {
         assert!(s.mcp_enabled, "未变字段保持");
         assert!(!s.flush_dns_after_apply, "未变字段保持");
         assert_eq!(app.settings_tx.borrow().mcp_port, 18500, "watch 收到新值");
+    }
+
+    /// F5（A7 逻辑断言）：DI 缝注入失败桩 → update_settings 失败就地置位
+    /// settings_save_error；新失败覆盖旧文案（500ms 防抖重发下以最新尝试
+    /// 为准，r2-I-4）；换成功桩后再存 → 清除（「下一次任意保存成功」——
+    /// 非 autostart 字段的保存同样清除）；全程不触碰 hotkey_error（分源，
+    /// 热键源生命周期归热键线程）。
+    #[tokio::test]
+    async fn t_update_settings_save_error_lifecycle() {
+        let mut app = app_with(vec![]);
+        app.write_state().hotkey_error = Some("热键注册失败: 已被占用".to_string());
+        // 失败桩：autostart 翻转触发 runner → Err
+        app.autostart_runner = |_| Err("schtasks 拒绝".to_string());
+        let mut s = app.read_state().settings.clone();
+        s.autostart = !s.autostart;
+        let r = app.update_settings(s).await;
+        assert!(r.is_err(), "失败桩应使 update_settings 返回 Err");
+        assert_eq!(
+            app.read_state().settings_save_error.as_deref(),
+            Some("开机自启切换失败（settings 已保存）: schtasks 拒绝"),
+            "失败应就地置位 settings_save_error（F5）"
+        );
+        // 新失败覆盖旧文案（autostart 翻回，再次触发 runner）
+        app.autostart_runner = |_| Err("第二个失败".to_string());
+        let mut s2 = app.read_state().settings.clone();
+        s2.autostart = !s2.autostart;
+        assert!(app.update_settings(s2).await.is_err());
+        assert_eq!(
+            app.read_state().settings_save_error.as_deref(),
+            Some("开机自启切换失败（settings 已保存）: 第二个失败"),
+            "新失败应覆盖旧文案"
+        );
+        // 分源：update_settings 全程不触碰 hotkey_error
+        assert_eq!(
+            app.read_state().hotkey_error.as_deref(),
+            Some("热键注册失败: 已被占用"),
+            "update_settings 不得干预 hotkey_error（分源，r2-I-4）"
+        );
+        // 成功桩：再一次任意保存（非 autostart 字段）成功 → 清除
+        app.autostart_runner = |_| Ok(());
+        let mut s3 = app.read_state().settings.clone();
+        s3.flush_dns_after_apply = !s3.flush_dns_after_apply;
+        assert!(app.update_settings(s3).await.is_ok());
+        assert!(
+            app.read_state().settings_save_error.is_none(),
+            "下一次任意保存成功应清除 settings_save_error"
+        );
+        assert_eq!(
+            app.read_state().hotkey_error.as_deref(),
+            Some("热键注册失败: 已被占用"),
+            "成功清除也只清保存源（分源）"
+        );
     }
 
     #[tokio::test]
