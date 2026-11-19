@@ -1497,6 +1497,9 @@ mod tests {
         let mut e = test_entry("r1", "github", EntryKind::Remote, true, "");
         e.url = Some(url);
         e.refresh_interval_sec = Some(3600);
+        // 预置失败态（内存直置，mcp.rs:1498 url 直置同款先例）：验证成功刷新的
+        // 清除语义（remote.rs:117——「在失败中/从未尝试」区分的数据源，R5 UE #3）
+        e.last_refresh_error = Some("旧错".into());
         let app = test_app(vec![e]);
         let r = router_for(&app);
 
@@ -1510,6 +1513,21 @@ mod tests {
             testutil::read_hosts().contains("140.82.113.25 alive.github.com"),
             "刷新后自动 apply"
         );
+        // 成功清除语义（remote.rs:117）：预置的 last_refresh_error 必须被清空，
+        // 连带 last_refresh_ms 已置位——UI 据此区分「在失败中/从未尝试」
+        // （ui.rs 消费位）的回归钉；块作用域限读守卫，不让它跨后续 call_tool
+        {
+            let st = app.read_state();
+            let e0 = st.entries.iter().find(|e| e.id == "r1").unwrap();
+            assert!(
+                e0.last_refresh_error.is_none(),
+                "刷新成功应清除 last_refresh_error（remote.rs:117）"
+            );
+            assert!(
+                e0.last_refresh_ms.is_some(),
+                "刷新成功应更新 last_refresh_ms"
+            );
+        }
 
         // 带 id → 同样自动 apply（评审 P0：原实现漏 apply）。
         // 先把缓存清空模拟陈旧缓存，使本次刷新内容确实有变化
@@ -1576,6 +1594,27 @@ mod tests {
             testutil::read_hosts().contains("140.82.113.25 alive.github.com"),
             "部分失败不得吞掉好条目的 apply"
         );
+        // 失败置位语义（remote.rs:99——R5 UE #3 回归钉）：bad 条目失败后必置
+        // Some，文案含 url 特征（fetch_content with_context 展开必带 url）；
+        // good 条目保持 None——此断言非恒真：防「成功路径误置错误」与
+        // 「find 谓词写错导致错条目错配」两类真实回归，勿当冗余清理
+        {
+            let st = app.read_state();
+            let good = st.entries.iter().find(|e| e.id == "good").unwrap();
+            assert!(
+                good.last_refresh_error.is_none(),
+                "成功刷新不得置位 last_refresh_error"
+            );
+            let bad = st.entries.iter().find(|e| e.id == "bad").unwrap();
+            let err = bad
+                .last_refresh_error
+                .as_ref()
+                .expect("失败条目应置位 last_refresh_error（remote.rs:99）");
+            assert!(
+                err.contains("http://127.0.0.1:1/x"),
+                "错误文案应含 url 特征: {err}"
+            );
+        }
     }
 
     #[tokio::test]

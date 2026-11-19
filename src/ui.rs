@@ -6820,7 +6820,7 @@ mod snapshot_tests {
 
         // A2：防抖推进 = 真 sleep ≥900ms + run 轮询（墙钟 Instant 链路，kittest
         // 仿真时间推不动——50-plan 执行注意钉死；yield_now 让出推进 flush spawn）
-        std::thread::sleep(std::time::Duration::from_millis(900));
+        std::thread::sleep(AUTO_APPLY_DEBOUNCE + std::time::Duration::from_millis(100));
         let mut applied = false;
         for _ in 0..100 {
             tokio::task::yield_now().await;
@@ -6979,7 +6979,7 @@ mod snapshot_tests {
             "A5 前置：输入幸存"
         );
         // 防抖 flush（推进同 A2：真 sleep + run 轮询）
-        std::thread::sleep(std::time::Duration::from_millis(900));
+        std::thread::sleep(AUTO_APPLY_DEBOUNCE + std::time::Duration::from_millis(100));
         let mut applied = false;
         for _ in 0..100 {
             tokio::task::yield_now().await;
@@ -7080,7 +7080,7 @@ mod snapshot_tests {
             "A6：删除帧编辑状态应转 Pending"
         );
         // 防抖推进（真 sleep + run 轮询）：flush 走早退分支（draft_dirty=false）
-        std::thread::sleep(std::time::Duration::from_millis(900));
+        std::thread::sleep(AUTO_APPLY_DEBOUNCE + std::time::Duration::from_millis(100));
         let mut applied = false;
         for _ in 0..100 {
             tokio::task::yield_now().await;

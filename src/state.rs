@@ -1234,6 +1234,7 @@ mod tests {
 
     #[tokio::test]
     async fn t_update_settings_patch_semantics() {
+        let _g = testutil::io_lock();
         // 当前: enabled=true, port=17877, flush=false, autostart=false
         let app = app_with(vec![]);
         // 快照只改端口、其余字段与当前一致 → 仅端口生效
@@ -1261,6 +1262,7 @@ mod tests {
     /// 热键源生命周期归热键线程）。
     #[tokio::test]
     async fn t_update_settings_save_error_lifecycle() {
+        let _g = testutil::io_lock();
         let mut app = app_with(vec![]);
         app.write_state().hotkey_error = Some("热键注册失败: 已被占用".to_string());
         // 失败桩：autostart 翻转触发 runner → Err
@@ -1355,6 +1357,7 @@ mod tests {
 
     #[tokio::test]
     async fn t_settings_new_fields_patch() {
+        let _g = testutil::io_lock();
         let app = app_with(vec![]);
         // clamp 单点：越界 scale 收敛到 0.8–2.0
         let s = Settings {
