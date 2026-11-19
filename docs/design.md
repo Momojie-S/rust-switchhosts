@@ -43,6 +43,7 @@
 | UI 形态 | 系统托盘 + egui 主窗口（tray-icon crate） |
 | 数据存储 | 自有格式（`%APPDATA%\rust-switchhosts\config.json`）+ 首次运行导入 `~/.SwitchHosts` |
 | 提权 | 应用整体提权：manifest `requireAdministrator`，启动弹一次 UAC |
+| 发布构建形态 | **静默 GUI 子系统**（2026-11-20）：`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`——release 无控制台黑窗（托盘静默驻留，panic 经 hook 落文件日志为唯一痕迹通道）；debug 保留控制台（panic 回显直显，形态零变化） |
 | 项目位置 | `D:\code\workspace\rust-switchhosts` |
 | MCP 实现 | 自研 axum 无状态 streamable HTTP（POST 回 `application/json`），不用 rmcp（理由见 mcp-api.md） |
 | MCP 端口 | 127.0.0.1:17877（config 可改）；`settings.mcp_enabled` 可整体开关，**改动热生效**——关=不监听，改端口=旧 listener graceful shutdown 后按新端口重启，无需重启应用 |

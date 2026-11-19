@@ -926,6 +926,40 @@ impl App {
     }
 }
 
+/// 启动时自启期望状态调和（settings.autostart 为唯一真源，防 schtasks 被
+/// 外部删掉）：读已持久化的 settings.autostart，经 autostart_runner（DI 缝，
+/// e68f8ee I4 先例）幂等对齐 schtasks；失败写 settings_save_error 反馈
+/// （startup-silence-fixes I2/D3/D4——与手动切换失败同字段同落点，文案
+/// 「调和失败」区分手动「切换失败」，join 失败归并同前缀），原日志两行
+/// 保留（日志与 UI 双通道）。
+pub(crate) async fn reconcile_autostart(app: &App) {
+    let desired = {
+        let st = app.read_state();
+        st.settings.autostart
+    };
+    let runner = app.autostart_runner;
+    // 幂等：任务不存在时的删除视为成功（ensure_schtasks_ok 容错）
+    let r = app.tokio.spawn_blocking(move || runner(desired)).await;
+    match r {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            log::warn!("自启状态调和失败: {e:#}");
+            // I2 反馈接线（D4 文案逐字）：settings 已持久化，与手动切换失败
+            // 同字段同落点（设置弹窗底部），wake 唤醒 UI（热键先例 main.rs
+            // write+wake）；成功路径不清除（清除语义收口在 update_settings）
+            let msg = format!("开机自启状态调和失败（settings 已保存）: {e}");
+            app.write_state().settings_save_error = Some(msg);
+            app.waker.wake();
+        }
+        Err(e) => {
+            log::warn!("自启调和任务 join 失败: {e}");
+            let msg = format!("开机自启状态调和失败（settings 已保存）: {e}");
+            app.write_state().settings_save_error = Some(msg);
+            app.waker.wake();
+        }
+    }
+}
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1305,6 +1339,54 @@ mod tests {
             app.read_state().hotkey_error.as_deref(),
             Some("热键注册失败: 已被占用"),
             "成功清除也只清保存源（分源）"
+        );
+    }
+
+    /// startup-silence-fixes I2/A3：启动调和失败反馈接线三路径。
+    /// 失败路径：runner DI 注入 Err → reconcile_autostart 置位
+    /// settings_save_error（D4 文案逐字，「调和失败」前缀区分手动「切换失败」）；
+    /// 成功路径：零置位；join 失败路径：runner panic → JoinError 归并同前缀
+    /// （JoinError 文本含任务号，前缀断言——JoinError 归并先例同构）。
+    #[tokio::test]
+    async fn t_reconcile_autostart_failure_sets_save_error() {
+        let _g = testutil::io_lock();
+        let mut app = app_with(vec![]);
+        app.autostart_runner = |_| Err("schtasks 拒绝".to_string());
+        reconcile_autostart(&app).await;
+        assert_eq!(
+            app.read_state().settings_save_error.as_deref(),
+            Some("开机自启状态调和失败（settings 已保存）: schtasks 拒绝"),
+            "调和失败应置位 settings_save_error（I2/D4 文案逐字）"
+        );
+    }
+
+    #[tokio::test]
+    async fn t_reconcile_autostart_success_zero_set() {
+        let _g = testutil::io_lock();
+        let mut app = app_with(vec![]);
+        app.autostart_runner = |_| Ok(());
+        reconcile_autostart(&app).await;
+        assert!(
+            app.read_state().settings_save_error.is_none(),
+            "调和成功不得置位 settings_save_error"
+        );
+    }
+
+    #[tokio::test]
+    async fn t_reconcile_autostart_join_error_merges_prefix() {
+        let _g = testutil::io_lock();
+        let mut app = app_with(vec![]);
+        // runner 本体 panic → spawn_blocking join 产出 JoinError
+        app.autostart_runner = |_| -> Result<(), String> { panic!("join 面桩") };
+        reconcile_autostart(&app).await;
+        let err = app
+            .read_state()
+            .settings_save_error
+            .clone()
+            .expect("join 失败应置位 settings_save_error");
+        assert!(
+            err.starts_with("开机自启状态调和失败（settings 已保存）: "),
+            "join 失败应归并同前缀（JoinError 归并先例同构）: {err}"
         );
     }
 

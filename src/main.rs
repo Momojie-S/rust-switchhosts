@@ -6,6 +6,10 @@
 //! 初始化失败给明确报错：目录解析步早于 logger 初始化，该失败路径仅
 //! 消息框可见；其余初始化失败路径消息框 + 日志。
 
+// 发布构建静默：windows 子系统托盘驻留无控制台黑窗（design.md §3 决策行）；
+// debug 保留控制台（panic 回显直显，形态零变化）
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod apply;
 mod hosts;
 mod mcp;
@@ -45,6 +49,17 @@ fn run() -> Result<()> {
     init_logger();
 
     info!("rust-switchhosts {} 启动", env!("CARGO_PKG_VERSION"));
+
+    // 静默 GUI 子系统下 stderr 无处挂载——panic 落文件日志（唯一痕迹
+    // 通道）后转调默认 hook 保语义（其内部忽略 stderr 写错误，无二次 panic）
+    #[cfg(not(debug_assertions))]
+    {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            log::error!("panic: {info}");
+            prev(info);
+        }));
+    }
 
     // 单实例（重复实例已弹框提示）
     if !win::acquire_single_instance() {
@@ -101,20 +116,7 @@ fn run() -> Result<()> {
         let app2 = app.clone();
         let h = app2.tokio.clone();
         h.spawn(async move {
-            let desired = {
-                let st = app2.read_state();
-                st.settings.autostart
-            };
-            // 幂等：任务不存在时的删除视为成功（ensure_schtasks_ok 容错）
-            let r = app2
-                .tokio
-                .spawn_blocking(move || win::set_autostart(desired))
-                .await;
-            match r {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => log::warn!("自启状态调和失败: {e:#}"),
-                Err(e) => log::warn!("自启调和任务 join 失败: {e}"),
-            }
+            state::reconcile_autostart(&app2).await;
         });
     }
 
