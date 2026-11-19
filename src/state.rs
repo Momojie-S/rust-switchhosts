@@ -18,6 +18,12 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio::sync::watch;
 
+/// remote 条目刷新间隔上限：365 天（2026-11-20 代码质量加固批）。
+/// 超限入口拒绝（add_entry/update_entry，报错给 LLM 自纠）；remote.rs is_due
+/// 对历史超限存量（导入路径无校验可残留）按此 clamp，防 `*1000` 溢出 panic
+/// 与 `as i64` 负 cast 语义反转
+pub(crate) const MAX_REFRESH_INTERVAL_SEC: u64 = 31_536_000;
+
 // ---------------------------------------------------------------------------
 // 数据模型（design.md §7.1 config.json schema）
 // ---------------------------------------------------------------------------
@@ -642,7 +648,8 @@ impl App {
     /// 部分更新条目配置（GUI ✏ 配置弹窗与 MCP `update_entry` 共用；**仅传的字段
     /// 生效**）：title 通吃两种 kind；url/refresh_interval_sec 仅 remote。
     /// interval 三态：None=未提供跳过 / Some(None)=显式清空（关闭自动刷新）/
-    /// Some(Some(s))=设置。url 须 http/https、interval ≥ 60、title 空拒绝——
+    /// Some(Some(s))=设置。url 须 http/https、interval ∈ [60, 365 天]
+    /// （[`MAX_REFRESH_INTERVAL_SEC`]）、title 空拒绝——
     /// state 层单点校验。url 变更 → 清空 `last_refresh_ms`（复用 30s 内补拉
     /// 语义拉新地址，ui-style.md §8.5 / mcp-api.md §3.1 #11）
     pub async fn update_entry(
@@ -666,6 +673,9 @@ impl App {
         if let Some(Some(sec)) = refresh_interval_sec {
             if sec < 60 {
                 return Err("刷新间隔不得小于 60 秒".to_string());
+            }
+            if sec > MAX_REFRESH_INTERVAL_SEC {
+                return Err("刷新间隔不得超过 365 天".to_string());
             }
         }
         {
@@ -713,6 +723,9 @@ impl App {
         if let Some(sec) = refresh_interval_sec {
             if sec < 60 {
                 return Err("刷新间隔不得小于 60 秒".to_string());
+            }
+            if sec > MAX_REFRESH_INTERVAL_SEC {
+                return Err("刷新间隔不得超过 365 天".to_string());
             }
         }
         if kind == EntryKind::Remote {
@@ -1119,6 +1132,61 @@ mod tests {
             interval_of(&app),
             None,
             "Some(None) 应显式清空间隔（关闭自动刷新）"
+        );
+    }
+
+    /// interval 上限（2026-11-20 代码质量加固批 A2，断言先行）：add_entry/
+    /// update_entry 超 365 天（31_536_001）→ Err（旧实现静默接受 → is_due
+    /// `*1000` 溢出 panic / 负 cast 高频刷新双态可达）；边界 31_536_000 接受
+    #[tokio::test]
+    async fn t_refresh_interval_upper_bound() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![]);
+        // add_entry 超限 → Err（红跑点：旧实现接受并落库）
+        let err = app
+            .add_entry(
+                "huge".into(),
+                EntryKind::Remote,
+                None,
+                Some("http://x.test/hosts".into()),
+                Some(MAX_REFRESH_INTERVAL_SEC + 1),
+                false,
+                ask(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("365"), "超限报错应说明 365 天上限: {err}");
+        // 边界 31_536_000（恰 365 天）→ 接受
+        let (e, _) = app
+            .add_entry(
+                "edge".into(),
+                EntryKind::Remote,
+                None,
+                Some("http://x.test/hosts".into()),
+                Some(MAX_REFRESH_INTERVAL_SEC),
+                false,
+                ask(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(e.refresh_interval_sec, Some(MAX_REFRESH_INTERVAL_SEC));
+        // update_entry 超限 → Err 且状态不被污染
+        let err = app
+            .update_entry(
+                &e.id,
+                None,
+                None,
+                Some(Some(MAX_REFRESH_INTERVAL_SEC + 1)),
+                ask(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("365"), "超限报错应说明 365 天上限: {err}");
+        assert_eq!(
+            app.read_state().entries[0].refresh_interval_sec,
+            Some(MAX_REFRESH_INTERVAL_SEC),
+            "超限请求不得污染状态"
         );
     }
 

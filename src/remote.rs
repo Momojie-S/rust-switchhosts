@@ -6,7 +6,7 @@
 //! 以「输出会变化」为 apply 条件）。
 
 use crate::apply::ConflictPolicy;
-use crate::state::{App, EntryKind};
+use crate::state::{App, EntryKind, MAX_REFRESH_INTERVAL_SEC};
 use anyhow::Context;
 use log::{info, warn};
 use std::time::Duration;
@@ -54,12 +54,16 @@ async fn fetch_content(client: &reqwest::Client, url: &str) -> anyhow::Result<St
 /// 刷新到期判断（纯函数，单测覆盖边界）：
 /// - 从未刷新（last=None）→ 到期（导入无缓存条目优先补）
 /// - interval 未知（None）→ 永不到期
-/// - `now - last >= interval*1000` → 到期
+/// - `now - last >= min(interval, 365天)*1000` → 到期（interval 先收敛到
+///   [`MAX_REFRESH_INTERVAL_SEC`] 上限再 cast——历史超限存量（导入路径无校验）
+///   直接 `as i64` 会变负致恒到期高频刷新、`*1000` 会溢出 panic 杀死刷新循环）
 fn is_due(last_refresh_ms: Option<i64>, refresh_interval_sec: Option<u64>, now_ms: i64) -> bool {
     match (last_refresh_ms, refresh_interval_sec) {
         (None, _) => true,
         (_, None) => false,
-        (Some(last), Some(interval)) => now_ms - last >= (interval as i64) * 1000,
+        (Some(last), Some(interval)) => {
+            now_ms - last >= (interval.min(MAX_REFRESH_INTERVAL_SEC) as i64) * 1000
+        }
     }
 }
 
@@ -258,5 +262,28 @@ mod tests {
         assert!(!is_due(Some(0), Some(3600), 3_599_999));
         // 已过期很久
         assert!(is_due(Some(0), Some(60), 10_000_000));
+    }
+
+    /// 历史超限存量兜底（2026-11-20 代码质量加固批 A3）：导入路径无校验，
+    /// interval 可残留天文数字——clamp 前旧实现 `as i64` 变负（now-last >= 负数
+    /// 恒真 → 每 30s 高频刷新语义反转）、`*1000` 溢出 panic（杀死刷新循环）；
+    /// clamp 后按 365 天上限封顶判定，不 panic 不变负
+    #[test]
+    fn t_is_due_overflow_clamp() {
+        const YEAR_MS: i64 = 31_536_000_000; // 365 天（秒*1000）
+                                             // u64::MAX：负 cast 值域远端
+        let huge = u64::MAX;
+        assert!(
+            !is_due(Some(1_000_000), Some(huge), 1_001_000),
+            "未满 365 天不得判到期"
+        );
+        assert!(is_due(Some(0), Some(huge), YEAR_MS), "满 365 天判到期");
+        // i64::MAX as u64 + 1：恰跨入负 cast 值域的边界
+        let neg_cast = (i64::MAX as u64) + 1;
+        assert!(!is_due(Some(1_000_000), Some(neg_cast), 1_001_000));
+        assert!(is_due(Some(0), Some(neg_cast), YEAR_MS));
+        // 超限但未到 cast 边界（上限+1 秒）同样封顶为 365 天判定
+        assert!(!is_due(Some(0), Some(MAX_REFRESH_INTERVAL_SEC + 1), YEAR_MS - 1000));
+        assert!(is_due(Some(0), Some(MAX_REFRESH_INTERVAL_SEC + 1), YEAR_MS));
     }
 }

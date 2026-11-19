@@ -636,7 +636,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "add_entry",
             "Add a hosts entry",
-            "Create a new entry; it always starts disabled (on=false), so existing system hosts content is unchanged until you enable it (unless this is the first entry: the managed marker block itself gets created). kind=local should provide content (hosts lines); kind=remote requires an http/https url and may set refresh_interval_sec (>=60 seconds; if omitted the entry has no recurring refresh schedule - it is fetched once shortly after creation, then only via refresh_remote). No content is fetched synchronously during creation. The managed block is re-applied after creation; if it was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"on\":false}; the id is a generated UUID needed by all other tools. Fails with isError on empty title, missing/invalid remote url, or interval <60.",
+            "Create a new entry; it always starts disabled (on=false), so existing system hosts content is unchanged until you enable it (unless this is the first entry: the managed marker block itself gets created). kind=local should provide content (hosts lines); kind=remote requires an http/https url and may set refresh_interval_sec (60-31536000 seconds, i.e. up to 365 days; if omitted the entry has no recurring refresh schedule - it is fetched once shortly after creation, then only via refresh_remote). No content is fetched synchronously during creation. The managed block is re-applied after creation; if it was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"on\":false}; the id is a generated UUID needed by all other tools. Fails with isError on empty title, missing/invalid remote url, or interval outside 60-31536000.",
             annotations(false, false, false, false),
             json!({
                 "type": "object",
@@ -646,7 +646,7 @@ fn tool_definitions() -> Vec<Value> {
                     "kind": { "type": "string", "enum": ["local", "remote"], "description": "local = hand-written hosts lines, remote = fetched periodically from url" },
                     "content": { "type": "string", "description": "Initial body for local entries (hosts lines)" },
                     "url": { "type": "string", "description": "Fetch url for remote entries, must start with http:// or https://" },
-                    "refresh_interval_sec": { "type": "integer", "minimum": 60, "description": "Remote refresh interval in seconds, >=60; omit for no recurring schedule" }
+                    "refresh_interval_sec": { "type": "integer", "minimum": 60, "maximum": 31536000, "description": "Remote refresh interval in seconds, >=60, <=31536000 (365 days); omit for no recurring schedule" }
                 }
             }),
         ),
@@ -705,7 +705,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "update_entry",
             "Update entry settings",
-            "Partial update of one entry's settings: only the provided fields change. title works for both local and remote entries. url and refresh_interval_sec apply to remote entries only (passing them for a local entry is an error, a null refresh_interval_sec included); url must start with http:// or https:// and interval must be >=60 seconds; changing the url clears last_refresh_ms so the new address is re-fetched shortly. refresh_interval_sec is three-state: omit it to leave the interval unchanged, pass null to clear it (turns auto-refresh off, same as the GUI preset \"off\"), or pass a number >=60 to set it. Persists config and re-applies as usual (hosts content itself is unchanged until the next refresh for remote entries); if the managed block was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"applied\":true}. Fails with isError on empty/blank title, invalid url/interval, non-remote id for url/interval, missing id, or config persistence failure.",
+            "Partial update of one entry's settings: only the provided fields change. title works for both local and remote entries. url and refresh_interval_sec apply to remote entries only (passing them for a local entry is an error, a null refresh_interval_sec included); url must start with http:// or https:// and interval must be 60-31536000 seconds (365 days max); changing the url clears last_refresh_ms so the new address is re-fetched shortly. refresh_interval_sec is three-state: omit it to leave the interval unchanged, pass null to clear it (turns auto-refresh off, same as the GUI preset \"off\"), or pass a number in 60-31536000 to set it. Persists config and re-applies as usual (hosts content itself is unchanged until the next refresh for remote entries); if the managed block was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"applied\":true}. Fails with isError on empty/blank title, invalid url/interval, non-remote id for url/interval, missing id, or config persistence failure.",
             annotations(false, false, true, false),
             json!({
                 "type": "object",
@@ -714,7 +714,7 @@ fn tool_definitions() -> Vec<Value> {
                     "id": { "type": "string", "description": "Entry id as returned by list_entries" },
                     "title": { "type": "string", "description": "New display name, non-empty (applies to both local and remote entries)" },
                     "url": { "type": "string", "description": "New fetch url for remote entries, must start with http:// or https://" },
-                    "refresh_interval_sec": { "type": ["integer", "null"], "minimum": 60, "description": "New refresh interval in seconds for remote entries, >=60; null clears the interval (turns auto-refresh off); omit to leave unchanged" }
+                    "refresh_interval_sec": { "type": ["integer", "null"], "minimum": 60, "maximum": 31536000, "description": "New refresh interval in seconds for remote entries, >=60, <=31536000 (365 days); null clears the interval (turns auto-refresh off); omit to leave unchanged" }
                 }
             }),
         ),
@@ -1151,6 +1151,9 @@ mod tests {
             by_name("update_entry")["inputSchema"]["properties"]["refresh_interval_sec"].clone();
         assert_eq!(interval["type"], json!(["integer", "null"]));
         assert_eq!(interval["minimum"], json!(60));
+        // 上限（2026-11-20 代码质量加固批）：>365 天在 state 层拒绝（isError），
+        // schema 声明 maximum 供合规客户端自查自纠
+        assert_eq!(interval["maximum"], json!(31536000));
         // A3 schema 断言：属性 description 与工具 description 均带三态语义句，
         // 且「无 null 通道」旧限制声明不残留（悬挂声明清零）
         assert!(
@@ -1173,6 +1176,7 @@ mod tests {
             by_name("add_entry")["inputSchema"]["properties"]["refresh_interval_sec"].clone();
         assert_eq!(interval["type"], "integer");
         assert_eq!(interval["minimum"], json!(60));
+        assert_eq!(interval["maximum"], json!(31536000));
         // 带参工具属性都要有 description（官方示例全部带）
         for n in [
             "set_entry_enabled",
@@ -1410,6 +1414,47 @@ mod tests {
         let (is_err, payload) = tool_payload(&v);
         assert!(is_err, "local 条目 + null 必须 isError");
         assert!(payload["error"].as_str().unwrap().contains("remote"));
+    }
+
+    /// interval 超上限 → isError（2026-11-20 代码质量加固批 A4 覆盖件）：
+    /// schema maximum 是声明性约束（合规客户端自查），服务端不解析 JSON Schema，
+    /// 实际拒绝路径在 state 层校验（A2 钉）→ 工具调用 isError 带 365 天说明，
+    /// 被拒条目不入库、原值不被污染
+    #[tokio::test]
+    async fn t_refresh_interval_upper_bound_is_error() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut r1 = test_entry("r1", "remote-a", EntryKind::Remote, false, "");
+        r1.url = Some("http://x.test/hosts".to_string());
+        let app = test_app(vec![r1]);
+        let r = router_for(&app);
+        // add_entry 超限 → isError 且条目不入库
+        let (_, v) = call_tool(
+            &r,
+            "add_entry",
+            json!({"title": "huge", "kind": "remote", "url": "http://x.test/h", "refresh_interval_sec": 31536001}),
+        )
+        .await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(is_err, "interval 超上限必须 isError");
+        assert!(payload["error"].as_str().unwrap().contains("365"));
+        assert!(
+            app.read_state().entries.iter().all(|e| e.title != "huge"),
+            "被拒条目不得入库"
+        );
+        // update_entry 超限 → isError 且原值不动
+        let (_, v) = call_tool(
+            &r,
+            "update_entry",
+            json!({"id": "r1", "refresh_interval_sec": 31536001}),
+        )
+        .await;
+        let (is_err, payload) = tool_payload(&v);
+        assert!(is_err, "interval 超上限必须 isError");
+        assert!(payload["error"].as_str().unwrap().contains("365"));
+        let st = app.read_state();
+        let e0 = st.entries.iter().find(|e| e.id == "r1").unwrap();
+        assert_eq!(e0.refresh_interval_sec, None, "超限请求不得污染状态");
     }
 
     #[tokio::test]

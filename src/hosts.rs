@@ -64,25 +64,34 @@ fn is_any_marker(line: &str) -> bool {
 /// 文件级换行规则范畴）；条目正文内的重复行/冲突映射不做清理。
 /// **唯一例外**：与四类区块标记整行匹配的行一律剔除——remote 内容可注入标记行，
 /// 嵌入后再合并会复刻「旧版覆盖丢失 Tailscale 段」事故（hosts-merge.md §2，2026-11-14 红队评审）。
+/// **标记行单行化**（hosts-merge.md §2，2026-11-20）：title 与 origin tag
+/// （remote 时内嵌 url）嵌入 begin/end 包裹行前经 [`one_line`] 收敛空白序列——
+/// 自由文本可含换行注入生效映射行，与正文标记行剔除同属区块投影完整性防御。
 pub fn render_block(entries: &[RenderEntry<'_>]) -> String {
     let mut out = String::from(MANAGED_START);
     for e in entries {
         out.push_str("\n# [");
-        out.push_str(e.title);
+        out.push_str(&one_line(e.title));
         out.push_str("] begin ");
-        out.push_str(&e.origin.tag());
+        out.push_str(&one_line(&e.origin.tag()));
         let content = strip_marker_lines(&e.content.replace("\r\n", "\n"));
         if !content.is_empty() {
             out.push('\n');
             out.push_str(&content);
         }
         out.push_str("\n# [");
-        out.push_str(e.title);
+        out.push_str(&one_line(e.title));
         out.push_str("] end");
     }
     out.push('\n');
     out.push_str(MANAGED_END);
     out
+}
+
+/// 空白序列收敛为单空格（标记行单行化，2026-11-20）：换行/制表等全空白序列
+/// 在标记行内不再可能成行，注入面关闭；标记行是注释非正文，空白收敛语义无损
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// 消毒（条目正文用）：剔除与四类区块标记整行匹配的行（行首行尾空白容忍，与标记匹配规则一致）
@@ -867,6 +876,48 @@ mod tests {
         assert!(r.content.starts_with("prefix\n"));
         assert!(r.content.contains("127.0.0.1 dev.local"));
         assert_eq!(r.content.matches(MANAGED_START).count(), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // 2026-11-20 代码质量加固批（I2 title/url 换行注入防御，
+    // hosts-merge.md §2「标记行单行化」）
+    // ------------------------------------------------------------------
+
+    /// 注入复现（断言先行）：title 与 remote url（tag 嵌点）各含
+    /// `\n1.2.3.4 evil.com\n` → 旧实现原样嵌入跑红（输出区块含独立注入行）；
+    /// 修复后转绿——嵌入点空白收敛单空格、无独立注入行、其余字符保真
+    #[test]
+    fn t_render_block_newline_injection_single_lined() {
+        // title 注入（begin 与 end 两处嵌入点）
+        let block = render_block(&[entry("dev\n1.2.3.4 evil.com\nwww", "127.0.0.1 ok.local")]);
+        assert!(
+            !block.lines().any(|l| l.trim() == "1.2.3.4 evil.com"),
+            "title 注入的映射行不得独立成行"
+        );
+        assert!(
+            block.contains("# [dev 1.2.3.4 evil.com www] begin (local)"),
+            "begin 标记行空白收敛单空格"
+        );
+        assert!(
+            block.contains("# [dev 1.2.3.4 evil.com www] end"),
+            "end 标记行同样单行化"
+        );
+        assert!(block.contains("127.0.0.1 ok.local"), "正文不受影响");
+        // remote url 注入（origin.tag() 嵌点）
+        let block2 = render_block(&[remote_entry(
+            "gh",
+            "https://x.test/a\n1.2.3.4 evil.com\nb",
+            "127.0.0.1 ok2.local",
+        )]);
+        assert!(
+            !block2.lines().any(|l| l.trim() == "1.2.3.4 evil.com"),
+            "url 注入的映射行不得独立成行"
+        );
+        assert!(
+            block2.contains("(remote: https://x.test/a 1.2.3.4 evil.com b)"),
+            "origin tag 空白收敛单空格"
+        );
+        assert!(block2.contains("127.0.0.1 ok2.local"), "正文不受影响");
     }
 
     // -- 跨条目重复主机名检测（r5b-plan §1.5）------------------------------

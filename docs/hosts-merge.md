@@ -40,7 +40,7 @@
 
 - 仅渲染 `on=true` 的条目，按条目列表顺序
 - 每个条目用 `# [<title>] begin (<origin>)` / `# [<title>] end` 包裹；origin 为 `(local)` 或 `(remote: <url>)`
-- 条目正文**原样嵌入，不解析、不改写**（GitHub520 自带的注释块逐字保留）。**唯一例外（2026-11-14 红队评审新增）**：与四类区块标记整行匹配的行（允许首尾空白）**不得嵌入**——remote 内容可被注入标记行，嵌入后再合并会复刻「旧版覆盖丢失 Tailscale 段」事故（遗留剥离在区块内命中 START 且无 END → 截断区块外内容）。render 侧剔除 + merge 侧对 rendered_block 复检（纵深防御）
+- 条目正文**原样嵌入，不解析、不改写**（GitHub520 自带的注释块逐字保留）。**唯一例外（2026-11-14 红队评审新增）**：与四类区块标记整行匹配的行（允许首尾空白）**不得嵌入**——remote 内容可被注入标记行，嵌入后再合并会复刻「旧版覆盖丢失 Tailscale 段」事故（遗留剥离在区块内命中 START 且无 END → 截断区块外内容）。render 侧剔除 + merge 侧对 rendered_block 复检（纵深防御）。**条目包裹行单行化（2026-11-20 新增）**：条目标题与来源 tag（remote 时内嵌 url）中的空白序列在嵌入 begin/end 包裹行时收敛为单空格——title/url 自由文本可含换行注入生效映射行，与正文标记行剔除同属区块投影完整性防御
 - 所有条目都 off 时区块仍然输出（空体），保持标记存在以便下次定位替换
 - 本工具不清理条目正文内的重复行/冲突映射——那是用户或远端数据的责任
 
@@ -201,3 +201,9 @@
 | t_conflict_quit_ask_skips_write | 退出 flush 冲突跳写、config 已 persist、hosts 保持外部版 |
 | t_dup_conflict_skip_recomputes | 冲突跳写期间 dup_warnings 仍随条目更新 |
 | t_conflict_mcp_overwrite（mcp.rs） | apply_hosts/set_entry_enabled 冲突照常生效 + external_block_overwritten、不置 pending |
+
+**2026-11-20 补充用例**（条目包裹行单行化——title/url 换行注入防御，代码质量加固批）：
+
+| 测试 | 场景 |
+|---|---|
+| t_render_block_newline_injection_single_lined | title/url 含换行注入映射行（\n1.2.3.4 evil.com\n）→ 输出区块内不存在独立注入行（空白收敛单空格）；其余字符保真 |

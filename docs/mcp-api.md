@@ -77,7 +77,7 @@
   - `destructiveHint=true`：仅 delete_entry（物理删除不可恢复；其余写工具均为覆盖式可逆更新 → false，与官方 filesystem server 先例一致）
   - `idempotentHint=true`：同参重复调用无额外副作用者。delete_entry 重复调用第二次即「条目不存在」错误 → false；唯一另一 false 是 add_entry（重复调用新增重复条目）
   - `openWorldHint=true`：refresh_remote（访问条目 url 指向的外部世界）与 resolve_hostnames（系统解析器触达外部 DNS）
-- **inputSchema**：无参数工具用官方推荐形式 `{"type":"object","additionalProperties":false}`；所有属性带 `description`；update_entry 的 `refresh_interval_sec` 声明为 `["integer","null"]` + `minimum:60`（三态：缺省=不修改 / null=清空 / 数字=设置；与 state 层校验一致，interval 本就是整数秒）；add_entry 的 `refresh_interval_sec` 声明为 `integer` + `minimum:60`（「无定时」由缺省承载，无 null 通道）
+- **inputSchema**：无参数工具用官方推荐形式 `{"type":"object","additionalProperties":false}`；所有属性带 `description`；update_entry 的 `refresh_interval_sec` 声明为 `["integer","null"]` + `minimum:60` + `maximum:31536000`（三态：缺省=不修改 / null=清空 / 数字=设置；与 state 层校验一致，interval 本就是整数秒）；add_entry 的 `refresh_interval_sec` 声明为 `integer` + `minimum:60` + `maximum:31536000`（「无定时」由缺省承载，无 null 通道）
 - **`outputSchema`/`structuredContent` 未启用（有意为之）**：规范为可选；本 server 所有返回本就是 text 内 JSON 字符串（单一形状，错误/成功同构），引入 structuredContent 需保证全部错误路径过 schema，收益不抵复杂度；将来需要再开
 
 ### 3.1 工具与元数据表（v0.5：11 工具）
@@ -90,13 +90,13 @@
 | 2 | `set_entry_enabled` ✍ | Enable or disable a hosts entry | idem | `id: string, enabled: boolean` | `{"id","on","applied":true,"applied_at_ms"}` |
 | 3 | `get_entry_content` | Get entry content | RO / idem | `id: string` | `{"id","kind","content","url?"}`（remote 返回缓存正文，只读） |
 | 4 | `set_entry_content` ✍ | Set local entry content | idem | `id: string, content: string` | 仅 local；remote → isError 提示改用 refresh_remote；`{"id","applied":true}` |
-| 5 | `add_entry` ✍ | Add a hosts entry | —（非幂等） | `title: string, kind: "local"|"remote", content?: string, url?: string, refresh_interval_sec?: integer(≥60)` | `{"id","on":false}`；remote 必须给 url 且校验 http/https；新建条目默认 `on=false`，创建时不拉取（无 interval = 无定时刷新，创建后 30s 内自动补拉一次，之后仅 refresh_remote） |
+| 5 | `add_entry` ✍ | Add a hosts entry | —（非幂等） | `title: string, kind: "local"|"remote", content?: string, url?: string, refresh_interval_sec?: integer(≥60, ≤31536000)` | `{"id","on":false}`；remote 必须给 url 且校验 http/https；新建条目默认 `on=false`，创建时不拉取（无 interval = 无定时刷新，创建后 30s 内自动补拉一次，之后仅 refresh_remote）；isError 可能已部分落盘（§4） |
 | 6 | `delete_entry` ✍ | Delete a hosts entry | destructive | `id: string` | **物理删除，不可恢复**（自动 apply 移出区块）；重复调用第二次 → isError「条目不存在」；`{"deleted":true}` |
 | 7 | `resolve_hostnames` | Resolve hostnames via system DNS | RO / idem / openWorld | `hostnames: string[]（1–50，去重）` | 系统解析器（尊重 hosts 文件）并发解析、单项 5s 超时；`{"results":[{"hostname","ips":[...]}` 或 `{"hostname","error"}]}`；解析失败是数据不是调用失败 → isError=false；空数组违反 minItems:1 → -32602（schema 级，不走 isError） |
 | 8 | `refresh_remote` ✍ | Refresh remote entries | idem / openWorld | `id?: string` | 缺省刷新全部 remote 条目；`{"refreshed":[...],"failed":[...]}`；failed 非空时 isError=true 并带详情，refreshed 条目仍生效；单次拉取 10MB / 30s 上限 |
 | 9 | `get_system_hosts` | Get system hosts file | RO / idem | 无 | `{"path":"C:\\Windows\\System32\\drivers\\etc\\hosts","content":"<全文>"}` |
 | 10 | `apply_hosts` ✍ | Force apply to system hosts | idem | 无 | 强制重渲染写入；`{"bytes_written","backup_path","legacy_stripped","invalid_lines"}`（invalid_lines=合并后全文可疑行数，提示性） |
-| 11 | `update_entry` ✍ | Update entry settings | idem | `id: string, title?: string, url?: string, refresh_interval_sec?: integer(≥60)|null` | 部分更新（仅传的字段生效）：title 通吃两种 kind（空/纯空白 → isError，与 add_entry 同规则）；url/refresh_interval_sec 仅 remote（local 传 url → isError）；url 须 http/https、interval ≥ 60（**state 层单点校验**）；**url 变更时清空 `last_refresh_ms`**（复用 30s 内补拉语义拉新地址，旧缓存正文保留渲染至补拉成功）；`refresh_interval_sec` 三态——缺省=不修改 / null=显式清空（关闭自动刷新，与 GUI「关闭」预设同语义）/ 数字=设置；local 条目传 null 同样按「提供了 interval 字段」拒绝 → isError（2026-11-20 前的静默忽略系缺陷，与 GUI「关闭」无效同源，一并治愈）；`{"id","applied":true}` |
+| 11 | `update_entry` ✍ | Update entry settings | idem | `id: string, title?: string, url?: string, refresh_interval_sec?: integer(≥60, ≤31536000)|null` | 部分更新（仅传的字段生效）：title 通吃两种 kind（空/纯空白 → isError，与 add_entry 同规则）；url/refresh_interval_sec 仅 remote（local 传 url → isError）；url 须 http/https、interval ∈ [60, 31536000]（**state 层单点校验**）；**url 变更时清空 `last_refresh_ms`**（复用 30s 内补拉语义拉新地址，旧缓存正文保留渲染至补拉成功）；`refresh_interval_sec` 三态——缺省=不修改 / null=显式清空（关闭自动刷新，与 GUI「关闭」预设同语义）/ 数字=设置；local 条目传 null 同样按「提供了 interval 字段」拒绝 → isError（2026-11-20 前的静默忽略系缺陷，与 GUI「关闭」无效同源，一并治愈）；`{"id","applied":true}`；isError 可能已部分落盘（§4） |
 
 > annotations 列缩写：RO=readOnlyHint=true，idem=idempotentHint=true，destructive=destructiveHint=true，openWorld=openWorldHint=true。全部工具均携带完整四项 hint，表中只标关键项（未标字段的取值以 tools/list 返回为准）。
 >
@@ -115,6 +115,8 @@
 | 工具业务 | entry 不存在、remote 只读拒绝、拉取失败、**hosts 写入失败（含未提权）** | HTTP 200 + `result.isError=true`，text 为原因 JSON（含 `"error"` 字段） |
 
 原则：工具已执行但失败（业务问题）一律走 `isError`，让调用方 LLM 看到错误并自我纠正；JSON-RPC error 只留给协议层问题（请求结构非法、未知方法/工具、参数 schema 不符——这些工具根本没执行）。
+
+**非原子性提示**：`add_entry`/`update_entry` 返回 isError 时条目可能已部分落盘（条目写入与 persist/apply 非原子——前者成功后者失败），调用方重试前应先 `list_entries`/`get_entry_content` 核对现状避免产生重复条目。
 
 ## 5. 安全
 
@@ -144,7 +146,7 @@ curl -s http://127.0.0.1:17877/mcp -H 'Content-Type: application/json' -d '{"jso
 | 测试 | 场景 |
 |---|---|
 | t_initialize_echo | 协议版本回显；未给时缺省；serverInfo.title 与 instructions 存在且内容引导先 list_entries |
-| t_tools_list_schema | 11 个工具齐全（无 restore_entry）；SEP-986 命名字符集；每工具 title/annotations 四项 hint/描述长度；只读、destructive、openWorld 的 hint 值逐一断言；**idempotentHint 逐值断言**（delete_entry=false、add_entry=false、update_entry=true、其余写工具=true）；无参工具（list_entries/get_system_hosts/apply_hosts）schema 为官方推荐形式且**不含已移除参数**；带参工具属性全带 description；update_entry interval 的 ["integer","null"]+minimum:60 与三态 description（「无 null 通道」旧声明不残留）/ add_entry interval 的 integer+minimum:60；initialize instructions **不含 trashcan/restore_entry 字样** |
+| t_tools_list_schema | 11 个工具齐全（无 restore_entry）；SEP-986 命名字符集；每工具 title/annotations 四项 hint/描述长度；只读、destructive、openWorld 的 hint 值逐一断言；**idempotentHint 逐值断言**（delete_entry=false、add_entry=false、update_entry=true、其余写工具=true）；无参工具（list_entries/get_system_hosts/apply_hosts）schema 为官方推荐形式且**不含已移除参数**；带参工具属性全带 description；update_entry interval 的 ["integer","null"]+minimum:60+maximum:31536000 与三态 description（「无 null 通道」旧声明不残留）/ add_entry interval 的 integer+minimum:60+maximum:31536000；initialize instructions **不含 trashcan/restore_entry 字样** |
 | t_call_dispatch_and_apply_chain | 每个工具走通分发；真实文件 store（testutil 重定向），验证 MCP 返回值与 hosts 文件内容对应、备份与幂等 |
 | t_refresh_remote_via_local_http | 本地 axum 内容服务器 → 刷新 → 自动 apply 全链路（无 id 与带 id 两种参数） |
 | t_call_error_paths | entry 不存在 / remote 只读拒绝 → isError；参数缺失、参数类型错误、未知工具名 → -32602；refresh 单条目失败 → isError + failed 详情 |
