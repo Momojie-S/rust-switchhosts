@@ -400,8 +400,15 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   手柄/标题栏拖拽区用 `Sense::CLICK | Sense::DRAG`（不含 FOCUSABLE，防死焦点污染
   Tab 序）；Enter = 保存（✏ 标题框）/ 删除确认 / 导入确认；Esc = 清过滤框 /
   关弹窗 / 关导出窗
-- **tooltip 规范**：纯图标按钮必带、有自明文字的不加；✕ 例外必须说明
-  「隐藏到托盘（不退出）」；行开关显示当前态（「已生效，点击停用」）
+- **悬停提示（库 tooltip，2026-11-20 随阶段二组件迁移换装）**：附着于
+  Response 的 Fluent 档弹层（layer_bg 底 + border_default 1px + 圆角 4 +
+  内距 (9,6,9,8) + 最大宽 320 + 12 号字自动换行 + 淡入 83ms + **无阴影**
+  〔弹层家族纪律〕）——全 app 悬停弹层统一走库件（egui 原生
+  on_hover_text 链已清零；icon_button tip 通道库内同源），默认上方档贴顶
+  自动翻下方、键盘聚焦亦显、首显 0.8s（install_styles 全链生效）。带名
+  规则沿用四条：纯图标钮必带、有自明文字的不加、✕ 必须说明「隐藏到
+  托盘（不退出）」、行开关显示当前态（「已生效，点击停用」）；规格真源 =
+  egui-fluent2 `docs/dev/components/tooltip.md`
 - **设置弹窗开关行 = 整块可点**（Win11 设置行惯例）：库 `flat_text_button`
   （2026-11-19 随阶段二组件迁移换装；Subtle 淡底档 hover 淡入），不是
   `Label::sense(click)`（只有文字矩形可点且 hover 零反馈）
