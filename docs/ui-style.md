@@ -78,7 +78,8 @@
 active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修正：交互聚焦的 accent 描边走
 `selection.stroke`，不落 active 桶）；控件圆角 4px、窗口/菜单 8px（`window_corner_radius`/
 `menu_corner_radius`=8、`WidgetVisuals.corner_radius`=4，Fluent 2 双档规范）。
-主按钮（accent 填充）走自绘 `filled_button`（hover 提亮 / pressed 压暗，§8.2），非全局机制。
+主按钮（accent 填充）走库 `filled_button`（2026-11-19 随阶段二组件迁移换装；
+hover 提亮 / pressed 压暗，§8.2），非全局机制。
 
 ### 2.2 浅色主题
 
@@ -385,10 +386,12 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   任何可交互控件 hover 必须有可见反馈、pressed 比 hover 再深一档——
   `hover_bg`（浅 #ECEEF0 / 深 #26282C）→ `pressed_bg`（浅 #E2E4E8 / 深 #2C2F33，
   新 token）；egui 0.37 显式 `.fill()` 会覆盖全局状态档，accent/danger 实底按钮
-  一律走自绘 `filled_button`（hover 提亮 10% / pressed 压暗 12% + 下移 1px；
-  例外：内容对话框命令钮为库 ContentDialog 渲染，见 §8.2 内容对话框条）；
-  `frame(false)` 按钮零反馈——图标钮 `icon_button` 自绘（hover 底 0.08s 淡入 +
-  pressed 下移 1px，Fluent Bare-Minimum Fade 83ms 取整）；全局 `w.active` 档 =
+  一律走库 `filled_button`（色档三因子 mix：hover 向 accent_fg 混 10% / pressed
+  向 BLACK 混 12%——官方 Fluent 2 Button 无按下位移；例外：内容对话框命令钮为
+  库 ContentDialog 渲染，见 §8.2 内容对话框条）；`frame(false)` 按钮零反馈——
+  图标钮 = 库 `icon_button`（Subtle 中性淡底档 hover_bg/pressed_bg 83ms 淡入、
+  26×26、tip 兼读屏名；flat 次级钮同 Subtle 档、常态高 28）；按钮家族规格真源 =
+  egui-fluent2 `docs/dev/components/button.md`；全局 `w.active` 档 =
   pressed_bg（不再混用 selected_bg）、`w.open` = hovered（弹层/浮窗展开态高亮；
   消费位：导出浮窗聚焦标题栏高亮）
 - **seg_button 高度 28**（=控件行 interact_size），25 会与同段下拉/输入框错位
@@ -399,9 +402,9 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
   关弹窗 / 关导出窗
 - **tooltip 规范**：纯图标按钮必带、有自明文字的不加；✕ 例外必须说明
   「隐藏到托盘（不退出）」；行开关显示当前态（「已生效，点击停用」）
-- **设置弹窗开关行 = 整块可点**（Win11 设置行惯例）：`flat_text_button`
-  （hover 淡入底 + pressed 下移），不是 `Label::sense(click)`（只有文字矩形可点
-  且 hover 零反馈）
+- **设置弹窗开关行 = 整块可点**（Win11 设置行惯例）：库 `flat_text_button`
+  （2026-11-19 随阶段二组件迁移换装；Subtle 淡底档 hover 淡入），不是
+  `Label::sense(click)`（只有文字矩形可点且 hover 零反馈）
 - 圆角：控件 4px / 浮层（弹窗）8px；`hyperlink_color`=accent
 
 ### 8.3 无边框自绘标题栏（用户拍板「要无边框」）
@@ -414,8 +417,12 @@ active = `pressed_bg`（`#2c2f33`）+ **border.focus 描边**（评审 P2-7 修�
 ```
 
 - `ViewportBuilder::with_decorations(false)`，自绘 36px 标题栏：左侧标题文字、
-  右侧 **[☀/🌙 主题快切][─ 最小化][□ 最大化][✕ 关闭]**（46×36 命中区，close hover
-  = `#c42b1c`，新增 token `danger.press`），中部拖拽区（`ViewportCommand::StartDrag`），
+  右侧 **[☀/🌙 主题快切][─ 最小化][□ 最大化][✕ 关闭]**——四钮 = 库
+  `caption_button_at`（2026-11-19 随阶段二组件迁移换装；46×36 命中区保持——
+  尺寸由调用方 rect 决定；close hover 库定 `#c42b1c`（token `danger.press`），
+  hover 83ms 淡入、pressed 向 BLACK 混 12%；**不进键盘 Tab 序**（官方
+  WindowCaptionButton IsTabStop False 对齐）；读屏名由调用点 widget_info 提供），
+  中部拖拽区（`ViewportCommand::StartDrag`），
   双击切换最大化；✕ = 隐藏到托盘（与关窗拦截一致）
 - **主题快切（用户拍板「主界面直接切换」）**：☀/🌙 图标指向**切换目标**（深色
   界面显示 ☀=点击转浅色；2026-11-16 R3 审计对齐语义，浏览器/系统惯例），
