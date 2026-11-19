@@ -62,12 +62,19 @@ async fn health(State(ctx): State<Arc<McpCtx>>) -> Json<Value> {
             "error": a.error,
         })
     });
+    // mcp_status.error 条件输出（mcp-api.md:15 契约 "error"?：Some 时插键、
+    // None 时键整体缺席——不是 null）
+    let mut mcp_status =
+        json!({ "running": st.mcp_status.running, "port": st.mcp_status.port });
+    if let Some(e) = &st.mcp_status.error {
+        mcp_status["error"] = json!(e);
+    }
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         // 条目数（v0.5 起无软删概念，即全部条目）
         "entries": st.entries.len(),
-        "mcp_status": { "running": st.mcp_status.running, "port": st.mcp_status.port },
+        "mcp_status": mcp_status,
         "last_apply": last_apply,
     }))
 }
@@ -636,7 +643,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "add_entry",
             "Add a hosts entry",
-            "Create a new entry; it always starts disabled (on=false), so existing system hosts content is unchanged until you enable it (unless this is the first entry: the managed marker block itself gets created). kind=local should provide content (hosts lines); kind=remote requires an http/https url and may set refresh_interval_sec (60-31536000 seconds, i.e. up to 365 days; if omitted the entry has no recurring refresh schedule - it is fetched once shortly after creation, then only via refresh_remote). No content is fetched synchronously during creation. The managed block is re-applied after creation; if it was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"on\":false}; the id is a generated UUID needed by all other tools. Fails with isError on empty title, missing/invalid remote url, or interval outside 60-31536000.",
+            "Create a new entry; it always starts disabled (on=false), so existing system hosts content is unchanged until you enable it (unless this is the first entry: the managed marker block itself gets created). kind=local should provide content (hosts lines); kind=remote requires an http/https url and may set refresh_interval_sec (60-31536000 seconds, i.e. up to 365 days; if omitted the entry has no recurring refresh schedule - it is fetched once shortly after creation, then only via refresh_remote). No content is fetched synchronously during creation. The managed block is re-applied after creation; if it was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"on\":false}; the id is a generated UUID needed by all other tools. Fails with isError on empty title, missing/invalid remote url, or interval outside 60-31536000. If the call returns isError, the entry may already be partially written - verify via list_entries before retrying to avoid duplicates.",
             annotations(false, false, false, false),
             json!({
                 "type": "object",
@@ -705,7 +712,7 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "update_entry",
             "Update entry settings",
-            "Partial update of one entry's settings: only the provided fields change. title works for both local and remote entries. url and refresh_interval_sec apply to remote entries only (passing them for a local entry is an error, a null refresh_interval_sec included); url must start with http:// or https:// and interval must be 60-31536000 seconds (365 days max); changing the url clears last_refresh_ms so the new address is re-fetched shortly. refresh_interval_sec is three-state: omit it to leave the interval unchanged, pass null to clear it (turns auto-refresh off, same as the GUI preset \"off\"), or pass a number in 60-31536000 to set it. Persists config and re-applies as usual (hosts content itself is unchanged until the next refresh for remote entries); if the managed block was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"applied\":true}. Fails with isError on empty/blank title, invalid url/interval, non-remote id for url/interval, missing id, or config persistence failure.",
+            "Partial update of one entry's settings: only the provided fields change. title works for both local and remote entries. url and refresh_interval_sec apply to remote entries only (passing them for a local entry is an error, a null refresh_interval_sec included); url must start with http:// or https:// and interval must be 60-31536000 seconds (365 days max); changing the url clears last_refresh_ms so the new address is re-fetched shortly. refresh_interval_sec is three-state: omit it to leave the interval unchanged, pass null to clear it (turns auto-refresh off, same as the GUI preset \"off\"), or pass a number in 60-31536000 to set it. Persists config and re-applies as usual (hosts content itself is unchanged until the next refresh for remote entries); if the managed block was changed outside this app since the last write, this call overwrites those external changes (the previous content is kept in hosts.bak) and the response carries \"external_block_overwritten\": true. Returns {\"id\",\"applied\":true}. Fails with isError on empty/blank title, invalid url/interval, non-remote id for url/interval, missing id, or config persistence failure. If the call returns isError, the entry may already be partially written - verify via list_entries before retrying to avoid duplicates.",
             annotations(false, false, true, false),
             json!({
                 "type": "object",
@@ -1177,6 +1184,20 @@ mod tests {
         assert_eq!(interval["type"], "integer");
         assert_eq!(interval["minimum"], json!(60));
         assert_eq!(interval["maximum"], json!(31536000));
+        // M6（canonical-consistency-fixes）：写工具可能非原子（部分写入后才失败），
+        // add_entry/update_entry description 尾带重试防重提示句（§4 语义上收进
+        // LLM 唯一可见面）
+        for n in ["add_entry", "update_entry"] {
+            let d = by_name(n)["description"].as_str().unwrap();
+            assert!(
+                d.contains("partially written"),
+                "{n} description 应带非原子性提示（partially written）"
+            );
+            assert!(
+                d.contains("avoid duplicates"),
+                "{n} description 应带重试防重动机（avoid duplicates）"
+            );
+        }
         // 带参工具属性都要有 description（官方示例全部带）
         for n in [
             "set_entry_enabled",
@@ -1814,6 +1835,12 @@ mod tests {
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(v["entries"], 2);
         assert!(v["mcp_status"].is_object());
+        // error = None（默认基线）→ 键整体缺席（mcp-api.md:15 "error"? 可选语义 =
+        // 缺席非 null；.get() 断言缺席——索引取缺失键返回 Null 与显式 null 不可分）
+        assert!(
+            v["mcp_status"].get("error").is_none(),
+            "error=None 时 mcp_status 内不应出现 error 键"
+        );
         assert_eq!(v["last_apply"], Value::Null, "尚未 apply 过");
         // 触发一次 apply 后有摘要
         call_tool(&r, "apply_hosts", json!({})).await;
@@ -1839,6 +1866,50 @@ mod tests {
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["last_apply"]["ok"], true);
         assert!(v["last_apply"]["bytes_written"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn t_health_error_field() {
+        // mcp_status.error = Some（绑定失败等显式错误，state.rs §McpStatus）→
+        // GET /health 的 mcp_status 对象内带 error 键（docs/mcp-api.md:15
+        // 既定契约 "mcp_status":{"running","port","error"?}；§4.4 失败必须可见，
+        // agent 唯一观测面是 /health）
+        let _g = testutil::io_lock();
+        let app = test_app(vec![test_entry(
+            "l1",
+            "dev",
+            EntryKind::Local,
+            true,
+            "127.0.0.1 dev.local",
+        )]);
+        app.write_state().mcp_status.error = Some("端口占用".into());
+        let r = router_for(&app);
+        let resp = r
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            v["mcp_status"]["error"],
+            json!("端口占用"),
+            "error 键应在 mcp_status 对象内（JSON 内层路径）"
+        );
+        // 注入只动了 error，其余两键照常
+        assert_eq!(v["mcp_status"]["running"], false);
+        assert_eq!(
+            v["mcp_status"]["port"],
+            app.read_state().settings.mcp_port
+        );
     }
 
     #[tokio::test]
