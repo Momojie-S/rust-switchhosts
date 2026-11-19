@@ -308,6 +308,12 @@ pub async fn run_post_apply_cmd_with_timeout(
             let mut child = Command::new("cmd")
                 .arg("/C")
                 .arg(&cmd)
+                // 输出无人消费（契约只读退出码）→ 显式置 null：防子进程报错
+                // 顺 inherit 漏进调用方控制台（cargo test 噪音源——无效命令
+                // 的 GBK 报错打印，2026-11-19 根治）+ GUI 无控制台形态下的
+                // 句柄继承怪癖
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()?;
             let start = std::time::Instant::now();

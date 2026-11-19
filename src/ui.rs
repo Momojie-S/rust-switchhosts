@@ -5431,6 +5431,13 @@ mod snapshot_tests {
             vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
             ThemePref::Dark,
         );
+        // 守卫注入双份（r4-M1 同款先例——combo/filled 钮测试）：跳过首帧
+        // 启动 apply + 关 flushdns 子进程。缺守卫时本测 delete 链路含真实
+        // flushdns 子进程（默认 flush=true），全量并发负载下墙钟尖峰可突破
+        // 下方退场窗口消费预算——flaky 根因（2026-11-19 根治；源码语义无涉：
+        // in_flight 持至 apply 完成系设计行为）
+        h.state_mut().startup_apply_done = true;
+        h.state_mut().app.write_state().settings.flush_dns_after_apply = false;
         inject_delete_confirm(&mut h, "a1");
         push_frames(&mut h, 1.0, 20); // 门开帧 t=1.0，入场全长钉帧走完
         assert!(
@@ -5462,10 +5469,11 @@ mod snapshot_tests {
             inline_delete_disabled(&h),
             "A2：in_flight 期行内 🗑 应 disabled（add_enabled 双发防护，r1-C1.5）"
         );
-        // 退场窗口中间帧（t < anim_start+167ms）：delete_result 被 poll 消费
-        //（in_flight 复位可观测）而 delete_confirm 仍 Some
+        // 退场窗口中间帧（t < anim_start+167ms≈i≤16）：delete_result 被 poll
+        // 消费（in_flight 复位可观测）而 delete_confirm 仍 Some。预算 2..=12
+        //（原 2..=8——flush 守卫后链路纯文件 IO 毫秒级，此为窗口内余量保险）
         let mut consumed = false;
-        for i in 2..=8usize {
+        for i in 2..=12usize {
             tokio::task::yield_now().await;
             h.input_mut().time = Some(2.0 + i as f64 / 60.0);
             h.step();
