@@ -1129,8 +1129,8 @@ impl UiApp {
                     10.0,
                     p.danger_press,
                     true,
-                )
-                .on_hover_text("隐藏到托盘（不退出）");
+                );
+                theme::tooltip(&close_btn, "隐藏到托盘（不退出）");
                 // a11y 读屏名调用点补（库件 caption 无 label 通道——20-api §2）
                 close_btn
                     .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "关闭窗口"));
@@ -1151,8 +1151,8 @@ impl UiApp {
                     10.0,
                     p.hover_bg,
                     false,
-                )
-                .on_hover_text("最大化 / 还原");
+                );
+                theme::tooltip(&max_btn, "最大化 / 还原");
                 // a11y 读屏名调用点补（库件 caption 无 label 通道——20-api §2）
                 max_btn.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, true, "最大化 / 还原")
@@ -1169,8 +1169,8 @@ impl UiApp {
                     10.0,
                     p.hover_bg,
                     false,
-                )
-                .on_hover_text("最小化");
+                );
+                theme::tooltip(&min_btn, "最小化");
                 // a11y 读屏名调用点补（库件 caption 无 label 通道——20-api §2）
                 min_btn
                     .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "最小化"));
@@ -1204,8 +1204,8 @@ impl UiApp {
                     13.0,
                     p.hover_bg,
                     false,
-                )
-                .on_hover_text(tip);
+                );
+                theme::tooltip(&theme_btn, tip);
                 // a11y 读屏名调用点补（库件 caption 无 label 通道——20-api §2）
                 theme_btn
                     .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
@@ -1286,13 +1286,16 @@ impl UiApp {
                     {
                         self.start_import();
                     }
-                    let export_resp = ui
-                        .add(egui::Button::new(icon_label(icon::DOWNLOAD, "导出", 13.0)))
-                        .on_hover_text(if self.app.read_state().entries.is_empty() {
+                    let export_resp =
+                        ui.add(egui::Button::new(icon_label(icon::DOWNLOAD, "导出", 13.0)));
+                    theme::tooltip(
+                        &export_resp,
+                        if self.app.read_state().entries.is_empty() {
                             "没有条目可导出"
                         } else {
                             "导出归档 JSON 或合并全文"
-                        });
+                        },
+                    );
                     if export_resp.clicked() {
                         // 空态守卫：0 条目导出只会产出空 JSON（UE 审计 #12）
                         if !self.app.read_state().entries.is_empty() {
@@ -1467,16 +1470,16 @@ impl UiApp {
                 // 恒为 0，动作控件被分配到行矩形外且被 child clip_rect 裁掉不可点）
                 let label_w = (ui.available_width() - ACTIONS_W).max(40.0);
                 ui.allocate_ui(egui::Vec2::new(label_w, 18.0), |ui| {
-                    ui.add(
+                    let title_resp = ui.add(
                         egui::Label::new(
                             egui::RichText::new(&entry.title)
                                 .size(14.0)
                                 .color(p.text_primary),
                         )
                         .truncate(),
-                    )
+                    );
                     // 截断/缺字形兜底：悬停看完整标题（R4 视觉 P1 tofu 行衍生）
-                    .on_hover_text(&entry.title);
+                    theme::tooltip(&title_resp, &entry.title);
                 });
                 ui.add_space((ui.available_width() - ACTIONS_W).max(0.0));
                 if icon_button(ui, icon::EDIT, 14.0, "编辑配置").clicked() {
@@ -1489,11 +1492,15 @@ impl UiApp {
                     }
                 });
                 let mut on = entry.on;
-                let sw = theme::toggle_switch(ui, &mut on).on_hover_text(if on {
-                    "已生效，点击停用"
-                } else {
-                    "已停用，点击启用"
-                });
+                let sw = theme::toggle_switch(ui, &mut on);
+                theme::tooltip(
+                    &sw,
+                    if on {
+                        "已生效，点击停用"
+                    } else {
+                        "已停用，点击启用"
+                    },
+                );
                 // a11y 补名（D3，拨动开关换库 change）：库纯件无文本名——widget_info
                 // 显式覆盖。Role::Switch 必须显式传：egui 帧内同一 builder 二次填充
                 //（response.rs accesskit_node_builder 只插一次），CheckBox+selected=
@@ -1844,8 +1851,9 @@ impl UiApp {
             const TITLE_RESERVE: f32 = 380.0; // R5b ②：原 300 + 验证解析钮（状态徽章最长档+行数+钮+余量）
             let label_w = (ui.available_width() - TITLE_RESERVE).max(60.0);
             ui.allocate_ui(egui::Vec2::new(label_w, 20.0), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate())
-                    .on_hover_text(&entry.title);
+                let title_resp = ui
+                    .add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate());
+                theme::tooltip(&title_resp, &entry.title);
             });
             let status_map = self.edit_status.lock().expect("edit_status");
             match status_map.get(&entry.id) {
@@ -1966,7 +1974,8 @@ impl UiApp {
                         egui::Layout::centered_and_justified(egui::Direction::TopDown),
                     ),
                 );
-                theme::progress_ring(&mut slot, None, 16.0).on_hover_text("正在刷新…");
+                let ring_resp = theme::progress_ring(&mut slot, None, 16.0);
+                theme::tooltip(&ring_resp, "正在刷新…");
             } else if icon_button(ui, icon::REFRESH, 14.0, "立即刷新（写入缓存）").clicked()
             {
                 refresh_clicked = true;
@@ -1980,8 +1989,9 @@ impl UiApp {
             const TITLE_RESERVE: f32 = 300.0; // 图标 15 + 间距 + 行数 + 刷新时间 + 验证钮 + 余量
             let label_w = (ui.available_width() - TITLE_RESERVE).max(60.0);
             ui.allocate_ui(egui::Vec2::new(label_w, 20.0), |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate())
-                    .on_hover_text(&entry.title);
+                let title_resp = ui
+                    .add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate());
+                theme::tooltip(&title_resp, &entry.title);
             });
             ui.label(icon_label(icon::GLOBE, "", 15.0).color(p.text_secondary));
             // add_space 隔开图标与行数（RTL 顺序：钮/徽章/标题/图标/间距/行数/上次刷新）
@@ -2257,7 +2267,9 @@ impl UiApp {
                         if a.invalid_lines > 0 {
                             text.push_str(&format!(" · 可疑行:{}", a.invalid_lines));
                         }
-                        ui.label(text).on_hover_text(
+                        let applied_resp = ui.label(text);
+                        theme::tooltip(
+                            &applied_resp,
                             "可疑行 = 不符合「IP + 主机名」标准格式的行，已原样写入但不参与映射",
                         );
                     }
@@ -2274,22 +2286,23 @@ impl UiApp {
                 let dup_n = st.dup_warnings.groups.len() + st.dup_warnings.truncated;
                 if dup_n > 0 {
                     let tip = dup_tooltip(&st.dup_warnings);
-                    ui.colored_label(p.warning, format!("· 重名:{dup_n}"))
-                        .on_hover_text(tip);
+                    let dup_resp = ui.colored_label(p.warning, format!("· 重名:{dup_n}"));
+                    theme::tooltip(&dup_resp, tip);
                 }
                 // 区块外部修改冲突段（r5b-plan §2.4）：写入已暂缓的常驻可见态
                 let conflict_pending = st.pending_conflict.is_some();
                 let conflict_dismissed = st.conflict_dismissed;
                 if conflict_pending {
-                    ui.colored_label(
+                    let conflict_resp = ui.colored_label(
                         p.warning,
                         if conflict_dismissed {
                             "· hosts 待处理 ⚠（已暂缓）"
                         } else {
                             "· hosts 待处理 ⚠"
                         },
-                    )
-                    .on_hover_text(
+                    );
+                    theme::tooltip(
+                        &conflict_resp,
                         "系统 hosts 托管区块被外部修改，写入已暂缓；点行尾「处理冲突」选择覆盖重写或导入为条目",
                     );
                 }
@@ -2326,10 +2339,14 @@ impl UiApp {
                 // 行尾反馈区：长错误全 truncate + tooltip（R4 N5）
                 if let Some(t) = apply_fail {
                     ui.separator();
-                    ui.add(egui::Label::new(egui::RichText::new(&t).color(p.danger)).truncate())
-                        .on_hover_text(format!(
+                    let apply_fail_resp =
+                        ui.add(egui::Label::new(egui::RichText::new(&t).color(p.danger)).truncate());
+                    theme::tooltip(
+                        &apply_fail_resp,
+                        format!(
                             "{t}\n\n回退兜底：滚动备份 hosts.bak / hosts.bak-first 在 %APPDATA%\\rust-switchhosts\\"
-                        ));
+                        ),
+                    );
                     // 重试应用（R5 UE #2）：apply 失败不再死路——环境性失败（杀软
                     // 锁文件等）修好后可手动重触发，不必「随便改点东西」。
                     // 冲突未决态下盲目重试只会再吃一次跳写失败 → 改为重开冲突模态
@@ -2368,19 +2385,22 @@ impl UiApp {
                 }
                 if let Some(t) = post_cmd_fail {
                     ui.separator();
-                    ui.add(egui::Label::new(egui::RichText::new(&t).color(p.warning)).truncate())
-                        .on_hover_text(&t);
+                    let post_cmd_resp =
+                        ui.add(egui::Label::new(egui::RichText::new(&t).color(p.warning)).truncate());
+                    theme::tooltip(&post_cmd_resp, &t);
                 }
                 // 错误仅 10s 新鲜期显示（旧错误永驻误导新操作，UE 审计 #22）
                 if let Some(err) = last_error.fresh() {
                     ui.separator();
-                    ui.add(egui::Label::new(egui::RichText::new(&err).color(p.danger)).truncate())
-                        .on_hover_text(&err);
+                    let last_err_resp =
+                        ui.add(egui::Label::new(egui::RichText::new(&err).color(p.danger)).truncate());
+                    theme::tooltip(&last_err_resp, &err);
                 }
                 if let Some(info) = last_info.lock().expect("last_info").as_ref() {
                     ui.separator();
-                    ui.add(egui::Label::new(egui::RichText::new(info).color(p.accent)).truncate())
-                        .on_hover_text(info);
+                    let last_info_resp =
+                        ui.add(egui::Label::new(egui::RichText::new(info).color(p.accent)).truncate());
+                    theme::tooltip(&last_info_resp, info);
                 }
             });
             // 冲突重开入口的 error 复位（r3-M-r3-10）：重开 = 新动作周期，
@@ -3045,7 +3065,8 @@ impl UiApp {
                     .max_rect(rect)
                     .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
             );
-            theme::progress_ring(&mut slot, None, 16.0).on_hover_text("正在验证解析…");
+            let ring_resp = theme::progress_ring(&mut slot, None, 16.0);
+            theme::tooltip(&ring_resp, "正在验证解析…");
         } else if ui.button("验证解析").clicked() {
             let global_busy = self.verify_in_flight.lock().expect("verify_in_flight").is_some();
             if global_busy {
@@ -3097,17 +3118,17 @@ impl UiApp {
                         ui.horizontal(|ui| {
                             // 定宽三列：主机名 200 / 期望 180 / 判定吃剩余
                             ui.allocate_ui(egui::Vec2::new(200.0, 18.0), |ui| {
-                                ui.add(
+                                let hostname_resp = ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(&row.hostname)
                                             .family(egui::FontFamily::Monospace),
                                     )
                                     .truncate(),
-                                )
-                                .on_hover_text(&row.hostname);
+                                );
+                                theme::tooltip(&hostname_resp, &row.hostname);
                             });
                             ui.allocate_ui(egui::Vec2::new(180.0, 18.0), |ui| {
-                                ui.add(
+                                let expected_resp = ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(format!(
                                             "期望 {}",
@@ -3117,8 +3138,8 @@ impl UiApp {
                                         .color(p.text_secondary),
                                     )
                                     .truncate(),
-                                )
-                                .on_hover_text(row.expected.join(", "));
+                                );
+                                theme::tooltip(&expected_resp, row.expected.join(", "));
                             });
                             match &row.verdict {
                                 crate::resolve::Verdict::Pass => {
@@ -3131,8 +3152,8 @@ impl UiApp {
                                     );
                                 }
                                 crate::resolve::Verdict::Fail(e) => {
-                                    ui.colored_label(p.danger, format!("✗ {e}"))
-                                        .on_hover_text(e);
+                                    let fail_resp = ui.colored_label(p.danger, format!("✗ {e}"));
+                                    theme::tooltip(&fail_resp, e);
                                 }
                             }
                         });
@@ -3672,15 +3693,21 @@ impl UiApp {
                                 })
                                 .response;
                             if let Some(err) = &mcp_err {
-                                badge
-                                    .on_hover_text(format!("{err}（状态栏同步显示，5s 自动重试）"));
+                                theme::tooltip(
+                                    &badge,
+                                    format!("{err}（状态栏同步显示，5s 自动重试）"),
+                                );
                             } else if mcp_status_text.contains("运行中") {
-                                badge.on_hover_text(format!(
-                                    "HTTP JSON-RPC 已监听 127.0.0.1:{}，agent 经 /mcp 编程接入",
-                                    self.app.read_state().mcp_status.port
-                                ));
+                                theme::tooltip(
+                                    &badge,
+                                    format!(
+                                        "HTTP JSON-RPC 已监听 127.0.0.1:{}，agent 经 /mcp 编程接入",
+                                        self.app.read_state().mcp_status.port
+                                    ),
+                                );
                             } else {
-                                badge.on_hover_text(
+                                theme::tooltip(
+                                    &badge,
                                     "设置开关未启用；启用后本机 agent 可编程读写 hosts",
                                 );
                             }
@@ -6918,5 +6945,125 @@ mod snapshot_tests {
                 .edited,
             "A6：收敛复位后编辑标记应复位（恢复跟随武装）"
         );
+    }
+
+    // ---- tooltip 换库（change 2026-11-20-fluent2-tooltip）--------------------
+    // A1 代表位悬停显弹层 ×4 + A2 caption 点击回归 + A3 动态文案逐字符
+    //（40-acceptance §A，接线类断言随实现钉住）。手法钉位（设计定稿）：
+    // - delay=0 置零必须在 app 构造之后（h.ctx.all_styles_mut——Harness.ctx
+    //   pub 字段）：本仓 install_styles 跑在 UiApp 构造器内（new_common），
+    //   with_context_setup 期置零会被构造器二次装配覆写回 0.8 → 短拍必假红
+    //   （r2-I-2；库 tests/tooltip.rs 的 setup 闭包内置零落位在本仓时序不
+    //   成立，禁照抄落位）
+    // - 弹层在场断言走 Role::Tooltip 节点查询（r2-I-1/r3-M-3）：条目行标题
+    //   锚件 Label 与弹层内容 Label 同 role 同串、主题快切钮 a11y 名==tip 串
+    //   ——get_by_label 在这些位双匹配 panic；get_all 族空匹配 panic 假红
+    //   ——一律 query 变体（is_some / count）
+    #[tokio::test]
+    async fn t_tooltip_hover_shows_layer_and_click_regression() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        // delay=0 置零：app 构造后（r2-I-2 落位钉）
+        h.ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        h.step();
+        // 位 1（caption ✕，链拆语句形态）：锚件 a11y 名「关闭窗口」≠ tip，
+        // 文案断言单匹配安全；只悬停不点击（click 会发 Close 命令）
+        let close_rect = h
+            .get_by_role_and_label(egui::Role::Button, "关闭窗口")
+            .rect();
+        h.hover_at(close_rect.center());
+        h.run();
+        assert!(
+            h.query_by_role(egui::Role::Tooltip).is_some(),
+            "A1：caption ✕ 悬停应显弹层（Role::Tooltip 在场）"
+        );
+        h.get_by_label("隐藏到托盘（不退出）");
+        // 位 2（条目行开关，动态文案 on=true 分支）：锚件 label=「拨动开关：…」
+        // ≠ tip，文案断言单匹配安全
+        let sw_rect = h
+            .get_by_role_and_label(egui::Role::Switch, "拨动开关：开发环境")
+            .rect();
+        h.hover_at(sw_rect.center());
+        h.run();
+        assert!(
+            h.query_by_role(egui::Role::Tooltip).is_some(),
+            "A1：条目行开关悬停应显弹层（Role::Tooltip 在场）"
+        );
+        h.get_by_label("已生效，点击停用");
+        // 位 3（条目行标题，同串位）：锚件 Label 与弹层内容 Label 同 role 同串
+        // ——只断 Role::Tooltip 计数，禁 get_by_label（r2-I-1 双匹配 panic）。
+        // 实测坑（r2-I-1 变体）：UiApp 构造默认选中首条目（new_common）→ 编辑
+        // 区标题行锚件与列表行标题锚件**同串并存**（两锚均在迁移面 :1479/:1847）
+        // ——hover 前查询就双匹配。先置 selected_id=None 关编辑区消同串锚件，
+        // rect 须在 hover 前取（hover 后弹层内容 Label 同串入树）
+        h.state_mut().selected_id = None;
+        h.step();
+        let title_rect = h
+            .get_by_role_and_label(egui::Role::Label, "开发环境")
+            .rect();
+        h.hover_at(title_rect.center());
+        h.run();
+        assert!(
+            h.query_all_by_role(egui::Role::Tooltip).count() >= 1,
+            "A1：条目行标题悬停应显弹层（Role::Tooltip 计数 ≥1）"
+        );
+        // 指针离锚 → 弹层关（egui 离锚即关语义随迁移保持）；标题栏拖拽区空白
+        h.hover_at(egui::pos2(400.0, 18.0));
+        h.run();
+        assert_eq!(
+            h.query_all_by_role(egui::Role::Tooltip).count(),
+            0,
+            "指针离锚后弹层应关闭"
+        );
+        // A2：caption 钮链拆语句后 .clicked() 消费不断——主题快切点击 →
+        // applied_theme 翻转（t_caption_buttons_click_and_theme_flip 同口径）
+        h.get_by_role_and_label(egui::Role::Button, "切换到浅色主题")
+            .click();
+        h.run();
+        assert_eq!(
+            h.state().applied_theme,
+            ThemePref::Light,
+            "A2：主题快切 clicked 应照常消费（链拆语句后不断）"
+        );
+    }
+
+    /// A1 位 4 + A3：设置错误 badge 悬停显弹层 + 动态 format! 文案逐字符
+    ///（r3-M-3 安全位——锚件 label「错误」≠ tip，get_by_label 单匹配；
+    /// get_by_label 精确等值，注入 err + 固定后缀差一字即 panic）。
+    /// badge = Frame response，内层 label rect ⊆ 外框 rect——悬停内层即命中。
+    #[tokio::test]
+    async fn t_tooltip_badge_error_tip_text_exact() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        // 错误态注入（McpStatus.error pub 字段）+ 设置弹窗注入（pending 未
+        // 初始化时 draw_settings_dialog 自派生，无需预置）
+        h.state_mut().startup_apply_done = true;
+        h.state_mut().app.write_state().mcp_status.error = Some("端口被占用".to_string());
+        h.state_mut().show_settings = true;
+        h.ctx.all_styles_mut(|s| s.interaction.tooltip_delay = 0.0);
+        h.step();
+        h.step(); // Modal 首帧 sizing 收敛（conflict-modal 先例）
+        let badge_rect = h.get_by_role_and_label(egui::Role::Label, "错误").rect();
+        h.hover_at(badge_rect.center());
+        h.run();
+        assert!(
+            h.query_by_role(egui::Role::Tooltip).is_some(),
+            "A1：设置错误 badge 悬停应显弹层（Role::Tooltip 在场）"
+        );
+        // A3：动态 format! 文案逐字符一致
+        h.get_by_label("端口被占用（状态栏同步显示，5s 自动重试）");
     }
 }

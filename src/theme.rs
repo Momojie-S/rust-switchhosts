@@ -52,6 +52,10 @@ pub use egui_fluent2::{content_dialog, ContentDialog, ContentDialogButton, Conte
 // 零消费触发 unused_imports）——DARK/LIGHT 先例同款局部豁免
 #[allow(unused_imports)]
 pub use egui_fluent2::INFOBAR_CLOSE_BUTTON_LABEL;
+// 悬停提示（阶段二迁移⑨）：库 tooltip（Fluent 档弹层）——ui.rs 24 处
+// on_hover_text 全量换装；tooltip_bottom 不转发（无消费位——贴顶场景由
+// 库翻面机制覆盖，toggle_switch_labeled 同款先例）
+pub use egui_fluent2::tooltip;
 
 // ---------------------------------------------------------------------------
 // hosts 语法高亮 token（hosts 行高亮是本项目专属语义，不进库 Palette）：
@@ -108,8 +112,9 @@ pub const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold
 ///   单行四处与 hosts 多行编辑器均已迁库（聚焦=accent 下划线，不走本槽），
 ///   本槽聚焦边框消费位清零——「库版 accent 实底成对演进」议题随之消解，
 ///   整对维持现状恢复点（stroke=accent 兼选中文字色，2026-11-19 裁定）
-/// - `popup_shadow` 恢复 egui 基线——项目 Modal 弹窗（Frame::popup）与 tooltip
-///   消费此槽，ui-style.md §1「window/popup 阴影保留 egui 默认」裁定延续
+/// - `popup_shadow` 恢复 egui 基线——项目 Modal 弹窗（Frame::popup）消费此槽
+///   （tooltip 已于阶段二迁移⑨换库件——弹层家族无阴影，不再消费本槽），
+///   ui-style.md §1「window/popup 阴影保留 egui 默认」裁定延续
 ///   ——**阶段二弹层语言重议时重审**
 ///
 /// `text_cursor` 采库版 accent 不动（唯一采纳演进，唯一预期视觉变化）
