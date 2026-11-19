@@ -3,7 +3,8 @@
 //!   本模块 `pub use` 转发，调用点零改动；token 变更只改库侧
 //! - 项目特有件：install_styles 项目装配包装（库版 + 三差异槽位恢复，10-ui §1）、
 //!   SyntaxColors（hosts 语法高亮两 token，项目专属语义）、hosts_line_job、
-//!   filled_button / paint_focus_ring（阶段二控件迁移时统一到库）
+//!   filled_button 转发壳（库件 + atom align2 两段式布局适配，钮类四件已于
+//!   阶段二迁库）/ paint_focus_ring（钮外自绘件焦点环，项目自持）
 //! - Inter 兜底字节常量留项目（assets/fonts/）：main.rs 经 FontFallback 传入库
 //!   install_fonts（字体栈安装规则见库 fonts.rs 模块文档）
 //!
@@ -130,55 +131,43 @@ pub fn install_styles(ctx: &Context) {
     }
 }
 
-/// 实底按钮（保存/删除/确认导入等 primary/danger，§8.2）：自绘 hover/pressed——
-/// egui 0.37 显式 `.fill()` 会覆盖全局状态档（button.rs widget_style 后无条件
-/// frame.fill(fill)），hover/pressed 无反馈；本 helper 复刻 Button 尺寸
-/// （button_padding + Button 字阶）并做 Fluent 状态交替：hover 提亮 10%、
-/// pressed 压暗 12% + 下移 1px；disabled 压暗混底色（禁用不止视于 hover）。
-/// 库重建 button 控件后迁出（阶段二）
+/// 实底按钮（保存/删除/确认导入等 primary/danger，§8.2）：库 `filled_button`
+/// 转发壳——签名逐参一致（enabled 参全库唯一），调用点零改动。
+/// 壳内做 atom align2 布局上下文适配（两段式，D10/r3-C-1 定稿）：库件载体
+/// egui::Button 走 atom 布局，align2 缺省回退宿主 `ui.layout().align2()`——
+/// RTL TOP 宿主（编辑弹窗保存钮行）下文字钉盒顶 ≈1-2px；先让宿主布局落盒、
+/// 再 scope_builder(该盒 + RTL Center) 调库恢复居中。
 pub fn filled_button(
     ui: &mut Ui,
     text: impl Into<WidgetText>,
     fill: Color32,
     enabled: bool,
 ) -> egui::Response {
-    let p = palette(ui.ctx().theme());
-    let label: String = text.into().text().to_string();
-    let font_id = egui::FontId::proportional(ui.text_style_height(&TextStyle::Button));
-    let galley = ui.painter().layout_no_wrap(label.clone(), font_id, p.accent_fg);
-    let padding = ui.style().spacing.button_padding;
-    let size = galley.size() + 2.0 * padding;
-    let (rect, resp) = ui.allocate_exact_size(
-        size,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
+    let text = text.into();
+    // 量宽取法钉死（r4-I-1 红线）：与库内 atom Button 同源同 FontId（Body 槽
+    // 真字号 14）——禁用 `ui.text_style_height()`（返回行高 ≈字号×1.15，自绘
+    // 旧版即以行高当字号的缺陷先例，照抄则盒偏大、库件贴盒右缘右移）；颜色
+    // 占位不参与量宽（盒宽 = 文字宽 + BUTTON_PADDING×2）
+    let font_id = ui.style().text_styles[&TextStyle::Body].clone();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.text().to_owned(), font_id, Color32::WHITE);
+    let size = Vec2::new(
+        galley.size().x + 2.0 * egui_fluent2::BUTTON_PADDING.x,
+        egui_fluent2::BUTTON_HEIGHT,
     );
-    let (fill, dy) = if !enabled {
-        (mix_colors(fill, p.window_bg, 0.45), 0.0)
-    } else if resp.is_pointer_button_down_on() {
-        (mix_colors(fill, Color32::BLACK, 0.12), 1.0)
-    } else if resp.hovered() {
-        (mix_colors(fill, p.accent_fg, 0.10), 0.0)
-    } else {
-        (fill, 0.0)
-    };
-    let rect = rect.translate(Vec2::new(0.0, dy));
-    ui.painter_at(rect)
-        .rect_filled(rect, CornerRadius::same(4), fill);
-    ui.painter().galley(
-        egui::Pos2::new(
-            rect.left() + padding.x,
-            rect.center().y - 0.5 * galley.size().y,
-        ),
-        galley,
-        p.accent_fg,
-    );
-    paint_focus_ring(ui, &resp, rect, 4);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label.clone()));
-    resp
+    // 两段式：宿主布局落盒（RTL TOP / horizontal / top_down 一体正确），
+    // 占位 Sense::hover 不拦点击（命中与 tooltip 归内层库件）；游标推进幂等
+    //（占位即推进一次，scope 末尾以子 min_rect 再推进一次——advance_after_rects
+    // 主轴绝对赋值，同盒二次推进结果不变）
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .layout(egui::Layout::right_to_left(egui::Align::Center))
+            .max_rect(rect),
+        |ui| egui_fluent2::filled_button(ui, text, fill, enabled),
+    )
+    .inner
 }
 
 /// 键盘焦点环（§8.2 可达性）：Tab 聚焦的自绘控件画 1.5px accent 圆角描边——
@@ -186,7 +175,8 @@ pub fn filled_button(
 /// 定义在 theme.rs（唯一依赖 palette），ui.rs 各自绘控件共用。
 /// 留项目自持、不转发库版（决策 D10）：库版无 `has_focus` 门控（门控在库各控件
 /// 调用点）且描边 Inside→Outside 语义已变，同签名转发会编译通过但每帧常亮画环
-/// ——阶段二控件迁移统一到库约定后重审
+/// ——钮类四件已于阶段二迁库（残余调用点 = 条目行/side 行/seg_control 三处
+/// 非钮自绘件），本件继续项目自持
 pub fn paint_focus_ring(ui: &Ui, resp: &egui::Response, rect: Rect, radius: u8) {
     if resp.has_focus() {
         ui.painter_at(rect).rect_stroke(

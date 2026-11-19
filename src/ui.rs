@@ -1122,18 +1122,19 @@ impl UiApp {
                 let top = rect.top();
                 let mut x = rect.right() - margin - bw;
                 // ✕（hover 红；与原生关窗同一拦截路径 → logic() 隐藏托盘）
-                if caption_button_at(
+                let close_btn = caption_button_at(
                     ui,
                     egui::Rect::from_min_size(egui::pos2(x, top), Vec2::new(bw, bh)),
                     icon::CAPTION_CLOSE,
                     10.0,
                     p.danger_press,
                     true,
-                    "关闭窗口",
                 )
-                .on_hover_text("隐藏到托盘（不退出）")
-                .clicked()
-                {
+                .on_hover_text("隐藏到托盘（不退出）");
+                // a11y 读屏名调用点补（库件 caption 无 label 通道——20-api §2）
+                close_btn
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "关闭窗口"));
+                if close_btn.clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 x -= bw;
@@ -1143,34 +1144,37 @@ impl UiApp {
                 } else {
                     icon::CAPTION_MAX
                 };
-                if caption_button_at(
+                let max_btn = caption_button_at(
                     ui,
                     egui::Rect::from_min_size(egui::pos2(x, top), Vec2::new(bw, bh)),
                     max_glyph,
                     10.0,
                     p.hover_bg,
                     false,
-                    "最大化 / 还原",
                 )
-                .on_hover_text("最大化 / 还原")
-                .clicked()
-                {
+                .on_hover_text("最大化 / 还原");
+                // a11y 读屏名调用点补（库件 caption 无 label 通道——20-api §2）
+                max_btn.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, "最大化 / 还原")
+                });
+                if max_btn.clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
                 }
                 x -= bw;
                 // ─
-                if caption_button_at(
+                let min_btn = caption_button_at(
                     ui,
                     egui::Rect::from_min_size(egui::pos2(x, top), Vec2::new(bw, bh)),
                     icon::CAPTION_MIN,
                     10.0,
                     p.hover_bg,
                     false,
-                    "最小化",
                 )
-                .on_hover_text("最小化")
-                .clicked()
-                {
+                .on_hover_text("最小化");
+                // a11y 读屏名调用点补（库件 caption 无 label 通道——20-api §2）
+                min_btn
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "最小化"));
+                if min_btn.clicked() {
                     ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                 }
                 x -= bw;
@@ -1193,18 +1197,19 @@ impl UiApp {
                     icon::BRIGHTNESS => "切换到浅色主题",
                     _ => "切换到深色主题",
                 };
-                if caption_button_at(
+                let theme_btn = caption_button_at(
                     ui,
                     egui::Rect::from_min_size(egui::pos2(x, top), Vec2::new(bw, bh)),
                     glyph,
                     13.0,
                     p.hover_bg,
                     false,
-                    tip,
                 )
-                .on_hover_text(tip)
-                .clicked()
-                {
+                .on_hover_text(tip);
+                // a11y 读屏名调用点补（库件 caption 无 label 通道——20-api §2）
+                theme_btn
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tip));
+                if theme_btn.clicked() {
                     let target = match pref {
                         ThemePref::Dark => ThemePref::Light,
                         ThemePref::Light | ThemePref::System => ThemePref::Dark,
@@ -3934,9 +3939,10 @@ fn readonly_badge(ui: &mut egui::Ui) {
         });
 }
 
-/// Win11 标题栏 caption 按钮（绝对坐标命中区；hover 底色，close 用 danger_press）。
-/// 标题栏禁用布局式定位（new_child 的 available_width 无限值 / with_layout child
-/// 不渲染两条老坑，ui-style.md §8.3 实现留痕），统一绝对坐标
+/// Win11 标题栏 caption 按钮：库 `caption_button_at` 直转——rect 绝对坐标命中区
+/// （标题栏禁用布局式定位两条老坑，ui-style.md §8.3 实现留痕，库件同为
+/// allocate_rect 手绘路线）。库件无 label 通道（button.md 坑注），a11y 读屏名
+/// 归调用点 widget_info 补（⑪ widget_info 覆盖先例）
 fn caption_button_at(
     ui: &mut egui::Ui,
     rect: egui::Rect,
@@ -3944,36 +3950,8 @@ fn caption_button_at(
     size: f32,
     hover_fill: egui::Color32,
     is_close: bool,
-    label: &str,
 ) -> egui::Response {
-    let resp = ui.allocate_rect(rect, Sense::click());
-    let p = theme::palette(ui.ctx().theme());
-    let painter = ui.painter_at(rect);
-    // 按下档优先判定（按下时 hovered 恒真，else-if 顺序会让 pressed 不可达）
-    if resp.is_pointer_button_down_on() {
-        painter.rect_filled(
-            rect,
-            egui::CornerRadius::ZERO,
-            hover_fill.gamma_multiply(0.6),
-        );
-    } else if resp.hovered() {
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, hover_fill);
-    }
-    let text_color = if is_close && resp.hovered() {
-        p.accent_fg
-    } else {
-        p.text_primary
-    };
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        glyph.to_string(),
-        egui::FontId::proportional(size),
-        text_color,
-    );
-    theme::paint_focus_ring(ui, &resp, rect, 0);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.to_string()));
-    resp
+    egui_fluent2::caption_button_at(ui, rect, glyph, size, hover_fill, is_close)
 }
 
 /// 首启信息条 severity 映射（库 InfoBar 四档色面，D2 三档语义）：Imported→
@@ -3989,88 +3967,30 @@ fn startup_severity(notice: &store::StartupLoad) -> Option<theme::InfoBarSeverit
     }
 }
 
-/// 行内小图标按钮（✏ 🗑 等）：自绘 Fluent subtle 状态（§8.2 交互反馈）——
-/// hover 淡入 0.08s 底色、pressed 深一档 + 下移 1px；egui Button frame(false)
-/// 无任何状态底，是「悬浮没反应」的根因（2026-11-15 用户反馈）
+/// 行内小图标按钮（✏ 🗑 等）：库 `icon_button` 转发壳——两段式 atom align2
+/// 适配（D10/r3-C-1 定稿）：库件载体 egui::Button 走 atom 布局，align2 缺省
+/// 回退宿主 `ui.layout().align2()`，RTL TOP 标题行宿主下字形钉盒顶 ≈4px；
+/// 先让宿主布局落盒（占位/推进与自绘直落一致）、再 scope_builder(该盒 +
+/// RTL Center) 调库恢复居中。tip 悬停 tooltip 且兼作 a11y label（库件内建）
 fn icon_button(ui: &mut egui::Ui, glyph: char, size: f32, tip: &str) -> egui::Response {
-    let p = theme::palette(ui.ctx().theme());
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), egui::Sense::click());
-    let t = ui
-        .ctx()
-        .animate_value_with_time(resp.id, if resp.hovered() { 1.0 } else { 0.0 }, 0.08);
-    if t > 0.01 {
-        let base = if resp.is_pointer_button_down_on() {
-            p.pressed_bg
-        } else {
-            p.hover_bg
-        };
-        let a = (base.a() as f32 * t) as u8;
-        let fill = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a);
-        ui.painter_at(rect)
-            .rect_filled(rect, egui::CornerRadius::same(4), fill);
-    }
-    let dy = if resp.is_pointer_button_down_on() {
-        1.0
-    } else {
-        0.0
-    };
-    ui.painter().text(
-        rect.center() + egui::Vec2::new(0.0, dy),
-        egui::Align2::CENTER_CENTER,
-        glyph.to_string(),
-        egui::FontId::proportional(size),
-        p.text_primary,
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::splat(egui_fluent2::ICON_BUTTON_SIZE),
+        egui::Sense::hover(),
     );
-    theme::paint_focus_ring(ui, &resp, rect, 4);
-    let resp = resp.on_hover_text(tip);
-    // label=tip + enabled 透传（本 change A2 断言面：行内 🗑 add_enabled_ui
-    // 的 disabled 态经 ui.is_enabled() 落 accesskit disabled 位，kittest By
-    // predicate 可查；同时补齐 icon_button 的可访问性名——读屏可辨）
-    let enabled = ui.is_enabled();
-    resp.widget_info(move || egui::WidgetInfo::labeled(egui::Role::Button, enabled, tip.to_string()));
-    resp
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .layout(egui::Layout::right_to_left(egui::Align::Center))
+            .max_rect(rect),
+        |ui| egui_fluent2::icon_button(ui, glyph, size, tip),
+    )
+    .inner
 }
 
-/// 扁平文本按钮（设置弹窗开关行 label，§8.6）：整块命中 + hover 淡入底 +
-/// pressed 下移 1px——Label::sense(click) 只有文字矩形可点且 hover 零反馈
+/// 扁平文本按钮（设置弹窗开关行 label，§8.6）：库 `flat_text_button` 直转——
+/// 四调用点宿主全为 right_to_left(Center)（align2 已垂直居中），无需 align2
+/// 适配；`&str` 经 `impl Into<WidgetText>` 兼容，label 由 egui::Button 载体白得
 fn flat_text_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let p = theme::palette(ui.ctx().theme());
-    let font = egui::FontId::proportional(14.0);
-    let gal = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), font.clone(), p.text_primary);
-    let pad = egui::Vec2::new(6.0, 4.0);
-    let (rect, resp) = ui.allocate_exact_size(gal.size() + 2.0 * pad, egui::Sense::click());
-    let t = ui
-        .ctx()
-        .animate_value_with_time(resp.id, if resp.hovered() { 1.0 } else { 0.0 }, 0.08);
-    if t > 0.01 {
-        let base = if resp.is_pointer_button_down_on() {
-            p.pressed_bg
-        } else {
-            p.hover_bg
-        };
-        let a = (base.a() as f32 * t) as u8;
-        let fill = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), a);
-        ui.painter_at(rect)
-            .rect_filled(rect, egui::CornerRadius::same(4), fill);
-    }
-    let dy = if resp.is_pointer_button_down_on() {
-        1.0
-    } else {
-        0.0
-    };
-    ui.painter().galley(
-        egui::Pos2::new(
-            rect.left() + pad.x,
-            rect.center().y - 0.5 * gal.size().y + dy,
-        ),
-        gal,
-        p.text_primary,
-    );
-    theme::paint_focus_ring(ui, &resp, rect, 4);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
-    resp
+    egui_fluent2::flat_text_button(ui, text)
 }
 
 /// 分段选择器（连体容器版，R3 视觉 P2-3：原两颗独立 seg_button 中缝 8px 不是
@@ -5251,6 +5171,148 @@ mod snapshot_tests {
             "A3：autostart 保持 false（未触发 schtasks）"
         );
         assert!(!st.settings.hotkey_enabled, "A3：hotkey_enabled 落地");
+    }
+
+    // ---- 按钮家族换库（change 2026-11-19-fluent2-button-family）--------------
+    // A1 caption 四钮交互链 + A2 a11y label 恢复钉 + A3 filled 保存钮链
+    //（40-acceptance §A，接线类断言随实现钉住）。
+    // 时序家规：kittest click 只入队不推帧——每次 click 后 run()；保存走
+    // tokio spawn 异步消费——yield_now+run 轮询（t_text_edit_title_enter_saves
+    // 先例）。caption 四钮同 role 并存（get_by_label 双匹配必 panic 家规），
+    // 一律 role+label 通道。
+
+    /// A1+A2：标题栏四钮 label 可达（caption 调用点 widget_info 补名——库件
+    /// 无 label 通道，迁移丢失面的回归钉）+ ✕/□/─ 三钮 click 通路存在
+    ///（ViewportCommand 属 eframe 层 headless 不可断，窗控语义归实机第 4 层）
+    /// + 主题快切钮 state 断言（点击后 applied_theme 翻转 + pending_settings
+    /// 随写——纯 state 可查面）；A2 另两类：icon labeled(tip)（条目行 ✏，
+    /// 库件内建 labeled）可查。A2 filled labeled(text) 由 A3 保存钮链覆盖
+    ///（egui::Button 载体白得 label）
+    #[tokio::test]
+    async fn t_caption_buttons_click_and_theme_flip() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.state_mut().selected_id = Some("a1".to_string());
+        h.step();
+        // A2 caption 四钮 label 恢复钉（Dark pref → ☀ glyph → 快切 tip =
+        // 「切换到浅色主题」）：query 单节点命中即证（get 同通道，空匹配 panic）
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, "关闭窗口").is_some(),
+            "A2：✕ 钮读屏名（调用点 widget_info 补）应可查"
+        );
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, "最大化 / 还原").is_some(),
+            "A2：□ 钮读屏名应可查"
+        );
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, "最小化").is_some(),
+            "A2：─ 钮读屏名应可查"
+        );
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, "切换到浅色主题").is_some(),
+            "A2：主题快切钮读屏名（tip 变量）应可查"
+        );
+        // A2 icon 类：条目行 ✏ label=tip（库 icon_button 内建 labeled(tip)）
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, "编辑配置").is_some(),
+            "A2：icon 钮 label=tip（库件内建）应可查"
+        );
+        // A1 ✕/□/─ 三钮：click 不炸即证（label 可达 + 点击通路存在）
+        h.get_by_role_and_label(egui::Role::Button, "关闭窗口").click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::Button, "最大化 / 还原")
+            .click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::Button, "最小化").click();
+        h.run();
+        // A1 主题快切钮：state 断言（Dark → Light 翻转 + pending 随写）
+        h.get_by_role_and_label(egui::Role::Button, "切换到浅色主题")
+            .click();
+        h.run();
+        assert_eq!(
+            h.state().applied_theme,
+            ThemePref::Light,
+            "A1：主题快切点击应翻转 applied_theme Dark→Light"
+        );
+        let pending = &h
+            .state()
+            .pending_settings
+            .as_ref()
+            .expect("A1：主题快切应写 pending_settings（持久化防抖缓冲）")
+            .0;
+        assert_eq!(
+            pending.theme,
+            ThemePref::Light,
+            "A1：pending.theme 应随快切写 Light"
+        );
+    }
+
+    /// A3：filled 保存钮链——编辑弹窗 → 库 filled_button「保存」（A2 filled
+    /// labeled(text) 白得的同通道）→ 点击 → 保存路径断言。仿
+    /// t_text_edit_title_enter_saves：注入异值标题（同值重存无可观测差）+
+    /// 守卫（startup_apply_done / flushdns off / save_in_flight=false 初始态
+    /// ——点击帧校验分支放行）。save_in_flight disabled 档不涉（成功路径
+    /// 不回位——r2-I1 同口径），disabled 断言随行不立
+    #[tokio::test]
+    async fn t_filled_button_save_saves() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        h.state_mut().startup_apply_done = true;
+        h.state_mut().app.write_state().settings.flush_dns_after_apply = false;
+        h.state_mut().edit_dialog = Some(EditDialog {
+            edit_id: Some("a1".to_string()),
+            title: "新标题".to_string(),
+            kind: EntryKind::Local,
+            url: String::new(),
+            interval: None,
+            interval_custom_label: None,
+            error: None,
+            save_in_flight: false,
+        });
+        h.step();
+        h.step(); // Modal sizing 收敛后再交互（conflict-modal 先例）
+        // 防空转守卫：保存钮必须在场（label=「保存」，save_in_flight=false）
+        assert!(
+            h.query_by_role_and_label(egui::Role::Button, "保存").is_some(),
+            "前置：filled 保存钮（label=「保存」）应在场"
+        );
+        h.get_by_role_and_label(egui::Role::Button, "保存").click();
+        h.run();
+        // 确定性轮询（r3-M5）：异步保存结果被 poll 消费后才关弹窗
+        for _ in 0..100 {
+            if h.state().edit_dialog.is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+            h.run();
+        }
+        assert!(
+            h.state().edit_dialog.is_none(),
+            "轮询上限 100 次超限：保存未完成、编辑弹窗未关"
+        );
+        let st = h.state().app.read_state();
+        let saved = st
+            .entries
+            .iter()
+            .find(|e| e.id == "a1")
+            .expect("local 条目应仍在场");
+        assert_eq!(
+            saved.title, "新标题",
+            "点击保存应把条目标题更新为注入异值"
+        );
     }
 
     // ---- 内容对话框换库（change 2026-11-18-fluent2-content-dialog）------------
