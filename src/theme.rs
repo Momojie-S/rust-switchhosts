@@ -24,7 +24,10 @@ use egui::{
 // bin 的 pub use 未被 crate 内消费会触发 unused_imports，仅对这两项局部豁免
 #[allow(unused_imports)]
 pub use egui_fluent2::{DARK, LIGHT};
-pub use egui_fluent2::{Palette, apply_preference, icon, icon_text, mix_colors, palette};
+pub use egui_fluent2::{
+    ACCENT_HOVER_OPACITY, ACCENT_PRESSED_OPACITY, Palette, apply_preference, icon, icon_text,
+    mix_colors, palette,
+};
 // 阶段二组件迁移转发（一组件一行，随消费位落门面）：ui.rs 两处下拉
 // （编辑弹窗刷新间隔 / 设置弹窗界面字号）+ 四处单行文本框
 // （列表过滤框 / 编辑弹窗标题与 URL / 设置·apply 后置命令）
@@ -56,6 +59,9 @@ pub use egui_fluent2::INFOBAR_CLOSE_BUTTON_LABEL;
 // on_hover_text 全量换装；tooltip_bottom 不转发（无消费位——贴顶场景由
 // 库翻面机制覆盖，toggle_switch_labeled 同款先例）
 pub use egui_fluent2::tooltip;
+// disabled 指因变体（库迭代㉙ opt-in）：disabled 也弹，enabled 分支与 tooltip
+// 逐字一致——零弹靠调用点分支门控（ui.rs 验证钮 global_busy 位）
+pub use egui_fluent2::tooltip_on_disabled;
 
 // ---------------------------------------------------------------------------
 // hosts 语法高亮 token（hosts 行高亮是本项目专属语义，不进库 Palette）：

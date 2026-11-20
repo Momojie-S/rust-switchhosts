@@ -337,11 +337,14 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   标题与 URL / 设置·后置命令四处 + hosts 多行编辑器（2026-11-19 随阶段二组件迁移⑥
   换装）共五处换装。控件形态随库（32px 高 input_bg 底 + 1px 边框圆角 4、聚焦底边
   accent 2px 下划线、聚焦+非空清除钮（点击清空、不转移焦点）），规格真源 = egui-fluent2
-  `docs/dev/components/text-edit.md`；宽度经 `text_edit_width` spacing 逐调用点覆盖
-  （过滤框满宽 / 标题与 URL 300 / 后置命令默认 280）；键语义保持：Esc 清过滤、
+  `docs/dev/components/text-edit.md`；单行宽度经 `text_edit_width` spacing 逐调用点
+  覆盖（过滤框满宽 / 标题与 URL 300 / 后置命令默认 280——hint 形态调用点四处
+  皆无 `_with_width` 组合变体〔家族签名核对，2026-11-20〕：三处 spacing 通道
+  维持、后置命令默认 280 本无覆盖）；键语义保持：Esc 清过滤、
   标题 Enter=保存（UE 审计 #6）。多行 `multiline_text_edit`（hosts 正文编辑器）：
-  官方 TextBox 单模板——Wrap 单档折行（宽度通道：调用侧 `text_edit_width` spacing
-  设可用宽，egui 默认 280px 需逐点覆盖）、高度封顶态内建纵向滚动（消费侧传可用高）、
+  官方 TextBox 单模板——Wrap 单档折行（宽度：库默认撑满 desired(available)，
+  2026-11-20 库迭代㉙改——调用侧 spacing 覆盖已撤，唯一消费位零逐点覆盖）、
+  高度封顶态内建纵向滚动（消费侧传可用高）、
   聚焦 accent 2px 底边下划线、hint 占位、无清除钮（官方多行恒无）、Enter 换行不丢焦；
   行号列随迁撤除（行数统计由编辑区标题行「N 行 · M B」承接）；编辑器 id = per-entry
   scope_id 作用域（跨条目 undoer 隔离 + 兄弟控件移位免疫）；无 layouter/字体通道
@@ -414,12 +417,12 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   Response 的 Fluent 档弹层（layer_bg 底 + border_default 1px + 圆角 4 +
   内距 (9,6,9,8) + 最大宽 320 + 12 号字自动换行 + 淡入 83ms + **无阴影**
   〔弹层家族纪律〕）——全 app 悬停弹层统一走库件（egui 原生
-  on_hover_text 链已清零；icon_button tip 通道库内同源），默认上方档贴顶
-  自动翻下方、键盘聚焦亦显、首显 0.8s（install_styles 全链生效）。唯一
-  例外（2026-11-20 随 F3 验证钮 disabled 反馈补）：disabled 控件的指因
-  提示走 egui 原生 `on_disabled_hover_text`——库 tooltip 开条件
-  `resp.enabled()` 硬门禁（egui-fluent2 tooltip.rs:198-199），disabled 钮
-  Fluent 档永不弹；enabled 控件仍一律库件。带名
+  on_hover_text / on_disabled_hover_text 链已清零；icon_button tip 通道
+  库内同源），默认上方档贴顶自动翻下方、键盘聚焦亦显、首显 0.8s
+  （install_styles 全链生效）；disabled 控件的指因提示一律库件
+  `tooltip_on_disabled` 变体（2026-11-20 随库迭代㉙接入：opt-in 设计——
+  disabled 也弹，enabled 分支行为与 `tooltip` 逐字一致，调用点按业务
+  条件门控；原 `tooltip` 保持 enabled 门禁不变，官方形态不受影响）。带名
   规则沿用四条：纯图标钮必带、有自明文字的不加、✕ 必须说明「隐藏到
   托盘（不退出）」、行开关显示当前态（「已生效，点击停用」）；规格真源 =
   egui-fluent2 `docs/dev/components/tooltip.md`

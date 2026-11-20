@@ -1916,10 +1916,8 @@ impl UiApp {
         ui.scope_builder(
             egui::UiBuilder::new().scope_id(Id::unique(("local-edit", entry.id.as_str()))),
             |inner| {
-                // 宽度通道：库内层 TextEdit 无宽度设置，egui 对 desired_width=None 取
-                // spacing.text_edit_width（默认 280px 窄条）——覆盖为可用宽（spacing
-                // 经 scope 子 Ui style 继承可达库内层；单行四处同款惯例）
-                inner.spacing_mut().text_edit_width = inner.available_width();
+                // 宽度：库 multiline 默认撑满 desired(available)（库迭代㉙改）——
+                // 调用侧 spacing 覆盖已撤，唯一消费位零逐点覆盖
                 if let Some(draft) = self.drafts.get_mut(&entry.id) {
                     let resp = theme::multiline_text_edit(
                         inner,
@@ -3112,11 +3110,10 @@ impl UiApp {
             let global_busy = self.verify_in_flight.lock().expect("verify_in_flight").is_some();
             let btn = ui.add_enabled(!global_busy, egui::Button::new("验证解析"));
             if global_busy {
-                // 全局单飞指因（F3/D3）走 egui 原生 disabled 档 hover 提示：
-                // fluent2 tooltip() 的 open 条件 resp.enabled() 硬门禁，
-                // disabled 钮永不弹（库仓零触碰约束），on_disabled_hover_text
-                // 是 egui 官方 disabled 提示通道
-                btn.on_disabled_hover_text("另一条目验证中…");
+                // 全局单飞指因（F3/D3）走库 disabled 指因变体（迭代㉙ opt-in）：
+                // tooltip_on_disabled 的 disabled 分支也弹，enabled 分支与
+                // tooltip 逐字一致同样会弹——零弹全靠调用点钉死本 if 分支门控
+                theme::tooltip_on_disabled(&btn, "另一条目验证中…");
             } else if btn.clicked() {
                 self.spawn_verify(entry_id.to_string(), content);
             }
@@ -4078,13 +4075,6 @@ fn flat_text_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     egui_fluent2::flat_text_button(ui, text)
 }
 
-/// seg active 丸 hover/pressed 官方 opacity 阶梯（panel.bg 向 accent 插值
-/// 0.9/0.8）——2026-11-19 随库侧 accent 交互档换轨对齐；单源 = 库
-/// indicator.rs ACCENT_HOVER_OPACITY/ACCENT_PRESSED_OPACITY（pub(crate)
-/// 不可引，逐值复制，库换轨须跟随）
-const SEG_ACTIVE_HOVER_MIX: f32 = 0.9;
-const SEG_ACTIVE_PRESSED_MIX: f32 = 0.8;
-
 /// 分段选择器（连体容器版，R3 视觉 P2-3：原两颗独立 seg_button 中缝 8px 不是
 /// Fluent 分段控件语义）——共享 1px 描边圆角容器 + 内嵌各段（active=accent 丸），
 /// 段间 2px。返回被点击段下标；无图标语义的段 glyph 传 None（§8.2/§8.6）
@@ -4139,12 +4129,12 @@ fn seg_control(ui: &mut egui::Ui, items: &[(Option<char>, &str)], active: usize)
         let (fill, dy) = if is_active {
             if seg_resp.is_pointer_button_down_on() {
                 (
-                    theme::mix_colors(p.panel_bg, p.accent, SEG_ACTIVE_PRESSED_MIX),
+                    theme::mix_colors(p.panel_bg, p.accent, theme::ACCENT_PRESSED_OPACITY),
                     1.0,
                 )
             } else if seg_resp.hovered() {
                 (
-                    theme::mix_colors(p.panel_bg, p.accent, SEG_ACTIVE_HOVER_MIX),
+                    theme::mix_colors(p.panel_bg, p.accent, theme::ACCENT_HOVER_OPACITY),
                     0.0,
                 )
             } else {
@@ -7441,9 +7431,9 @@ mod snapshot_tests {
 
     /// A5（F3）：全局单飞期他条目验证钮 disabled（可点感消失）+ 指因 tooltip
     /// 在场；busy 解除后恢复可点且提示不再在场（原瞬态 label 分支已删）。
-    /// tooltip 载体 = egui 原生 on_disabled_hover_text（fluent2 tooltip()
-    /// open 条件 resp.enabled() 硬门禁，disabled 钮不弹 fluent 档——见
-    /// draw_verify_button 注释）；delay=0 置零落位随家规（app 构造后，
+    /// tooltip 载体 = 库 tooltip_on_disabled 变体（迭代㉙ opt-in：disabled
+    /// 也弹，enabled 分支与 tooltip 逐字一致——零弹靠调用点 if global_busy
+    /// 分支门控，见 draw_verify_button 注释）；delay=0 置零落位随家规（app 构造后，
     /// t_tooltip 系 r2-I-2 先例）。
     #[tokio::test]
     async fn t_verify_button_disabled_with_reason_while_other_busy() {
