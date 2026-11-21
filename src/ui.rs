@@ -3622,7 +3622,7 @@ impl UiApp {
                         );
                         card_frame(ui.ctx().theme()).show(ui, |ui| {
                             ui.set_min_width(476.0); // 卡片满宽=弹窗内容500-卡片内距24
-                            // 开关行：左标签右开关（整块可点，Win11 惯例）
+                            // 开关行：左标签右开关
                             ui.horizontal(|ui| {
                                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                                     ui.set_min_width(140.0);
@@ -3646,20 +3646,6 @@ impl UiApp {
                                             )
                                         });
                                         if sw.changed() {
-                                            changed = true;
-                                        }
-                                        // 文案随状态（R3 P2#10）：已开启时按钮语义是「停用」
-                                        if flat_text_button(
-                                            ui,
-                                            if s.flush_dns_after_apply {
-                                                "停用"
-                                            } else {
-                                                "启用"
-                                            },
-                                        )
-                                        .clicked()
-                                        {
-                                            s.flush_dns_after_apply = !s.flush_dns_after_apply;
                                             changed = true;
                                         }
                                     },
@@ -3776,15 +3762,6 @@ impl UiApp {
                                         if sw.changed() {
                                             changed = true;
                                         }
-                                        if flat_text_button(
-                                            ui,
-                                            if s.mcp_enabled { "停用" } else { "启用" },
-                                        )
-                                        .clicked()
-                                        {
-                                            s.mcp_enabled = !s.mcp_enabled;
-                                            changed = true;
-                                        }
                                     },
                                 );
                             });
@@ -3853,15 +3830,6 @@ impl UiApp {
                                         if sw.changed() {
                                             changed = true;
                                         }
-                                        if flat_text_button(
-                                            ui,
-                                            if s.autostart { "停用" } else { "启用" },
-                                        )
-                                        .clicked()
-                                        {
-                                            s.autostart = !s.autostart;
-                                            changed = true;
-                                        }
                                     },
                                 );
                             });
@@ -3884,15 +3852,6 @@ impl UiApp {
                                             )
                                         });
                                         if sw.changed() {
-                                            changed = true;
-                                        }
-                                        if flat_text_button(
-                                            ui,
-                                            if s.hotkey_enabled { "停用" } else { "启用" },
-                                        )
-                                        .clicked()
-                                        {
-                                            s.hotkey_enabled = !s.hotkey_enabled;
                                             changed = true;
                                         }
                                     },
@@ -4057,13 +4016,6 @@ fn startup_severity(notice: &store::StartupLoad) -> Option<theme::InfoBarSeverit
 /// 〔2026-11-21〕。tip 悬停 tooltip 且兼作 a11y label（库件内建）
 fn icon_button(ui: &mut egui::Ui, glyph: char, size: f32, tip: &str) -> egui::Response {
     egui_fluent2::icon_button(ui, glyph, size, tip)
-}
-
-/// 扁平文本按钮（设置弹窗开关行 label，§8.6）：库 `flat_text_button` 直转——
-/// 四调用点宿主全为 right_to_left(Center)（align2 已垂直居中），无需 align2
-/// 适配；`&str` 经 `impl Into<WidgetText>` 兼容，label 由 egui::Button 载体白得
-fn flat_text_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    egui_fluent2::flat_text_button(ui, text)
 }
 
 /// 分段选择器（连体容器版，R3 视觉 P2-3：原两颗独立 seg_button 中缝 8px 不是
@@ -5326,6 +5278,16 @@ mod snapshot_tests {
             5,
             "前置：设置弹窗四枚 Switch + 烟层下主视图条目行一枚（弹窗类画面条目列表仍入树，r2-I-1 口径）"
         );
+        // 不在场断言（settings-button-removal A4）：「启用/停用」文字钮已删——
+        // Role::Button + label 精确等值零命中（query 语义精确匹配非包含；role
+        // 过滤承重：弹窗画面仍有「启用」字样〔徽章 tooltip/状态栏〕但均非
+        // Button role——防钮被加回时无红灯）
+        for label in ["启用", "停用"] {
+            assert!(
+                h.query_by_role_and_label(egui::Role::Button, label).is_none(),
+                "A4：设置弹窗不应再有「{label}」文字钮（开关单独承职）"
+            );
+        }
         for label in [
             "写入后自动刷新 DNS",
             "启动 MCP server（仅 127.0.0.1）",

@@ -403,7 +403,7 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   位移；例外：内容对话框命令钮为库 ContentDialog 渲染，见 §8.2 内容
   对话框条）；`frame(false)` 按钮零反馈——
   图标钮 = 库 `icon_button`（Subtle 中性淡底档 hover_bg/pressed_bg 83ms 淡入、
-  26×26、tip 兼读屏名；flat 次级钮同 Subtle 档、常态高 28）；按钮家族规格真源 =
+  26×26、tip 兼读屏名）；按钮家族规格真源 =
   egui-fluent2 `docs/dev/components/button.md`；全局 `w.active` 档 =
   pressed_bg（不再混用 selected_bg）、`w.open` = hovered（弹层/浮窗展开态高亮；
   消费位：导出浮窗聚焦标题栏高亮）
@@ -426,9 +426,6 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   规则沿用四条：纯图标钮必带、有自明文字的不加、✕ 必须说明「隐藏到
   托盘（不退出）」、行开关显示当前态（「已生效，点击停用」）；规格真源 =
   egui-fluent2 `docs/dev/components/tooltip.md`
-- **设置弹窗开关行 = 整块可点**（Win11 设置行惯例）：库 `flat_text_button`
-  （2026-11-19 随阶段二组件迁移换装；Subtle 淡底档 hover 淡入），不是
-  `Label::sense(click)`（只有文字矩形可点且 hover 零反馈）
 - 圆角：控件 4px / 浮层（弹窗）8px；`hyperlink_color`=accent
 
 ### 8.3 无边框自绘标题栏（用户拍板「要无边框」）
@@ -638,8 +635,7 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
 
 设置弹窗补充（2026-11-16 R3 审计）：内容体包 `ScrollArea::vertical`
 （max_height = 视口高−180 预留）——矮窗/大字号下底部卡片可滚达（Modal 是 Area
-无内建滚动）；开关行的次级文字钮**文案随状态**（开启→「停用」/关闭→「启用」，
-R3 P2：恒「启用」误导——按钮语义与开关状态相反）；编辑条目弹窗表单 = 固定 96px
+无内建滚动）；编辑条目弹窗表单 = 固定 96px
 标签列（值控件共享左缘，非流式标签锯齿），类型只读值 = 胶囊徽章 + 分离说明文字
 
 - 错误反馈就地（2026-11-20 修订——原「失败进状态栏」在烟层后不可见且
