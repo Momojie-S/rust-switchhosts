@@ -4049,23 +4049,11 @@ fn startup_severity(notice: &store::StartupLoad) -> Option<theme::InfoBarSeverit
     }
 }
 
-/// 行内小图标按钮（✏ 🗑 等）：库 `icon_button` 转发壳——两段式 atom align2
-/// 适配（D10/r3-C-1 定稿）：库件载体 egui::Button 走 atom 布局，align2 缺省
-/// 回退宿主 `ui.layout().align2()`，RTL TOP 标题行宿主下字形钉盒顶 ≈4px；
-/// 先让宿主布局落盒（占位/推进与自绘直落一致）、再 scope_builder(该盒 +
-/// RTL Center) 调库恢复居中。tip 悬停 tooltip 且兼作 a11y label（库件内建）
+/// 行内小图标按钮（✏ 🗑 等）：库 `icon_button` 纯转发——库迭代㉛ button_atom
+/// 显式 CENTER_CENTER + 自占位（对齐不再依赖宿主 align2），两段式适配壳退役
+/// 〔2026-11-21〕。tip 悬停 tooltip 且兼作 a11y label（库件内建）
 fn icon_button(ui: &mut egui::Ui, glyph: char, size: f32, tip: &str) -> egui::Response {
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::splat(egui_fluent2::ICON_BUTTON_SIZE),
-        egui::Sense::hover(),
-    );
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .layout(egui::Layout::right_to_left(egui::Align::Center))
-            .max_rect(rect),
-        |ui| egui_fluent2::icon_button(ui, glyph, size, tip),
-    )
-    .inner
+    egui_fluent2::icon_button(ui, glyph, size, tip)
 }
 
 /// 扁平文本按钮（设置弹窗开关行 label，§8.6）：库 `flat_text_button` 直转——

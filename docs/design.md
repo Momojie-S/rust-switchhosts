@@ -85,7 +85,7 @@
 | `mcp.rs` | axum `POST /mcp` JSON-RPC + 11 个工具分发 | 工具集 = GUI 可操作内容（设置类不进 MCP）；规范见 mcp-api.md，含单测 |
 | `resolve.rs` | DNS 解析共享层（GUI「验证解析」与 MCP `resolve_hostnames` 共用；去重/50 上限/5s 超时/判定纯函数） | r5b-plan §3，2026-11-16 自 mcp.rs 抽取，工具契约零改动 |
 | `tray.rs` | tray-icon 构建与菜单（每条目 CheckMenuItem 开关、打开窗口、刷新全部、退出） | 官方 egui.rs 示例模式 |
-| `theme.rs` | 视觉门面：转发 egui-fluent2 主题层（palette/双 Style/图标码位；字体装链经 main.rs 直调库）+ 装配包装 `install_styles`（转发后修三槽位：`selection.bg_fill`/`selection.stroke` 整对恢复现状、`popup_shadow` 恢复 egui 基线；`text_cursor`=accent 采库版）+ 项目特有件（hosts 语法高亮 token SyntaxColors 与 hosts_line_job、paint_focus_ring 自门控实现 + filled_button 转发壳（atom align2 布局上下文适配）——前者库重建对应组件后迁出；钮类四件已于阶段二迁库） | state 层只存偏好；egui 副作用在 setup + logic()；图标一律 Proportional 族渲染（规则真源在库） |
+| `theme.rs` | 视觉门面：转发 egui-fluent2 主题层（palette/双 Style/图标码位；字体装链经 main.rs 直调库）+ 装配包装 `install_styles`（转发后修三槽位：`selection.bg_fill`/`selection.stroke` 整对恢复现状、`popup_shadow` 恢复 egui 基线；`text_cursor`=accent 采库版）+ 项目特有件（hosts 语法高亮 token SyntaxColors 与 hosts_line_job、paint_focus_ring 自门控实现 + filled_button 纯转发〔atom align2 布局上下文适配壳已退役：库迭代㉛ button 内容对齐显式化（CENTER_CENTER 钉死），2026-11-21 壳退役批〕；钮类四件已于阶段二迁库） | state 层只存偏好；egui 副作用在 setup + logic()；图标一律 Proportional 族渲染（规则真源在库） |
 | `ui.rs` | eframe 主窗口 | 交互见 §10 |
 | `win.rs` | Windows 杂项：单实例 mutex、schtasks 开机自启（`/RL HIGHEST`）、UAC 状态检查、全局热键线程（Alt+Shift+S，HotkeyHandle 停止句柄） | 自启与热键开关放 UI 设置区 |
 
