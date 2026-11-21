@@ -1543,13 +1543,16 @@ impl UiApp {
             self.ask_delete(&id);
         }
         if !switch_clicked && !edit_clicked && !delete_clicked && row_resp.clicked() {
+            // 退出系统 hosts 只读视图与「换条目」正交：视图下条目行不显示高亮
+            // （:1414），但内部 selected_id 未动——若退出嵌在选中比较内，「已
+            // 选中条目」在 hosts 视图下点自己永远切不回（2026-11-21 实机 bug）
+            self.show_system_hosts = false;
             if self.selected_id.as_deref() != Some(id.as_str()) {
                 // 切换条目前 flush 当前编辑稿（§8.5 强制落盘触发集）
                 if let Some(prev) = self.selected_id.clone() {
                     self.flush_local_edit(&prev);
                 }
                 self.selected_id = Some(id);
-                self.show_system_hosts = false;
             }
         }
     }
@@ -5239,6 +5242,57 @@ mod snapshot_tests {
                 .map(|e| e.on),
             Some(false),
             "A1：未点击的另一枚不受影响"
+        );
+    }
+
+    // ---- 系统 hosts 只读视图退出（2026-11-21 实机 bug：点「系统 hosts」后点
+    // 已选中条目行切不回条目视图——退出视图嵌在「换条目」分支内，选中未变则
+    // 永不执行）--------------------------------------------------------------
+    /// 注入 selected_id=a1 + show_system_hosts=true（实机卡死态：hosts 视图下
+    /// 条目行不显示高亮但内部仍选中）→ 点击 a1 行体左半空白（行体无 a11y 名——
+    /// 借同行 Switch 节点 rect 取行中心 y，x=50 面板空白区避开右缘钮/开关；
+    /// 事件注入照抄 kittest node.click_button 的 PointerMoved+press+release 三段）
+    /// → 断言 show_system_hosts 翻 false（纯视图退出）+ 选中保持不变。
+    #[tokio::test]
+    async fn t_system_hosts_view_exit_by_clicking_selected_row() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![
+                local_entry("a1", "开发环境", "127.0.0.1 dev.local", true),
+                local_entry("a2", "测试环境", "127.0.0.2 test.local", false),
+            ],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.state_mut().selected_id = Some("a1".to_string());
+        h.state_mut().show_system_hosts = true;
+        h.step();
+        assert!(h.state().show_system_hosts, "前置：hosts 只读视图在位");
+        let sw_rect = h
+            .get_by_role_and_label(egui::Role::Switch, "拨动开关：开发环境")
+            .rect();
+        let row_pos = egui::pos2(50.0, sw_rect.center().y);
+        h.event(egui::Event::PointerMoved(row_pos));
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: row_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            });
+        }
+        h.run();
+        assert!(
+            !h.state().show_system_hosts,
+            "点已选中条目行应退出系统 hosts 只读视图（退出与换条目是两件事）"
+        );
+        assert_eq!(
+            h.state().selected_id.as_deref(),
+            Some("a1"),
+            "选中保持不变（本就选中，无需切换）"
         );
     }
 
