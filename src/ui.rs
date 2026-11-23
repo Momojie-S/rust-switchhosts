@@ -4258,7 +4258,7 @@ mod snapshot_tests {
         let (settings_tx, _settings_rx) = tokio::sync::watch::channel(config.settings.clone());
         let app = App::new(config, handle, settings_tx, crate::remote::new_client());
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        egui_kittest::Harness::builder()
+        let builder = egui_kittest::Harness::builder()
             .with_size(egui::vec2(1080.0, 720.0))
             .allow_missing_glyphs()
             // with_theme 钉真主题：kittest from_builder 在 app 构造后无条件
@@ -4267,11 +4267,27 @@ mod snapshot_tests {
             .with_theme(match theme_pref {
                 ThemePref::Light => egui::Theme::Light,
                 ThemePref::Dark | ThemePref::System => egui::Theme::Dark,
-            })
-            .with_context_setup(theme::install_styles)
-            .build_eframe(move |cc| {
-                UiApp::new_headless(app, flag, &cc.egui_ctx).expect("headless UiApp 构造失败")
-            })
+            });
+        // 快照字体双模式接线（20-api §4，change snapshot-real-font-mode）：
+        // Real（SNAPSHOT_FONT_MODE=real 显式会话）= 自装真实字体链（先于
+        // install_styles，与生产启动序一致）+ builder 级 with_options 把基线
+        // 目录钉到 tests/snapshots-real/——h.snapshot(x) 同一入口走 builder
+        // 默认选项（a11y 校验照跑），调用点零改动；Builtin（默认）= 照旧内置
+        // 字体 + 入库目录
+        let builder = match testutil::snapshot_font_mode() {
+            testutil::SnapshotFontMode::Real => builder
+                .with_context_setup(|ctx| {
+                    testutil::install_real_fonts(ctx);
+                    theme::install_styles(ctx);
+                })
+                .with_options(testutil::real_snapshot_options()),
+            testutil::SnapshotFontMode::Builtin => {
+                builder.with_context_setup(theme::install_styles)
+            }
+        };
+        builder.build_eframe(move |cc| {
+            UiApp::new_headless(app, flag, &cc.egui_ctx).expect("headless UiApp 构造失败")
+        })
     }
 
     fn local_entry(id: &str, title: &str, content: &str, on: bool) -> Entry {

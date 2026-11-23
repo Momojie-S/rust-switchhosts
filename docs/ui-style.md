@@ -141,6 +141,10 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   包括图标字体；此即放弃手工 FontDefinitions 的理由）
 - 中文：eframe 0.37 `system_fonts` feature（fontique/DirectWrite）自动兜底零成本补齐，
   `system_font_fallback` 保持默认 true；不打包 MiSans 全同中西文（收益边际，留痕）
+- 测试基座字体双模式（真源 = AGENTS.md §6.1 快照字体双模式条）：快照默认内置字体轨管
+  跨环境红线；真实字体轨（系统 Segoe/雅黑/符号，显式 env 会话，本地基线不入库）管
+  可读构图走查；kittest 裸 Context 不经 eframe 的系统字体 provider，故真实轨显式自装
+  字体链
 - 安装顺序：先 Inter `add_font` → 再 `egui_material_icons::initialize(&ctx)`
   （同为 add_font 机制，天然规避覆盖/顺序问题）
 - 等宽：egui 默认 Hack 不动；`Settings.ui_font_scale`（v0.2）继续整套生效

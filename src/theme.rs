@@ -371,22 +371,35 @@ mod tests {
     use egui_kittest::kittest::Queryable;
 
     fn button_harness(theme: egui::Theme) -> egui_kittest::Harness<'static, u32> {
-        egui_kittest::Harness::builder()
+        // 快照字体双模式接线（20-api §4，change snapshot-real-font-mode）：
+        // Real（SNAPSHOT_FONT_MODE=real 显式会话）= 自装真实字体链（先于
+        // install_styles，与生产启动序一致）+ builder 级 with_options 把基线
+        // 目录钉到 tests/snapshots-real/——h.snapshot(x) 同一入口走 builder
+        // 默认选项，调用点零改动；Builtin（默认）= 照旧内置字体 + 入库目录
+        let builder = egui_kittest::Harness::builder()
             .with_size(egui::vec2(180.0, 64.0))
             .allow_missing_glyphs()
-            .with_theme(theme)
-            .with_context_setup(install_styles)
-            .build_ui_state(
-                |ui, clicks| {
-                    egui::CentralPanel::default().show(ui, |ui| {
-                        let p = palette(ui.ctx().theme());
-                        if filled_button(ui, "Apply", p.accent, true).clicked() {
-                            *clicks += 1;
-                        }
-                    });
-                },
-                0u32,
-            )
+            .with_theme(theme);
+        let builder = match testutil::snapshot_font_mode() {
+            testutil::SnapshotFontMode::Real => builder
+                .with_context_setup(|ctx| {
+                    testutil::install_real_fonts(ctx);
+                    install_styles(ctx);
+                })
+                .with_options(testutil::real_snapshot_options()),
+            testutil::SnapshotFontMode::Builtin => builder.with_context_setup(install_styles),
+        };
+        builder.build_ui_state(
+            |ui, clicks| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let p = palette(ui.ctx().theme());
+                    if filled_button(ui, "Apply", p.accent, true).clicked() {
+                        *clicks += 1;
+                    }
+                });
+            },
+            0u32,
+        )
     }
 
     #[test]

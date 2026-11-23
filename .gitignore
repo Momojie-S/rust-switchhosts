@@ -5,3 +5,7 @@ AGENTS.local.md
 # kittest 快照红跑的对比产物（diff/new 图是框架自动生成的临时件，不入库）
 tests/snapshots/*.diff.png
 tests/snapshots/*.new.png
+# UPDATE 重生成时 kittest 对旧基线的备份（同名 .old.png），不入库
+tests/snapshots/*.old.png
+# 真实字体轨基线（本地评审面，SNAPSHOT_FONT_MODE=real 会话专属，字体零入库）
+tests/snapshots-real/
