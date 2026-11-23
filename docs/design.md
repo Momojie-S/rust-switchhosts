@@ -51,6 +51,7 @@
 | 工程原则 | 任何方案治本、最优优先，禁止补丁式绕过（AGENTS.md §4.8）；权衡取舍先明示再定 |
 | GUI 版本策略 | egui 0.37 线（0.37.0，2026-11 现状），Cargo.lock 锁定，minor 升级视为独立变更；选型依据与实现注意见 [gui-selection.md](gui-selection.md) |
 | UI 主题 | **Fluent 2 / Windows 11 原生设计语言**（2026-11-15 v0.5 定稿，ui-style.md §8，用户拍板）：Segoe UI + MDL2 图标（系统字体运行时加载，Inter/Material 兜底）、accent `#0078D4`、Win11 ListView 选中式、Fluent ToggleSwitch、**自绘无边框标题栏**（用户明确「要无边框」，失去系统 resize/Snap 的取舍已接受）；深浅/跟随系统三选热切换保留（`settings.theme`）；Mica/Acrylic 材质仍不做 |
+| 窗口圆角 | **DWM 显式圆角**（2026-11-23 用户拍板「都做」，翻 v0.5「直角接受」案）：无边框窗口经 `DWMWA_WINDOW_CORNER_PREFERENCE=DWMWCP_ROUND` 由系统合成器上 8px 圆角（win.rs `apply_rounded_corners`，run_native 闭包内一次性调用）；失败环境（非 Win11 等）warn 后静默降级直角；Aero Snap 取舍维持 v0.5 已接受状态（ui-style.md §1/§8.3 同步翻案） |
 | 回收站 | **移除**（2026-11-15 v0.5，用户拍板「不要回收站」）：删除 = 确认后物理删除（不可恢复）；MCP 12→11（restore_entry 移除、delete_entry 硬删、update_remote_settings→update_entry 部分更新）；`deleted_at_ms` 字段退役（仅 serde 兼容读取 + 加载清理）；误删兜底 = hosts.bak 滚动备份（ui-style.md §8.5） |
 | 删除确认 Enter 默认钮 | **主钮 = 删除**（2026-11-20 用户拍板，不再重议）：WinUI ContentDialog default button = Primary 标准直译，平台一致性优先；误删兜底同回收站行（hosts.bak + 删条目不动区块外内容）；不取「谨慎档」（Enter=取消）——只防弹窗弹出瞬间正在打字的窄场景，代价是全体键盘用户长期多一步（ui.rs default=Primary 现状实现，ui-style.md §8 快捷键表在案） |
 | 导入 | 双格式自动识别 + 追加合并（2026-11-15 v0.5）：纯 hosts 文本 → 1 条 local 条目（业界通用格式）；本工具归档 JSON → 逐条追加（id 冲突重生成 UUID）；均预览确认，**不覆盖现有条目、不动 settings**；MCP 不暴露（ui-style.md §8.5） |

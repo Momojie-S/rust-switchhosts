@@ -49,11 +49,15 @@ uuid = { version = "1", features = ["v4"] }
 chrono = "0.4"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_System_Threading",
     "Win32_Security",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
+# DWM 圆角取 hwnd 用（design.md §3 决策表「窗口圆角」行）：eframe/egui 均不
+# re-export，直接声明同版（0.6，本就在依赖树内）
+raw-window-handle = "0.6"
 
 [build-dependencies]
 embed-manifest = "1"

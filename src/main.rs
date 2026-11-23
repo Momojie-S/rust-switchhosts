@@ -193,6 +193,17 @@ fn run() -> Result<()> {
         native,
         Box::new(move |cc| {
             app_for_ui.waker.set(cc.egui_ctx.clone());
+            // DWM 显式圆角（ui-style.md §1/§8.3、design.md §3「窗口圆角」行）：
+            // 窗口在闭包前已建成（CreationContext 实现 HasWindowHandle），
+            // 此处一次性调用；失败 warn 后降级直角，不阻断启动
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = cc.window_handle()
+                && let RawWindowHandle::Win32(win) = handle.as_raw()
+            {
+                // rwh 0.6 的 hwnd = NonZeroIsize；windows-sys 0.59 的 HWND =
+                // *mut c_void——isize 裸转（句柄值语义不变）
+                win::apply_rounded_corners(win.hwnd.get() as *mut core::ffi::c_void);
+            }
             // 系统 Segoe/MDL2 字体链安装（ui-style.md §8.1，setup 阶段避免首帧
             // 闪烁）；字体职责归启动序而非 UiApp——快照测试宿主不装系统字体
             // 保持确定性（AGENTS.md §6.1）。库版装链 + Inter 兜底字节经

@@ -60,6 +60,35 @@ pub fn is_elevated() -> bool {
     }
 }
 
+/// DWM 显式圆角（ui-style.md §1/§8.3、design.md §3 决策表「窗口圆角」行，
+/// 2026-11-23 用户拍板翻「直角接受」案）：无边框窗口经
+/// `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND` 请求系统合成器上 8px 圆角
+/// ——一行 API、零自绘成本；此前「Win11 对无边框窗口不自动给圆角」的事实
+/// 判断不变，此处经该 API 显式启用。
+/// 调用点唯一 = main.rs `run_native` app 创建闭包内一次性（窗口在闭包前已建成，
+/// `CreationContext` 实现 `HasWindowHandle`，eframe epi.rs:101）。
+/// 失败（非 Win11 等环境）warn 后静默降级直角——不阻断启动。
+pub fn apply_rounded_corners(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+
+    let preference = DWMWCP_ROUND; // = 2（DWM_WINDOW_CORNER_PREFERENCE = i32）
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32, // = 33
+            &preference as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if hr != 0 {
+        log::warn!("DWM 圆角设置失败（HRESULT {hr:#x}），窗口降级为直角");
+    } else {
+        info!("DWM 圆角已启用（DWMWCP_ROUND）");
+    }
+}
+
 /// 开机自启：schtasks ONLOGON + RL HIGHEST（提权构建下直接生效）；
 /// 非提权调试构建下 schtasks 失败 → Err 显式上抛（UI 反馈）。
 /// 删除前先 /Query（评审 P2：幂等判断不依赖 stderr 文案）

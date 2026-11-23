@@ -3922,6 +3922,7 @@ dependencies = [
  "env_logger",
  "futures",
  "log",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",

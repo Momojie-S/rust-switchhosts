@@ -380,6 +380,61 @@ fn icon_label(glyph: char, text: &str, size: f32) -> egui::RichText {
         .family(egui::FontFamily::Proportional)
 }
 
+/// 弱化提示/元信息统一 Small 12 档（ui-style.md §8.4 meta 字号句，§2.3 ramp
+/// 正用；10-ui §2 逐处枚举表收编位共用）——weak 色语义保持（原 ui.weak）
+fn weak_small(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text.into())
+        .weak()
+        .text_style(egui::TextStyle::Small)
+}
+
+/// 左列列表空态种类（ui-style.md §8.4 过滤空态判据树，10-ui §3；按序短路）
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ListEmptyState {
+    /// 分支④：过滤词为空 → 无空态（逐行渲染）
+    None,
+    /// 分支③：过滤词非空有命中 → `{shown}/{total} 条` 计数行
+    Count,
+    /// 分支②：过滤词非空零命中 → 两行（主行带 {echo} 回显 + Small 次行）
+    NoMatch,
+    /// 分支①：无条目（不论过滤词，短路优先）→ 单行引导
+    NoEntries,
+}
+
+/// 判据树纯函数（按序短路）：total==0 不论过滤词 → NoEntries；过滤词
+/// （trim 后）空 → None；有过滤词按命中数分 NoMatch/Count
+fn list_empty_state(total: usize, shown: usize, filter: &str) -> ListEmptyState {
+    if total == 0 {
+        ListEmptyState::NoEntries
+    } else if filter.trim().is_empty() {
+        ListEmptyState::None
+    } else if shown == 0 {
+        ListEmptyState::NoMatch
+    } else {
+        ListEmptyState::Count
+    }
+}
+
+/// 过滤词回显单行化（10-ui §3 回显形态约束）：trim → 换行折叠为空格 →
+/// 超 20 字符截断加 `…`（防多行/超长撑爆单行 Label；引号不做处理）
+fn filter_echo(filter: &str) -> String {
+    const ECHO_MAX_CHARS: usize = 20;
+    let trimmed = filter.trim();
+    // 换行折叠为空格：按换行族（\r\n / \n / \r）切分，空段滤掉（连续换行
+    // 不产生双空格），再以单空格接回
+    let single_line = trimmed
+        .split(['\r', '\n'])
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    // 超 20 字符截断（按字符计数，中文不双计），恰好 20 不截
+    if single_line.chars().count() > ECHO_MAX_CHARS {
+        format!("{}…", single_line.chars().take(ECHO_MAX_CHARS).collect::<String>())
+    } else {
+        single_line
+    }
+}
+
 fn fmt_ms(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|t| {
@@ -1262,7 +1317,8 @@ impl UiApp {
             .exact_size(300.0)
             .frame(egui::Frame::new().fill(p.window_bg))
             .show(ui, |ui| {
-                ui.add_space(8.0);
+                // 左列顶距 12（ui-style.md §8.4 留白句，2026-11-23：8→12）
+                ui.add_space(12.0);
 
                 // 系统 hosts 固定行（与条目行同壳；选中态跟随只读视图）
                 let sys_resp =
@@ -1279,24 +1335,26 @@ impl UiApp {
                         self.load_system_hosts();
                     }
                 }
-                ui.add_space(6.0);
+                // 系统 hosts 行 → 工具行 8（ui-style.md §8.4 留白句，2026-11-23：6→8）
+                ui.add_space(8.0);
 
-                // 工具行：+ 新增 / 导入 / 导出（§8.4/§8.5）
+                // 工具行：+ 新增（accent 实底主钮）/ 导入 / 导出（Fluent 标准钮）
+                //（ui-style.md §8.4 工具行档位，2026-11-23）
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(icon_label(icon::ADD, "新增", 13.0)))
+                    if theme::filled_button(ui, icon_label(icon::ADD, "新增", 13.0), p.accent, true)
                         .clicked()
                     {
                         self.open_edit_dialog(None);
                     }
-                    if ui
-                        .add(egui::Button::new(icon_label(icon::IMPORT, "导入", 13.0)))
+                    if egui_fluent2::standard_button(ui, icon_label(icon::IMPORT, "导入", 13.0))
                         .clicked()
                     {
                         self.start_import();
                     }
-                    let export_resp =
-                        ui.add(egui::Button::new(icon_label(icon::DOWNLOAD, "导出", 13.0)));
+                    let export_resp = egui_fluent2::standard_button(
+                        ui,
+                        icon_label(icon::DOWNLOAD, "导出", 13.0),
+                    );
                     theme::tooltip(
                         &export_resp,
                         if self.app.read_state().entries.is_empty() {
@@ -1317,7 +1375,8 @@ impl UiApp {
                         }
                     }
                 });
-                ui.add_space(4.0);
+                // 工具行 → 过滤框 8（ui-style.md §8.4 留白句，2026-11-23：4→8）
+                ui.add_space(8.0);
 
                 // 过滤框（仅作用于条目行；两卡片常驻 §8.4）；Esc 清空（UE 审计）。
                 // 库 text_edit（阶段二迁移②）：宽度由 text_edit_width spacing 承担
@@ -1332,7 +1391,16 @@ impl UiApp {
                         )
                     })
                     .inner;
-                if filter_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // Esc 清空（UE 审计）。egui 0.37 引擎在帧初把无修饰 Escape 映射为
+                // 焦点 surrender（memory Focus::begin_pass；TextEdit 默认
+                // EventFilter.escape=false 不拦）——Escape 帧绘制时 has_focus 已
+                // false，旧判定「has_focus && Escape」在引擎语义下恒假（死分支，
+                // A4-⑥ 复现测试先红实证）。等价语义 = Escape 帧焦点属过滤框：
+                // surrender 帧上一帧焦点恰经 lost_focus() 表达，本帧持焦走
+                // has_focus()（覆盖库件未来声明 escape filter 的形态）
+                if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    && (filter_resp.has_focus() || filter_resp.lost_focus())
+                {
                     self.filter.clear();
                 }
                 if filter_resp.changed() {
@@ -1355,7 +1423,9 @@ impl UiApp {
                             .map(|e| e.id.clone());
                     }
                 }
-                ui.add_space(4.0);
+                // 过滤框 → 滚动区 8（ui-style.md §8.4 留白句，2026-11-23：4→8；
+                // 设置行前 add_space(4.0) 属 scroll_h -12 高度账目不动）
+                ui.add_space(8.0);
 
                 // 条目行（快照，锁外渲染）——投影只拷行所需字段（R3 性能 P2#12：
                 // 原 Vec<Entry> 连正文逐帧 clone，挂大条目时交互期每帧 MB 级分配）
@@ -1389,10 +1459,25 @@ impl UiApp {
                         for entry in &entries {
                             self.draw_entry_row(ui, entry);
                         }
-                        if shown == 0 {
-                            ui.colored_label(p.text_muted, "无匹配条目");
-                        } else if !f.is_empty() {
-                            ui.weak(format!("{shown}/{total} 条"));
+                        // 空态判据树（ui-style.md §8.4，10-ui §3；r1 I6：
+                        // 「无匹配条目」误导修正——空列表与无命中可分辨）
+                        match list_empty_state(total, shown, &self.filter) {
+                            ListEmptyState::NoEntries => {
+                                ui.colored_label(p.text_muted, "还没有条目，点上方「+ 新增」创建");
+                            }
+                            ListEmptyState::NoMatch => {
+                                ui.colored_label(
+                                    p.text_muted,
+                                    format!("没有匹配「{}」的条目", filter_echo(&self.filter)),
+                                );
+                                // Small 次行（文案不承诺 Esc——仅持焦生效，
+                                // 文案不得强于行为）
+                                ui.label(weak_small(format!("清空过滤框查看全部 {total} 条")));
+                            }
+                            ListEmptyState::Count => {
+                                ui.weak(format!("{shown}/{total} 条"));
+                            }
+                            ListEmptyState::None => {}
                         }
                     });
 
@@ -1882,7 +1967,7 @@ impl UiApp {
             }
             drop(status_map);
             ui.separator();
-            ui.weak("正文自动生效，无需保存");
+            ui.label(weak_small("正文自动生效，无需保存"));
             // 行数字节并入标题行（同 remote/系统 hosts：消除 footer 账目 hack，
             // 2026-11-16 用户反馈「滚动条到不了底」）；借用计数不 clone 全文（R4 N6a）
             let (lines, bytes) = self
@@ -1890,7 +1975,7 @@ impl UiApp {
                 .get(&entry.id)
                 .map(|d| (d.text.lines().count(), d.text.len()))
                 .unwrap_or_else(|| (entry.content.lines().count(), entry.content.len()));
-            ui.weak(format!("{lines} 行 · {bytes} B"));
+            ui.label(weak_small(format!("{lines} 行 · {bytes} B")));
             // 「验证解析」（r5b-plan §3.2）：草稿正文优先——刚改完未落盘也能验
             let draft_text = self
                 .drafts
@@ -2008,15 +2093,15 @@ impl UiApp {
             ui.add_space(8.0);
             // 行数字节并入标题行（原独立 footer 与 ScrollArea 的 -28 账目 hack
             // 让「滚动条到不了底」，2026-11-16 用户反馈）
-            ui.weak(format!(
+            ui.label(weak_small(format!(
                 "{} 行 · {} B",
                 entry.content.lines().count(),
                 entry.content.len()
-            ));
+            )));
             // 上次刷新时间进标题行（R5 UE #4③：原藏在 ✏ 弹窗里，自动刷新是否
             // 在正常跑用户不可见）
             if let Some(ms) = entry.last_refresh_ms {
-                ui.weak(format!("· 刷新于 {}", fmt_ms(ms)));
+                ui.label(weak_small(format!("· 刷新于 {}", fmt_ms(ms))));
             }
         });
         ui.separator();
@@ -2026,14 +2111,14 @@ impl UiApp {
             ui.colored_label(p.danger, format!("上次拉取失败：{err}"));
             ui.label(
                 egui::RichText::new("每 30s 自动重试；URL 填错时点 ✏ 修改（改址后立即补拉）")
-                    .size(12.0)
+                    .text_style(egui::TextStyle::Small)
                     .color(p.text_secondary),
             );
         } else if entry.last_refresh_ms.is_none() {
             // 新建 remote 未拉取（UE 审计 #5）：空正文不再只是「0 行 · 0 B」
             ui.label(
                 egui::RichText::new("等待首次拉取…")
-                    .size(12.0)
+                    .text_style(egui::TextStyle::Small)
                     .color(p.text_muted),
             );
         }
@@ -2146,7 +2231,7 @@ impl UiApp {
         if total == 0 {
             ui.colored_label(p.text_muted, "（空）");
         } else if total > MAX_LINES {
-            ui.weak(format!("（仅渲染前 {MAX_LINES} 行，共 {total} 行）"));
+            ui.label(weak_small(format!("（仅渲染前 {MAX_LINES} 行，共 {total} 行）")));
         }
     }
 
@@ -2184,7 +2269,7 @@ impl UiApp {
             ui.add_space(8.0);
             // 行数字节并入标题行（同 remote：消除 footer 账目 hack）
             if let Some((lines, bytes)) = stats {
-                ui.weak(format!("{lines} 行 · {bytes} B"));
+                ui.label(weak_small(format!("{lines} 行 · {bytes} B")));
             }
         });
         ui.separator();
@@ -2510,7 +2595,7 @@ impl UiApp {
                                 .color(p.text_secondary),
                             );
                         });
-                    ui.weak("（创建后不可改）");
+                    ui.label(weak_small("（创建后不可改）"));
                 }
             });
             // URL / 刷新间隔（仅 remote）
@@ -2595,7 +2680,7 @@ impl UiApp {
                         ui.set_min_width(96.0);
                         ui.label("上次刷新");
                     });
-                    ui.weak(time);
+                    ui.label(weak_small(time));
                 });
             }
             // 校验红字
@@ -2734,7 +2819,7 @@ impl UiApp {
                 ui.label(format!("确定删除「{}」？", d.title));
                 // 上下文摘要（R5 UE #7）：同名/雷同标题可分辨；「当前已生效」同时
                 // 说明删除会立即改写系统 hosts
-                ui.weak(&d.summary);
+                ui.label(weak_small(&d.summary));
                 ui.colored_label(
                     p.danger,
                     if d.summary.contains("当前已生效") {
@@ -2908,7 +2993,7 @@ impl UiApp {
                     return;
                 };
                 ui.label("本工具上次写入的托管区块与磁盘当前内容不一致（可能被手工编辑或其他工具改写），继续应用会覆盖这些修改。");
-                ui.weak("区块完整内容亦可在「系统 hosts」视图查看；选择覆盖时，原内容会先存入滚动备份 hosts.bak。");
+                ui.label(weak_small("区块完整内容亦可在「系统 hosts」视图查看；选择覆盖时，原内容会先存入滚动备份 hosts.bak。"));
                 egui::ScrollArea::vertical()
                     .max_height(180.0)
                     .id_salt("conflict-disk-preview")
@@ -2933,7 +3018,7 @@ impl UiApp {
                             .show(ui, |ui| match &info.expected_block {
                                 Some(b) => Self::draw_hosts_code_view(ui, b),
                                 None => {
-                                    ui.weak("（无快照）");
+                                    ui.label(weak_small("（无快照）"));
                                 }
                             });
                     });
@@ -3210,7 +3295,7 @@ impl UiApp {
                 if in_flight {
                     ui.horizontal(|ui| {
                         theme::progress_ring(ui, None, 16.0);
-                        ui.weak("正在验证…（系统解析器，单项 5s 超时）");
+                        ui.label(weak_small("正在验证…（系统解析器，单项 5s 超时）"));
                     });
                 }
             });
@@ -3281,12 +3366,12 @@ impl UiApp {
                     ui.colored_label(p.warning, warning);
                 }
                 if w.parse.invalid_count > 0 {
-                    ui.weak(format!(
+                    ui.label(weak_small(format!(
                         "另有 {} 条不合法条目已剔除，不导入。",
                         w.parse.invalid_count
-                    ));
+                    )));
                 }
-                ui.weak(format!("共 {} 条：", w.parse.entries.len()));
+                ui.label(weak_small(format!("共 {} 条：", w.parse.entries.len())));
                 egui::ScrollArea::vertical()
                     .max_height(220.0)
                     .show(ui, |ui| {
@@ -3364,7 +3449,7 @@ impl UiApp {
                 if ui.button("合并结果全文（含标记区块，.txt）").clicked() {
                     export_kind = Some("txt");
                 }
-                ui.weak("导出文件写到对话框选定路径。");
+                ui.label(weak_small("导出文件写到对话框选定路径。"));
             });
         self.show_export = open;
         if let Some(kind) = export_kind {
@@ -3502,7 +3587,7 @@ impl UiApp {
                         ui.heading("设置");
                         ui.label(
                             egui::RichText::new("更改即时保存并生效")
-                                .size(12.0)
+                                .text_style(egui::TextStyle::Small)
                                 .color(p.text_secondary),
                         );
                     });
@@ -6460,6 +6545,272 @@ mod snapshot_tests {
         });
         push_frames(&mut h, 1.0, 20);
         h.snapshot("app-import-preview-dark");
+    }
+
+    // ---- 工具行主次 + 断言补齐（change 2026-11-23-ui-quick-wins，40-A4 六项）----
+    // 工具行换库件载体（新增 = filled_button accent 实底主钮；导入/导出 = 库
+    // standard_button）后的行为回归网为本批新写（r1 I4：换载体前全仓无工具行
+    // 断言）。三钮 a11y label = icon_label 原始文本（图标码位 + 空格 + 文字；
+    // 库件 widget_info 自设 label 取着色前纯文本）→ By role + label_contains
+    // 组合通道匹配（r1 M3）。导入 = rfd 系统 native 对话框 headless 不可测——
+    // 读码核对 + 人验收承载（40-C4 分账），此处无对应断言属有意留空
+
+    /// A4-① 三钮 Role::Button 可查，label 含图标码位前缀；get_ 通道零/多命中
+    /// panic 响亮兜底（role 通道唯一先例同口径）
+    #[tokio::test]
+    async fn t_toolrow_three_buttons_role_button() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        for (glyph, name) in [
+            (icon::ADD, "新增"),
+            (icon::IMPORT, "导入"),
+            (icon::DOWNLOAD, "导出"),
+        ] {
+            let label_contains = format!("{glyph} {name}");
+            h.get(
+                egui_kittest::kittest::By::new()
+                    .role(egui::Role::Button)
+                    .label_contains(label_contains.as_str()),
+            );
+        }
+    }
+
+    /// A4-② 点「新增」→ 编辑弹窗开（新建模式：edit_id=None）
+    #[tokio::test]
+    async fn t_toolrow_add_opens_edit_dialog() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        let add_label = format!("{} 新增", icon::ADD);
+        h.get(
+            egui_kittest::kittest::By::new()
+                .role(egui::Role::Button)
+                .label_contains(add_label.as_str()),
+        )
+        .click();
+        h.run();
+        let st = h.state();
+        let dlg = st
+            .edit_dialog
+            .as_ref()
+            .expect("点「新增」应开编辑弹窗");
+        assert!(dlg.edit_id.is_none(), "工具行新增 = 新建模式（edit_id=None）");
+    }
+
+    /// A4-③ 空条目点「导出」→ 空态守卫：浮层不开 + 状态栏报错（ErrorSink 10s
+    /// 新鲜期窗口内断言，测试同步执行恒新鲜）
+    #[tokio::test]
+    async fn t_toolrow_export_empty_guard() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(vec![], ThemePref::Dark);
+        guard_no_apply(&mut h);
+        h.step();
+        let export_label = format!("{} 导出", icon::DOWNLOAD);
+        h.get(
+            egui_kittest::kittest::By::new()
+                .role(egui::Role::Button)
+                .label_contains(export_label.as_str()),
+        )
+        .click();
+        h.run();
+        let st = h.state();
+        assert!(!st.show_export, "空态守卫：0 条目导出浮层不得开");
+        assert_eq!(
+            st.last_error.fresh().as_deref(),
+            Some("没有条目可导出"),
+            "空态守卫：状态栏应报错「没有条目可导出」"
+        );
+    }
+
+    /// A4-④⑤ 有条目「导出」hover → tooltip 文案出现；click → 浮层开 + anchor
+    /// （按钮左下角）。tooltip 首显延迟 0.8s（install_styles 钉 tooltip_delay，
+    /// 库 tooltip 悬停分支吃 delay；kittest input.time=None 走系统时钟）——
+    /// hover 后真实时间步进推帧（6 × 200ms > 0.8s）过 delay 再查文案。弹层
+    /// 内容节点以值具名（库 tooltip a11y 坑注：Role::Label 语义 value 即名字）
+    /// ——label/value 双通道 predicate 并集精确钉该文案，非模糊放宽
+    #[tokio::test]
+    async fn t_toolrow_export_flyout_and_tooltip() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        h.step();
+        let export_label = format!("{} 导出", icon::DOWNLOAD);
+        // ⑤ hover → tooltip 文案（有条目分支）
+        h.get(
+            egui_kittest::kittest::By::new()
+                .role(egui::Role::Button)
+                .label_contains(export_label.as_str()),
+        )
+        .hover();
+        for _ in 0..6 {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        const EXPORT_TIP: &str = "导出归档 JSON 或合并全文";
+        assert!(
+            h.query(egui_kittest::kittest::By::new().predicate(|n| {
+                n.label().as_deref() == Some(EXPORT_TIP) || n.value().as_deref() == Some(EXPORT_TIP)
+            }))
+            .is_some(),
+            "「导出」hover 应出现 tooltip 文案「{EXPORT_TIP}」（有条目分支）"
+        );
+        // ④ click → 浮层开 + anchor
+        h.get(
+            egui_kittest::kittest::By::new()
+                .role(egui::Role::Button)
+                .label_contains(export_label.as_str()),
+        )
+        .click();
+        h.run();
+        let st = h.state();
+        assert!(st.show_export, "有条目点「导出」浮层应开");
+        assert!(
+            st.export_anchor.is_some(),
+            "导出浮层 anchor = 按钮左下角（R3 视觉审计 P1 行为保持）"
+        );
+    }
+
+    /// A4-⑥ 过滤框持焦按 Escape → 清空。聚焦走单行 TextInput role 通道全窗
+    /// 唯一先例（多行编辑器是 MultilineTextInput 不混入）；授焦滞后一帧 run
+    /// 双帧 + is_focused 防空转守卫（filter_clear 先例同口径）；filter="zzz-no-match"
+    /// 零命中钉子 + 选中非首项（先例同款，防「清除≠清空」假绿）
+    #[tokio::test]
+    async fn t_toolrow_filter_escape_clears() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![
+                local_entry("a1", "开发环境", "127.0.0.1 dev.local", true),
+                local_entry("a2", "测试环境", "127.0.0.2 test.local", false),
+            ],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        {
+            let st = h.state_mut();
+            st.filter = "zzz-no-match".to_string();
+            st.selected_id = Some("a2".to_string());
+        }
+        h.step();
+        h.step();
+        h.get_by_role(egui::Role::TextInput).click();
+        h.run();
+        h.run(); // 授焦滞后一帧（库内建机制）
+        assert!(
+            h.get_by_role(egui::Role::TextInput).is_focused(),
+            "前置：过滤框应持焦"
+        );
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert_eq!(h.state().filter, "", "过滤框持焦按 Escape 应清空");
+    }
+
+    // ---- 空态判据树 + {echo} 单行化（40-A3；§6.3 第一档断言先行——纯函数
+    // ---- 单测先红后绿，渲染分支与快照随后改写）
+
+    /// 判据树四分支全量（含分支①对分支④的短路优先回归钉：total==0 +
+    /// 过滤词非空 → NoEntries——过滤词在场不得把「还没有条目」误报成
+    /// 「无匹配」）
+    #[test]
+    fn t_list_empty_state_decision_tree() {
+        use ListEmptyState::{Count, NoEntries, NoMatch, None as NoFilter};
+        // 分支④：过滤词（trim 后）空 → 逐行渲染无空态
+        assert_eq!(list_empty_state(3, 3, ""), NoFilter);
+        assert_eq!(list_empty_state(3, 3, "   "), NoFilter, "空白过滤词 = 空");
+        // 分支③：过滤词非空有命中 → 计数行
+        assert_eq!(list_empty_state(5, 2, "dev"), Count);
+        // 分支②：过滤词非空零命中 → 两行空态
+        assert_eq!(list_empty_state(5, 0, "dev"), NoMatch);
+        // 分支①：无条目（不论过滤词）
+        assert_eq!(list_empty_state(0, 0, ""), NoEntries);
+        // 分支①短路优先（r3 I3 回归钉）：total==0 + 过滤词非空 → 仍是 NoEntries
+        assert_eq!(list_empty_state(0, 0, "dev"), NoEntries);
+    }
+
+    /// {echo} 单行化三步规则一一对应（10-ui §3）：trim / 换行折叠为空格 /
+    /// 超 20 字符截断加 …（引号不做处理——规则未定义的行为不设断言，r4 M4）
+    #[test]
+    fn t_filter_echo_single_line() {
+        // trim
+        assert_eq!(filter_echo("  dev  "), "dev");
+        // 换行折叠为空格（含 \r\n 与连续换行）
+        assert_eq!(filter_echo("dev\nlocal"), "dev local");
+        assert_eq!(filter_echo("dev\r\nlocal"), "dev local");
+        assert_eq!(filter_echo("dev\n\nlocal"), "dev local", "连续换行折叠为单空格");
+        // 先 trim 再折叠（首尾空白连换行一并去）
+        assert_eq!(filter_echo(" dev\nlocal\n"), "dev local");
+        // 恰好 20 字符不截断
+        assert_eq!(filter_echo("abcdefghij1234567890"), "abcdefghij1234567890");
+        // 超 20 字符截断加 …（中文字符逐字计数）
+        assert_eq!(filter_echo("abcdefghij12345678901"), "abcdefghij1234567890…");
+        assert_eq!(
+            filter_echo("一二三四五六七八九十一二三四五六七八九十一"),
+            "一二三四五六七八九十一二三四五六七八九十…",
+            "中文按字符计数截断"
+        );
+    }
+
+    // ---- 空态快照两张（10-ui §3；r4 M5 注入态显式留痕）----
+
+    /// 分支②快照（total>0 + 过滤词无命中）：主行「没有匹配「{echo}」的条目」
+    /// + Small 次行「清空过滤框查看全部 1 条」两行结构（文案逐字归读图 B4 核）
+    #[tokio::test]
+    async fn t_snapshot_app_filter_empty_dark() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(
+            vec![local_entry("a1", "开发环境", "127.0.0.1 dev.local", true)],
+            ThemePref::Dark,
+        );
+        guard_no_apply(&mut h);
+        // 注入：过滤词无命中（zzz-no-match 钉子词——不与夹具内容自相命中）
+        h.state_mut().filter = "zzz-no-match".to_string();
+        h.step();
+        h.snapshot("app-filter-empty-dark");
+    }
+
+    /// 分支①短路优先快照（r4 M5：entries 空 + 过滤词非空——「还没有条目」
+    /// 单行引导，不因过滤词在场误报「无匹配」）
+    #[tokio::test]
+    async fn t_snapshot_app_entries_empty_dark() {
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness(vec![], ThemePref::Dark);
+        guard_no_apply(&mut h);
+        // 注入：entries 空 + 过滤词非空（钉分支①对分支②的短路优先）
+        h.state_mut().filter = "zzz-no-match".to_string();
+        h.step();
+        h.snapshot("app-entries-empty-dark");
     }
 
     // ---- multiline_text_edit 换库（change 2026-11-19-fluent2-multiline-text-edit）
