@@ -1461,23 +1461,34 @@ impl UiApp {
                         }
                         // 空态判据树（ui-style.md §8.4，10-ui §3；r1 I6：
                         // 「无匹配条目」误导修正——空列表与无命中可分辨）
+                        // 左缘与条目行图标起点对齐（内缩 10，同 draw_entry_row /
+                        // fixed_list_row 的行内 add_space——文字贴面板左缘与上下行
+                        // 内容错位）。无空态分支不分配空间（Frame 空壳仍占
+                        // item_spacing，会改变列表内容高度）
                         match list_empty_state(total, shown, &self.filter) {
-                            ListEmptyState::NoEntries => {
-                                ui.colored_label(p.text_muted, "还没有条目，点上方「+ 新增」创建");
-                            }
-                            ListEmptyState::NoMatch => {
-                                ui.colored_label(
-                                    p.text_muted,
-                                    format!("没有匹配「{}」的条目", filter_echo(&self.filter)),
-                                );
-                                // Small 次行（文案不承诺 Esc——仅持焦生效，
-                                // 文案不得强于行为）
-                                ui.label(weak_small(format!("清空过滤框查看全部 {total} 条")));
-                            }
-                            ListEmptyState::Count => {
-                                ui.weak(format!("{shown}/{total} 条"));
-                            }
                             ListEmptyState::None => {}
+                            state => {
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin { left: 10, right: 0, top: 0, bottom: 0 })
+                                    .show(ui, |ui| match state {
+                                        ListEmptyState::NoEntries => {
+                                            ui.colored_label(p.text_muted, "还没有条目，点上方「+ 新增」创建");
+                                        }
+                                        ListEmptyState::NoMatch => {
+                                            ui.colored_label(
+                                                p.text_muted,
+                                                format!("没有匹配「{}」的条目", filter_echo(&self.filter)),
+                                            );
+                                            // Small 次行（文案不承诺 Esc——仅持焦生效，
+                                            // 文案不得强于行为）
+                                            ui.label(weak_small(format!("清空过滤框查看全部 {total} 条")));
+                                        }
+                                        ListEmptyState::Count => {
+                                            ui.weak(format!("{shown}/{total} 条"));
+                                        }
+                                        ListEmptyState::None => {}
+                                    });
+                            }
                         }
                     });
 
@@ -1968,6 +1979,9 @@ impl UiApp {
             drop(status_map);
             ui.separator();
             ui.label(weak_small("正文自动生效，无需保存"));
+            // 状态说明与行数字节同为 Small 弱化字——无分隔会连读成一句
+            // （「…无需保存 1 行」）；与左侧「标题 │ 状态」同用分隔线
+            ui.separator();
             // 行数字节并入标题行（同 remote/系统 hosts：消除 footer 账目 hack，
             // 2026-11-16 用户反馈「滚动条到不了底」）；借用计数不 clone 全文（R4 N6a）
             let (lines, bytes) = self
