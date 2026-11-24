@@ -1315,7 +1315,15 @@ impl UiApp {
             // 分隔条显示可拖光标却拖不动（假 affordance，2026-11-16 用户反馈）
             .resizable(false)
             .exact_size(300.0)
-            .frame(egui::Frame::new().fill(p.window_bg))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.window_bg)
+                    // 左列系统性页边距（2026-11-24 构图批，ui-style.md §8.4）：内容
+                    // 水平内缩 12，行壳/控件宽 300−24，hover/选中底随行壳缩进
+                    // （Win11 NavigationView 形态）；顶距 12 由下方 add_space 承担
+                    // 不变（Margin 字段 pub i8，无单边构造器——epaint-0.37 直写）
+                    .inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }),
+            )
             .show(ui, |ui| {
                 // 左列顶距 12（ui-style.md §8.4 留白句，2026-11-23：8→12）
                 ui.add_space(12.0);
@@ -1893,7 +1901,15 @@ impl UiApp {
     }
 
     fn draw_editor(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default().show(ui, |ui| {
+        let p = theme::palette(ui.ctx().theme());
+        // 编辑区面板换色（2026-11-24 构图批 B 档，ui-style.md §8.4 三层表面体系）：
+        // panel_bg → layer_bg（内容层）；显式 frame 复刻 egui central_panel 默认
+        // 账目（Frame::central_panel = inner_margin(8) + fill），只换 fill 不动
+        // margin——标题栏/状态栏不动（维持 panel_bg）
+        let editor_frame = egui::Frame::new()
+            .inner_margin(egui::Margin::same(8))
+            .fill(p.layer_bg);
+        egui::CentralPanel::default().frame(editor_frame).show(ui, |ui| {
             // 首启导入反馈 InfoBar（r5b-plan §4）：面板顶、条目内容上，系统
             // hosts 视图亦显示
             self.draw_startup_notice(ui);
@@ -2007,39 +2023,46 @@ impl UiApp {
         self.draw_verify_panel(ui, &entry.id);
 
         let mut changed_this_frame = false;
-        // 无独立 footer：编辑器封顶态占满标题行下全部剩余（滚动职责移库内建纵向
-        // 滚动，视口 = 可用高−2 边框）；120 地板防面板极矮时编辑区不可用
-        let edit_height = ui.available_height().max(120.0);
-        // per-entry id 作用域（UiBuilder::scope_id = Explicit IdSource，子 Ui 计数
-        // 与父计数解耦）：库件 auto-id 落在 scope 基上——跨条目 undoer 隔离（否则
-        // A/B 条目共享 id，B 中 Ctrl+Z 把 A 内容写进 B 缓冲 → changed→base→800ms
-        // 自动 apply 落脏 hosts）+ 兄弟控件移位免疫（dup 警示/验证面板行数变化
-        // 不改编辑器 id → 焦点/撤销历史/滚动不丢）
-        ui.scope_builder(
-            egui::UiBuilder::new().scope_id(Id::unique(("local-edit", entry.id.as_str()))),
-            |inner| {
-                // 宽度：库 multiline 默认撑满 desired(available)（库迭代㉙改）——
-                // 调用侧 spacing 覆盖已撤，唯一消费位零逐点覆盖
-                if let Some(draft) = self.drafts.get_mut(&entry.id) {
-                    let resp = theme::multiline_text_edit(
-                        inner,
-                        &mut draft.text,
-                        "输入 hosts 条目，一行一条…",
-                        Some(edit_height),
-                    );
-                    // 可访问名覆盖：显式传 MultilineTextInput（传 TextInput 会把库
-                    // 内建 role 打回）+ label「条目正文」——读屏/kittest 断言名不变
-                    resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::Role::MultilineTextInput,
-                            true,
-                            "条目正文",
-                        )
-                    });
-                    changed_this_frame = resp.changed();
-                }
-            },
-        );
+        // 无独立 footer（2026-11-24 构图批卡化）：编辑器包进正文卡壳（B 档），
+        // 高度账目以卡壳为界——正文高 = 卡内容可用高（卡 inner_margin 12×2 +
+        // 描边 1px×2 由 Frame 账目吃掉：outer = content + inner_margin +
+        // 2×stroke，卡底与面板底精确对齐；沿用面板级 edit_height 会溢卡底
+        // ~26px）；「滚动条到不了底」治本契约的卡内延续；120 地板防面板极矮
+        content_card_frame(ui.ctx().theme())
+            .outer_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 0 })
+            .show(ui, |card| {
+                let edit_height = card.available_height().max(120.0);
+                // per-entry id 作用域（UiBuilder::scope_id = Explicit IdSource，子 Ui 计数
+                // 与父计数解耦）：库件 auto-id 落在 scope 基上——跨条目 undoer 隔离（否则
+                // A/B 条目共享 id，B 中 Ctrl+Z 把 A 内容写进 B 缓冲 → changed→base→800ms
+                // 自动 apply 落脏 hosts）+ 兄弟控件移位免疫（dup 警示/验证面板行数变化
+                // 不改编辑器 id → 焦点/撤销历史/滚动不丢）
+                card.scope_builder(
+                    egui::UiBuilder::new().scope_id(Id::unique(("local-edit", entry.id.as_str()))),
+                    |inner| {
+                        // 宽度：库 multiline 默认撑满 desired(available)（库迭代㉙改）——
+                        // 调用侧 spacing 覆盖已撤，唯一消费位零逐点覆盖
+                        if let Some(draft) = self.drafts.get_mut(&entry.id) {
+                            let resp = theme::multiline_text_edit(
+                                inner,
+                                &mut draft.text,
+                                "输入 hosts 条目，一行一条…",
+                                Some(edit_height),
+                            );
+                            // 可访问名覆盖：显式传 MultilineTextInput（传 TextInput 会把库
+                            // 内建 role 打回）+ label「条目正文」——读屏/kittest 断言名不变
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::MultilineTextInput,
+                                    true,
+                                    "条目正文",
+                                )
+                            });
+                            changed_this_frame = resp.changed();
+                        }
+                    },
+                );
+            });
 
         if changed_this_frame {
             // 用户已输入：置编辑标记 + base 同步输入（外部跟随失效）——以当前输入
@@ -2143,10 +2166,17 @@ impl UiApp {
         // 验证解析结果卡片（r5b-plan §3.2，与 local 编辑器同位）
         self.draw_verify_panel(ui, &entry.id);
 
-        // 无独立 footer：ScrollArea 占满标题行下全部剩余（滚动到底 = 内容底）
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| Self::draw_hosts_code_view(ui, &entry.content));
+        // 无独立 footer（2026-11-24 构图批卡化）：缓存正文包正文卡壳——瞬态行
+        // （拉取失败/等待首拉/重名/验证面板）留卡外面板层（跟随标题行所在层）；
+        // ScrollArea auto_shrink(false) 撑满卡内容可用高（高度账目以卡壳为界，
+        // 卡底与面板底精确对齐；「滚动条到不了底」治本契约的卡内延续）
+        content_card_frame(ui.ctx().theme())
+            .outer_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 0 })
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| Self::draw_hosts_code_view(ui, &entry.content));
+            });
 
         if refresh_clicked {
             let id = entry.id.clone();
@@ -2307,10 +2337,17 @@ impl UiApp {
             SysView::Loaded => {
                 let g = self.system_hosts_cache.lock().expect("sys_hosts");
                 if let SysHostsCache::Loaded { content, .. } = &*g {
-                    // 无独立 footer：ScrollArea 占满标题行下全部剩余（滚动到底 = 内容底）
-                    egui::ScrollArea::vertical()
-                        .auto_shrink(false)
-                        .show(ui, |ui| Self::draw_hosts_code_view(ui, content));
+                    // 无独立 footer（2026-11-24 构图批卡化）：系统 hosts 正文包正文
+                    // 卡壳——加载中/失败行留卡外面板层（跟随标题行所在层，B 档）；
+                    // ScrollArea auto_shrink(false) 撑满卡内容可用高（高度账目以
+                    // 卡壳为界，卡底与面板底精确对齐）
+                    content_card_frame(ui.ctx().theme())
+                        .outer_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 0 })
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .auto_shrink(false)
+                                .show(ui, |ui| Self::draw_hosts_code_view(ui, content));
+                        });
                 }
             }
             SysView::Failed(e) => {
@@ -4028,6 +4065,19 @@ fn card_frame(theme: egui::Theme) -> egui::Frame {
         .inner_margin(egui::Margin::same(12))
 }
 
+/// 正文卡壳（2026-11-24 构图批 B 档，与现役 `card_frame` 独立变体——设置弹窗
+/// 4 处调用零改动）：编辑区 hosts 编辑器/只读视图正文容器卡化，`card_bg` 底
+/// + 1px `border_default` 描边 + 圆角 8 + 内边距 12（ui-style.md §8.4 三层
+/// 表面体系卡层）；调用侧追加 `outer_margin` 水平 8（卡外缘自窗缘 16）
+fn content_card_frame(theme: egui::Theme) -> egui::Frame {
+    let p = theme::palette(theme);
+    egui::Frame::new()
+        .fill(p.card_bg)
+        .stroke(egui::Stroke::new(1.0, p.border_default))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(12))
+}
+
 /// 左列固定行（系统 hosts / 设置）：与条目行同壳——34px、全宽、hover 底、
 /// 圆角 6、左缘内缩 10、图标 13、选中态淡底+左缘 3px accent 条（与 draw_entry_row
 /// 逐像素一致，§8.4「同壳统一」+ §8.2 选中规范）
@@ -4347,6 +4397,16 @@ mod snapshot_tests {
         entries: Vec<Entry>,
         theme_pref: ThemePref,
     ) -> egui_kittest::Harness<'static, UiApp> {
+        app_harness_sized(entries, theme_pref, egui::vec2(1080.0, 720.0))
+    }
+
+    /// 尺寸注入变体（2026-11-24 构图批 A3 最小窗档）：窗口尺寸参数化，其余
+    /// 与 app_harness 同源（fixture 口径一致保证跨尺寸可比）
+    fn app_harness_sized(
+        entries: Vec<Entry>,
+        theme_pref: ThemePref,
+        size: egui::Vec2,
+    ) -> egui_kittest::Harness<'static, UiApp> {
         let mut config = crate::state::Config {
             entries,
             ..Default::default()
@@ -4358,7 +4418,7 @@ mod snapshot_tests {
         let app = App::new(config, handle, settings_tx, crate::remote::new_client());
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let builder = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(1080.0, 720.0))
+            .with_size(size)
             .allow_missing_glyphs()
             // with_theme 钉真主题：kittest from_builder 在 app 构造后无条件
             // set_theme(builder 默认 Dark)，覆写 new_headless 的 apply_preference，
@@ -4476,6 +4536,58 @@ mod snapshot_tests {
             h.state_mut().app.read_state().startup_notice.is_none(),
             "InfoBar 关闭钮应清空 startup_notice"
         );
+    }
+
+    #[tokio::test]
+    async fn t_snapshot_app_min_window_dark() {
+        // 最小窗档（2026-11-24 构图批 A3）：760×560 尺寸注入——卡 + 页边距
+        // 挤压面可查（40-acceptance A3/A4 双档覆盖「滚动条到不了底」历史
+        // 回归面）；fixture 与 app-startup-imported 同口径（跨尺寸可比）
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness_sized(
+            vec![
+                local_entry("a1", "开发环境", "127.0.0.1 dev.local", true),
+                local_entry("a2", "测试环境", "127.0.0.2 test.local", false),
+            ],
+            ThemePref::Dark,
+            egui::vec2(760.0, 560.0),
+        );
+        h.state_mut().app.write_state().startup_notice = Some(
+            crate::store::StartupLoad::Imported {
+                entries: 3,
+                remote_pending: 1,
+            },
+        );
+        h.step();
+        h.snapshot("app-min-window-dark");
+    }
+
+    #[tokio::test]
+    async fn t_snapshot_app_min_window_light() {
+        // 最小窗档浅色（40-acceptance A3：两主题各一张）
+        let _g = testutil::io_lock();
+        let _r = testutil::render_lock();
+        testutil::test_root();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let mut h = app_harness_sized(
+            vec![
+                local_entry("a1", "开发环境", "127.0.0.1 dev.local", true),
+                local_entry("a2", "测试环境", "127.0.0.2 test.local", false),
+            ],
+            ThemePref::Light,
+            egui::vec2(760.0, 560.0),
+        );
+        h.state_mut().app.write_state().startup_notice = Some(
+            crate::store::StartupLoad::Imported {
+                entries: 3,
+                remote_pending: 1,
+            },
+        );
+        h.step();
+        h.snapshot("app-min-window-light");
     }
 
     #[tokio::test]

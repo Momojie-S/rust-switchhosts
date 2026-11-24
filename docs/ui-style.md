@@ -49,6 +49,8 @@
 |---|---|---|
 | `window.bg` | `#17181a` | `visuals.window_fill` |
 | `panel.bg` | `#1d1f22` | `visuals.panel_fill` |
+| `layer_bg` | `#212223` | 内容层面板底（构图批 B 档启用，库现役值——编辑区 CentralPanel fill） |
+| `card_bg` | `#282A2D` | 卡层底（库卡组件现役值，构图批启用——`content_card_frame` fill） |
 | `input.bg`（下沉层） | `#131416` | `visuals.extreme_bg_color`（TextEdit/滚动条；0.37 的 `text_edit_bg_color` 缺省取它） |
 | `hover.bg` | `#26282c` | `widgets.hovered.weak_bg_fill` |
 | `selected.bg` | `#1b3345` | `visuals.selection.bg_fill`（0.37 语义含 selectable_label 选中行） |
@@ -91,6 +93,8 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
 |---|---|
 | `window.bg` | `#f6f7f8` |
 | `panel.bg` | `#ffffff` |
+| `layer_bg` | `#FAFBFC` |
+| `card_bg` | `#FFFFFF` |
 | `input.bg` | `#ffffff`（描边划界） |
 | `hover.bg` | `#eceef0` |
 | `selected.bg` | `#ddebf8`（accent 淡底） |
@@ -518,11 +522,26 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   标准钮：control_fill 底 + 1px 描边）；图标随按钮前景色，行为逻辑（tooltip/空态
   守卫/浮层 anchor）不变
 - 左列顶距 12、工具行/过滤/滚动区间距 8（4px 网格）；编辑区标题行-分隔线间距 8
+- 三层表面体系（2026-11-24 构图批，B 档）：窗底 = 左列 `window_bg`；内容层 =
+  编辑区 CentralPanel `layer_bg`（面板 margin 8）；卡层 = hosts 编辑器/只读
+  视图正文容器 `content_card_frame`（`card_bg` 底 + 1px `border_default`
+  描边 + 圆角 8 + 内边距 12，卡 outer_margin 水平 8——卡外缘自窗缘 16）；
+  编辑器正文底（下沉层）维持现状。标题栏/状态栏维持 `panel_bg`。
+  **层级真源 = 库 palette 现役 token**（`window_bg`/`layer_bg`/`card_bg`），
+  零新色值。附注：卡内高度账目以卡壳为界重算，卡内 ScrollArea 之外的兄弟
+  元素（现无——卡内仅正文滚动区一件）若未来增加须一并计入（r3 M15）；
+  标题行左缘（面板 margin 8）与卡外缘（16）水平错位 8px 为有意层次
+  （r4 M-2 落正典）
 - **列表条目统一行样式（用户反馈定稿）**：系统 hosts / 设置不再用卡片，改为与
   条目行同壳的固定行（`fixed_list_row`：34px、全宽撑满、hover 底、圆角 6、左缘
   内缩 10、图标 13、选中态淡底+左缘 3px accent 条——与条目行逐像素一致）；
   系统 hosts 顶部常驻（点击 → 只读视图，选中态跟随），设置底部常驻
   （点击 → 设置弹窗）
+- 左列系统性页边距（2026-11-24 构图批）：左列 Panel `inner_margin` 水平 12
+  ——系统 hosts 行/工具行/过滤框/条目行/设置行的行壳与控件宽度 300−24，
+  hover/选中底随行壳缩进（Win11 NavigationView 形态）；行高 34 与
+  `item_spacing.y=2` 密度不变；行样式既有句「全宽撑满」按**减去面板边距的
+  内容区满宽**口径理解（r4 M-1 相对口径留痕）
 - **条目行**：`[类型图标][标题] ··· [✏][🗑][拨动开关]`；行点击=选中（Win11 选中态）；
   ✏ = 配置弹窗；🗑 = 删除确认（见 8.5）；开关点击 = flip；**无右键菜单**
 - **过滤空态判据树（按序短路）**：
@@ -530,7 +549,8 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   非空且 0 命中 → 主行「没有匹配「{echo}」的条目」（`{echo}` = 过滤词 trim / 换行
   折叠 / 超 20 字截断）+ Small 次行「清空过滤框查看全部 {total} 条」（不承诺 Esc
   快捷键——仅持焦生效，文案不得强于行为）；③过滤词非空有命中 → `{shown}/{total}
-  条`。空态与计数行左缘内缩 10，与条目行图标起点对齐。快照钉：
+  条`。空态与计数行左内缩 10（容器内相对值），与条目行图标起点（行壳内
+  add_space 10）**相对对齐**——面板级内缩不改该值，绝对坐标随容器。快照钉：
   `app-filter-empty-dark`、`app-entries-empty-dark`
 - **编辑区标题行（用户反馈降噪）**：`[icon][标题][只读徽章] ··· [↻]`——remote 去掉
   「（remote 缓存，只读）」注解与「缓存正文（只读，语法高亮）：」头行，只留
@@ -551,7 +571,9 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
 - ~~编辑区 footer「N 行 · X B」保留~~ **2026-11-16 撤销（用户反馈「滚动条到不了底」
   根因）：独立 footer 与 ScrollArea 的高度账目差（-28 hack）永远差几像素——治本 =
   footer 删除，「N 行 · X B」并入标题行**（RTL：`… [行数·字节][icon][标题][徽章] [↻]`，
-  图标与行数间 `add_space(8)`）；ScrollArea 直接占满标题行以下全部剩余高度；
+  图标与行数间 `add_space(8)`）；ScrollArea 经 `content_card_frame` 卡壳占满
+  卡内剩余高度（卡底与面板底对齐；「滚动条到不了底」治本契约的卡内延续
+  ——高度账目以卡壳为界）；
   刷新中进度环（16）居中于 26×26 `allocate_exact_size` 槽位占位（与 icon_button
   命中区等尺寸，行高不跳）
 
