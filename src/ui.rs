@@ -2088,9 +2088,45 @@ impl UiApp {
     fn draw_remote_editor(&mut self, ui: &mut egui::Ui, entry: &Entry) {
         let p = theme::palette(ui.ctx().theme());
         let mut refresh_clicked = false;
-        // RTL 布局：先加的在右——刷新钮贴右缘，标题组靠左（Modal 头部同款已验证）；
-        // 刷新中 = 进度环占位防重连点（§8.4 刷新零反馈修复）
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+        // LTR 横排 + 弹簧右贴（实机反馈 y 轴不齐 7px：原 RTL Align::TOP 顶
+        // 对齐使小字贴行顶、按钮 32 高文字居中在钮内；对照实验证死 RTL
+        // Align::Center 在 egui 0.37 下元素竖排散架——弃 RTL 改 horizontal
+        // （local 标题行同构，横排居中正常），刷新钮贴右缘经弹簧 add_space
+        // （条目行 ACTIONS_W 同款先例）。视觉序与原 RTL 形态一致：meta 在左、
+        // 图标+标题居中组、验证/刷新贴右）。刷新中 = 进度环占位防重连点
+        //（§8.4 刷新零反馈修复）
+        ui.horizontal(|ui| {
+            // 上次刷新时间进标题行（R5 UE #4③：原藏在 ✏ 弹窗里，自动刷新
+            // 是否在正常跑用户不可见）
+            if let Some(ms) = entry.last_refresh_ms {
+                ui.label(weak_small(format!("· 刷新于 {}", fmt_ms(ms))));
+            }
+            // 行数字节并入标题行（原独立 footer 与 ScrollArea 的 -28 账目 hack
+            // 让「滚动条到不了底」，2026-11-16 用户反馈）
+            ui.label(weak_small(format!(
+                "{} 行 · {} B",
+                entry.content.lines().count(),
+                entry.content.len()
+            )));
+            ui.add_space(8.0);
+            ui.label(icon_label(icon::GLOBE, "", 15.0).color(p.text_secondary));
+            // 定宽截断（R4 N2）：truncate 吃满会把右侧元素顶出左缘；预算 =
+            // 标题之后一切：间距4 + 只读徽章~40 + 右组110（验证钮 84 见
+            // busy 占位实测 + 刷新钮 26）
+            const TITLE_RESERVE: f32 = 4.0 + 40.0 + 84.0 + 26.0;
+            let label_w = (ui.available_width() - TITLE_RESERVE).max(60.0);
+            let title_resp = ui.add_sized(
+                [label_w, 20.0],
+                egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate(),
+            );
+            theme::tooltip(&title_resp, &entry.title);
+            ui.add_space(4.0);
+            readonly_badge(ui);
+            // 弹簧：右组贴右缘（验证钮 84 + 刷新钮/进度环 26，无间距）
+            const RIGHT_GROUP_W: f32 = 84.0 + 26.0;
+            ui.add_space((ui.available_width() - RIGHT_GROUP_W).max(0.0));
+            // 「验证解析」（r5b-plan §3.2）：remote 验证缓存正文（只读）
+            self.draw_verify_button(ui, &entry.id, entry.content.clone());
             if self
                 .refreshing
                 .lock()
@@ -2113,34 +2149,6 @@ impl UiApp {
             } else if icon_button(ui, icon::REFRESH, 14.0, "立即刷新（写入缓存）").clicked()
             {
                 refresh_clicked = true;
-            }
-            // 「验证解析」（r5b-plan §3.2）：remote 验证缓存正文（只读）
-            self.draw_verify_button(ui, &entry.id, entry.content.clone());
-            readonly_badge(ui);
-            ui.add_space(4.0);
-            // 定宽截断（R4 N2）：RTL 行 truncate 吃满会把左侧图标/行数组顶出左缘；
-            // R5b ② 加「验证解析」文字钮 → 预算加大（钮 ~84px，实机验收目测）
-            const TITLE_RESERVE: f32 = 300.0; // 图标 15 + 间距 + 行数 + 刷新时间 + 验证钮 + 余量
-            let label_w = (ui.available_width() - TITLE_RESERVE).max(60.0);
-            ui.allocate_ui(egui::Vec2::new(label_w, 20.0), |ui| {
-                let title_resp = ui
-                    .add(egui::Label::new(egui::RichText::new(&entry.title).heading()).truncate());
-                theme::tooltip(&title_resp, &entry.title);
-            });
-            ui.label(icon_label(icon::GLOBE, "", 15.0).color(p.text_secondary));
-            // add_space 隔开图标与行数（RTL 顺序：钮/徽章/标题/图标/间距/行数/上次刷新）
-            ui.add_space(8.0);
-            // 行数字节并入标题行（原独立 footer 与 ScrollArea 的 -28 账目 hack
-            // 让「滚动条到不了底」，2026-11-16 用户反馈）
-            ui.label(weak_small(format!(
-                "{} 行 · {} B",
-                entry.content.lines().count(),
-                entry.content.len()
-            )));
-            // 上次刷新时间进标题行（R5 UE #4③：原藏在 ✏ 弹窗里，自动刷新是否
-            // 在正常跑用户不可见）
-            if let Some(ms) = entry.last_refresh_ms {
-                ui.label(weak_small(format!("· 刷新于 {}", fmt_ms(ms))));
             }
         });
         ui.separator();
@@ -2301,8 +2309,23 @@ impl UiApp {
                 _ => None,
             }
         };
-        // RTL 布局：先加的在右——刷新钮贴右缘，标题组靠左（remote 标题行同款）
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+        // LTR 横排 + 弹簧右贴（同 remote 标题行改造：RTL Align::TOP 顶对齐 y
+        // 轴不齐 7px、RTL Align::Center 对照实验竖排散架——horizontal 横排居中
+        // 正常，刷新钮贴右缘经弹簧）。视觉序与原 RTL 形态一致：meta 在左、
+        // 图标+标题组居中左、只读徽章、刷新钮贴右缘
+        ui.horizontal(|ui| {
+            // 行数字节并入标题行（同 remote：消除 footer 账目 hack）
+            if let Some((lines, bytes)) = stats {
+                ui.label(weak_small(format!("{lines} 行 · {bytes} B")));
+            }
+            // add_space 隔开行数与图标（同 remote 标题行）
+            ui.add_space(8.0);
+            ui.label(icon_label(icon::MONITOR, "", 15.0).color(p.text_secondary));
+            ui.heading("系统 hosts");
+            ui.add_space(4.0);
+            readonly_badge(ui);
+            // 弹簧：刷新钮贴右缘（宽 = icon_button 命中区 26）
+            ui.add_space((ui.available_width() - 26.0).max(0.0));
             if icon_button(
                 ui,
                 icon::REFRESH,
@@ -2312,16 +2335,6 @@ impl UiApp {
             .clicked()
             {
                 self.load_system_hosts();
-            }
-            readonly_badge(ui);
-            ui.add_space(4.0);
-            ui.heading("系统 hosts");
-            ui.label(icon_label(icon::MONITOR, "", 15.0).color(p.text_secondary));
-            // add_space 隔开图标与行数（同 remote 标题行）
-            ui.add_space(8.0);
-            // 行数字节并入标题行（同 remote：消除 footer 账目 hack）
-            if let Some((lines, bytes)) = stats {
-                ui.label(weak_small(format!("{lines} 行 · {bytes} B")));
             }
         });
         ui.separator();
@@ -5176,13 +5189,22 @@ mod snapshot_tests {
             );
             assert!(dlg.interval_custom_label.is_none(), "选预设应清自定义标签");
         }
-        // 保存 → 确定性轮询（r3-M5）：yield_now+run 循环至 edit_dialog 关
+        // 保存 → 确定性轮询（r3-M5）：yield_now+run 循环至 edit_dialog 关。
+        //（保存前清飞行残留快照（2026-12-05 环境确定化）：前序测试泄漏的
+        // spawn_blocking apply 跨测试边界存活（App 后台任务不受 testutil
+        // io_lock 约束），可在本测试 write_hosts 清盘清快照之后追写 hosts.last
+        //（其写盘→写快照几 ms 窗口被插入）——快照残留 + 盘面干净 → 保存
+        // apply 判冲突 → 失败留窗 → 本断言（弹窗关）永不满足，全量负载下
+        // 稳定复现。测试世界从「无快照」基线出发是 write_hosts 契约，此处
+        // 在 apply 触发前对齐同一契约）
+        let _ = std::fs::remove_file(crate::store::config_dir().join("hosts.last"));
         h.get_by_role_and_label(egui::Role::Button, "保存").click();
         for _ in 0..100 {
             if h.state().edit_dialog.is_none() {
                 break;
             }
             tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             h.run();
         }
         assert!(
@@ -5340,6 +5362,7 @@ mod snapshot_tests {
                 break;
             }
             tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             h.run();
         }
         assert!(
@@ -5417,6 +5440,7 @@ mod snapshot_tests {
         let mut flipped = false;
         for _ in 0..100 {
             tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             h.run();
             if h
                 .state()
@@ -5585,6 +5609,7 @@ mod snapshot_tests {
         let mut saved = false;
         for _ in 0..100 {
             tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             h.run();
             let st = h.state().app.read_state();
             if !st.settings.flush_dns_after_apply
@@ -5725,6 +5750,10 @@ mod snapshot_tests {
             h.query_by_role_and_label(egui::Role::Button, "保存").is_some(),
             "前置：filled 保存钮（label=「保存」）应在场"
         );
+        // 保存前清飞行残留快照（off-preset 测试同款：前序测试泄漏的
+        // spawn_blocking apply 跨测试边界追写 hosts.last → 保存 apply 判
+        // 冲突失败留窗 → 弹窗关断言假红；对齐 write_hosts「无快照基线」契约）
+        let _ = std::fs::remove_file(crate::store::config_dir().join("hosts.last"));
         h.get_by_role_and_label(egui::Role::Button, "保存").click();
         h.run();
         // 确定性轮询（r3-M5）：异步保存结果被 poll 消费后才关弹窗
@@ -5733,6 +5762,7 @@ mod snapshot_tests {
                 break;
             }
             tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             h.run();
         }
         assert!(
@@ -5756,8 +5786,13 @@ mod snapshot_tests {
     // 时序家规：钉 time 推帧照库 tests/content_dialog.rs push_frames——egui
     // time = raw.time.unwrap_or(prev + dt)，每帧显式钉完全确定；点击帧断
     // 路由动作（Some 值当帧），open 写回/状态清断在退场完成后帧（167ms）。
-    // 异步断言家规：确定性轮询 yield_now+step 上限 100（delete_result /
-    // conflict_result / 批导入消费）+ 钉 time 推帧（退场时序）两组手法并用。
+    // 异步断言家规：确定性轮询 yield_now + 真 sleep 1ms + step 上限 100
+    //（delete_result / conflict_result / 批导入消费）+ 钉 time 推帧（退场
+    // 时序）两组手法并用。sleep 不可省（2026-12-05 根治墙钟竞态假红）：
+    // yield_now 是非阻塞让步只轮询已就绪任务，spawn_blocking 线程池冷启动
+    // 完成唤醒实测 3-12ms，纯 yield_now 空转必然跑赢唤醒交付——负载越重
+    // 越容易超限假红（全量并发下实测复现）；真 sleep 让 runtime 经 timer
+    // 驱动消费外部线程唤醒，条件达成即 break，上限只防死锁不进断言语义。
     // 守卫注入家规：startup_apply_done=true 跳过首帧启动 apply +
     // flush_dns_after_apply=false（触发真实 apply 的测试不跑 flushdns 子进程）。
 
@@ -5865,13 +5900,18 @@ mod snapshot_tests {
             inline_delete_disabled(&h),
             "A2：in_flight 期行内 🗑 应 disabled（add_enabled 双发防护，r1-C1.5）"
         );
-        // 退场窗口中间帧（t < anim_start+167ms≈i≤16）：delete_result 被 poll
-        // 消费（in_flight 复位可观测）而 delete_confirm 仍 Some。预算 2..=12
-        //（原 2..=8——flush 守卫后链路纯文件 IO 毫秒级，此为窗口内余量保险）
+        // 退场窗口中间帧：delete_result 被 poll 消费（in_flight 复位可观测）
+        // 而 delete_confirm 仍 Some。（2026-12-05 根治墙钟竞态假红：yield_now
+        // 是非阻塞让步只轮询已就绪任务，不等待 blocking 线程池冷启动的完成
+        // 唤醒——实测 3-12ms；原 2..=12 帧预算 1ms 内跑完必然扑空，环境稍慢
+        // 即稳定红〔worktree 四配置复现〕。条件轮询 + 每帧真 sleep 1ms 给墙钟
+        // 收敛机会；egui time 钉在退场窗口内与墙钟解耦——「窗口内消费」语义
+        // 不变，200 次上限仅防死锁）
         let mut consumed = false;
-        for i in 2..=12usize {
+        for i in 2..=200usize {
             tokio::task::yield_now().await;
-            h.input_mut().time = Some(2.0 + i as f64 / 60.0);
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            h.input_mut().time = Some(2.0 + (i as f64 / 60.0).min(12.0 / 60.0));
             h.step();
             if !h.state().delete_in_flight {
                 consumed = true;
@@ -5898,6 +5938,7 @@ mod snapshot_tests {
                 break;
             }
             tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             h.run();
         }
         assert!(
@@ -5945,6 +5986,7 @@ mod snapshot_tests {
         let mut failed = false;
         for _ in 0..100 {
             tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             h.run();
             if !h.state().delete_in_flight {
                 failed = true;
@@ -6001,11 +6043,15 @@ mod snapshot_tests {
         h.get_by_role_and_label(egui::Role::Button, "确认导入").click();
         h.input_mut().time = Some(2.0);
         h.step();
-        // 退场窗口内等批导入结果落 last_info（既有通道可观测消费点）
+        // 退场窗口内等批导入结果落 last_info（既有通道可观测消费点）。
+        //（2026-12-05 根治墙钟竞态假红，同 delete_primary 退场循环：条件轮询
+        // + 每帧真 sleep 1ms 给墙钟收敛机会，egui time 钉窗口内与墙钟解耦，
+        // 200 次上限仅防死锁）
         let mut done = false;
-        for i in 1..=8usize {
+        for i in 1..=200usize {
             tokio::task::yield_now().await;
-            h.input_mut().time = Some(2.0 + i as f64 / 60.0);
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            h.input_mut().time = Some(2.0 + (i as f64 / 60.0).min(8.0 / 60.0));
             h.step();
             if h.state().last_info.lock().expect("last_info").is_some() {
                 done = true;
@@ -6066,6 +6112,7 @@ mod snapshot_tests {
                 break;
             }
             tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             h.run();
         }
         assert!(
@@ -6096,6 +6143,7 @@ mod snapshot_tests {
                 break;
             }
             tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             h.run();
         }
         assert!(
@@ -6212,11 +6260,16 @@ mod snapshot_tests {
         h.input_mut().time = Some(2.0);
         h.step();
         assert!(h.state().conflict_in_flight, "点击帧置 in_flight");
-        // 失败落地轮询钉帧步进（<167ms 保不越退场窗——写回后才重弹，时序可辨）
+        // 失败落地条件轮询（2026-12-05 根治墙钟竞态假红，同 delete_primary
+        // 退场循环：yield_now 非阻塞让步等不到 blocking 线程池冷启动完成唤醒
+        // （3-12ms），钉帧预算扑空即假红；条件轮询 + 每帧真 sleep 1ms，egui
+        // time 钉 min(i,8)/60 保持退场窗内——写回后才重弹的时序可辨性不变，
+        // 200 次上限仅防死锁）
         let mut failed = false;
-        for i in 1..=8usize {
+        for i in 1..=200usize {
             tokio::task::yield_now().await;
-            h.input_mut().time = Some(2.0 + i as f64 / 60.0);
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            h.input_mut().time = Some(2.0 + (i as f64 / 60.0).min(8.0 / 60.0));
             h.step();
             let st = h.state();
             if !st.conflict_in_flight && st.conflict_action_error.is_some() {
@@ -6310,18 +6363,23 @@ mod snapshot_tests {
         h.input_mut().time = Some(2.0);
         h.step();
         assert!(h.state().conflict_in_flight, "点击帧置 in_flight");
-        // 退场窗口内等 state 层收敛清 pending（钉帧步进 < 167ms 保不越窗）
+        // 退场窗口内等 state 层收敛清 pending（2026-12-05 根治墙钟竞态假红，
+        // 同 delete_primary 退场循环：yield_now 非阻塞让步等不到 blocking 线程
+        // 池冷启动完成唤醒（3-12ms），钉帧预算 1ms 内跑完必然扑空——条件轮询
+        // + 每帧真 sleep 1ms；egui time 钉 min(i,8)/60 保持退场窗口内，收敛
+        // 等待不越窗语义不变，200 次上限仅防死锁）
         let mut cleared = false;
-        for i in 1..=8usize {
+        for i in 1..=200usize {
             tokio::task::yield_now().await;
-            h.input_mut().time = Some(2.0 + i as f64 / 60.0);
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            h.input_mut().time = Some(2.0 + (i as f64 / 60.0).min(8.0 / 60.0));
             h.step();
             if h.state().app.read_state().pending_conflict.is_none() {
                 cleared = true;
                 break;
             }
         }
-        assert!(cleared, "成功收敛应落进退场窗口（钉帧预算内）");
+        assert!(cleared, "真实 apply 管线应收敛清 pending（条件轮询）");
         assert!(
             h.state().conflict_saw_pending_none,
             "观察到 pending=None 的帧应置 saw 见证（r5-I-r5-2）"

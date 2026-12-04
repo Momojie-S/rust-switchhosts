@@ -558,11 +558,20 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   `app-filter-empty-dark`、`app-entries-empty-dark`
 - **编辑区标题行（用户反馈降噪）**：`[icon][标题][只读徽章] ··· [↻]`——remote 去掉
   「（remote 缓存，只读）」注解与「缓存正文（只读，语法高亮）：」头行，只留
-  subtle「只读」徽章；刷新=**纯图标钮（RTL 布局贴右缘）**，remote 与系统 hosts
+  subtle「只读」徽章；刷新=**纯图标钮（弹簧贴右缘）**，remote 与系统 hosts
   两视图统一；系统 hosts 标题行同构降噪（注解「（只读；真正修改请走条目）」→
   只读徽章）；local 标题行 = `[icon][标题] │ [状态徽章 或「正文自动生效，无需
   保存」] │ [N 行 · M B] [验证解析]`——各段以分隔线隔开（状态说明与行数字节同为
   Small 弱化字，无分隔会连读）；自动生效状态徽章见 8.5
+- **标题行布局与 y 轴口径（2026-11-27 实机反馈修复）**：remote/系统 hosts 标题行 =
+  **`ui.horizontal` 横排（egui 自带垂直居中）+ 右组经弹簧 `add_space(available -
+  右组宽)` 贴右缘**（条目行 ACTIONS_W 同款先例）；标题占位用 `add_sized` 定宽
+  truncate（预算 = 标题之后一切控件宽度和，防 truncate 撑满顶出右组）。**混合
+  高度行（meta 小字 + 32px 按钮）的 y 轴对齐归 horizontal 的垂直居中**——禁用
+  `Layout::right_to_left(Align::TOP)`（顶对齐使小字贴行顶、按钮文字居中钮内，
+  实测偏差 ~6px）与 `right_to_left(Align::Center)`（egui 0.37 下元素竖排散架，
+  对照实验证死，allocate_ui/add_sized 均救不了）；左组 meta 在前、视觉序 =
+  `[meta·刷新于][行数·字节] [icon][标题] [徽章] ··· [验证解析][刷新]`
 - 弱化提示与元信息语义的文字（标题行 meta、刷新时间、截断提示、弹窗/浮层/模态
   注记与说明、验证进行中提示等）统一 `Small` 12 档（§2.3 ramp 正用）；**例外**：
   列表计数行（空态判据分支③）与面板小标题维持现状；手写 `.size(12)` 仅提示语义
@@ -574,7 +583,8 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   逐行 Label 方案（无 TextEdit 无错位面）
 - ~~编辑区 footer「N 行 · X B」保留~~ **2026-11-16 撤销（用户反馈「滚动条到不了底」
   根因）：独立 footer 与 ScrollArea 的高度账目差（-28 hack）永远差几像素——治本 =
-  footer 删除，「N 行 · X B」并入标题行**（RTL：`… [行数·字节][icon][标题][徽章] [↻]`，
+  footer 删除，「N 行 · X B」并入标题行**（horizontal 视觉序：
+  `[meta][行数·字节] [icon][标题] [徽章] ··· [↻]`，
   图标与行数间 `add_space(8)`）；ScrollArea 经 `content_card_frame` 卡壳占满
   卡内剩余高度（卡底与面板底对齐；「滚动条到不了底」治本契约的卡内延续
   ——高度账目以卡壳为界）；
