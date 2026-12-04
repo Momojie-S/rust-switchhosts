@@ -2015,9 +2015,11 @@ impl UiApp {
             self.draw_verify_button(ui, &entry.id, draft_text);
         });
         ui.separator();
-        // 跨条目重名内联警示（r5b-plan §1.4，内容区顶部）
+        // 跨条目重名内联警示（r5b-plan §1.4，内容区顶部；卡外但与卡水平对齐）
         if let Some(w) = dup_warning_line(&self.app.read_state().dup_warnings, &entry.id) {
-            ui.colored_label(p.warning, format!("⚠ {w}"));
+            align_with_card(ui, |ui| {
+                ui.colored_label(p.warning, format!("⚠ {w}"));
+            });
         }
         // 验证解析结果卡片（r5b-plan §3.2）
         self.draw_verify_panel(ui, &entry.id);
@@ -2142,26 +2144,32 @@ impl UiApp {
             }
         });
         ui.separator();
-        if let Some(err) = &entry.last_refresh_error {
-            // 失败态内联（R5 UE #3）：「在失败中」与「从未尝试」可分辨——原判据
-            // 只看 last_refresh_ms，首拉失败无限期假死在「等待首次拉取…」
-            ui.colored_label(p.danger, format!("上次拉取失败：{err}"));
-            ui.label(
-                egui::RichText::new("每 30s 自动重试；URL 填错时点 ✏ 修改（改址后立即补拉）")
-                    .text_style(egui::TextStyle::Small)
-                    .color(p.text_secondary),
-            );
-        } else if entry.last_refresh_ms.is_none() {
-            // 新建 remote 未拉取（UE 审计 #5）：空正文不再只是「0 行 · 0 B」
-            ui.label(
-                egui::RichText::new("等待首次拉取…")
-                    .text_style(egui::TextStyle::Small)
-                    .color(p.text_muted),
-            );
-        }
-        // 跨条目重名内联警示（r5b-plan §1.4，内容区顶部，与 local 编辑器同位）
+        // 失败/等待行卡外但与卡水平对齐（align_with_card，同警示行）
+        align_with_card(ui, |ui| {
+            if let Some(err) = &entry.last_refresh_error {
+                // 失败态内联（R5 UE #3）：「在失败中」与「从未尝试」可分辨——原判据
+                // 只看 last_refresh_ms，首拉失败无限期假死在「等待首次拉取…」
+                ui.colored_label(p.danger, format!("上次拉取失败：{err}"));
+                ui.label(
+                    egui::RichText::new("每 30s 自动重试；URL 填错时点 ✏ 修改（改址后立即补拉）")
+                        .text_style(egui::TextStyle::Small)
+                        .color(p.text_secondary),
+                );
+            } else if entry.last_refresh_ms.is_none() {
+                // 新建 remote 未拉取（UE 审计 #5）：空正文不再只是「0 行 · 0 B」
+                ui.label(
+                    egui::RichText::new("等待首次拉取…")
+                        .text_style(egui::TextStyle::Small)
+                        .color(p.text_muted),
+                );
+            }
+        });
+        // 跨条目重名内联警示（r5b-plan §1.4，内容区顶部，与 local 编辑器同位；
+        // 卡外但与卡水平对齐）
         if let Some(w) = dup_warning_line(&self.app.read_state().dup_warnings, &entry.id) {
-            ui.colored_label(p.warning, format!("⚠ {w}"));
+            align_with_card(ui, |ui| {
+                ui.colored_label(p.warning, format!("⚠ {w}"));
+            });
         }
         // 验证解析结果卡片（r5b-plan §3.2，与 local 编辑器同位）
         self.draw_verify_panel(ui, &entry.id);
@@ -3275,11 +3283,14 @@ impl UiApp {
             return;
         }
         let p = theme::palette(ui.ctx().theme());
-        egui::Frame::new()
-            .stroke(egui::Stroke::new(1.0, p.border_default))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(egui::Margin::same(8))
-            .show(ui, |ui| {
+        // 卡外瞬态条带与正文卡水平对齐（实机反馈：面板层 x=308 vs 卡 x=316
+        // 上下错位 8px 观感如未对齐）——外层透明壳只做缩进，见 align_with_card
+        align_with_card(ui, |ui| {
+            egui::Frame::new()
+                .stroke(egui::Stroke::new(1.0, p.border_default))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
                 // 标题行：图标 + 标题 + 右缘 ✕（RTL 贴右缘，§8.4 同款）
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                     if icon_button(ui, icon::CLOSE, 12.0, "关闭验证结果").clicked() {
@@ -3350,6 +3361,7 @@ impl UiApp {
                     });
                 }
             });
+        });
     }
 
     /// 导入文件级错误弹窗（UE 审计 #10：>10MB/非 UTF-8/非归档 JSON 只进状态栏 =
@@ -4076,6 +4088,24 @@ fn content_card_frame(theme: egui::Theme) -> egui::Frame {
         .stroke(egui::Stroke::new(1.0, p.border_default))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(12))
+}
+
+/// 卡外瞬态元素与正文卡水平对齐（构图批收口后实机反馈：验证面板/警示行
+/// 从面板层 x=308 起画、正文卡 outer_margin 后从 x=316 起，上下错位 8px
+/// 观感如未对齐）——透明壳只做水平 8 缩进（与卡 outer_margin 同款），
+/// 瞬态条带与卡同左右缘，成「卡 + 卡顶附属条」结构
+fn align_with_card<R>(
+    ui: &mut egui::Ui,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 8,
+            right: 8,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, add)
 }
 
 /// 左列固定行（系统 hosts / 设置）：与条目行同壳——34px、全宽、hover 底、
