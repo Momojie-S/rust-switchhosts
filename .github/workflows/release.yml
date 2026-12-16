@@ -11,10 +11,10 @@ jobs:
   release:
     runs-on: windows-latest
     steps:
-      # 私有依赖仓拉取凭据，理由同 ci.yml
+      # 私有依赖仓拉取凭据，机制见 ci.yml 注释
       - uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.PRIVATE_LIB_TOKEN }}
+      - name: Configure git auth for private lib fetch (egui-fluent2)
+        run: git config --global 'url.https://x-access-token:${{ secrets.PRIVATE_LIB_TOKEN }}@github.com/.insteadOf' 'https://github.com/'
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # default features = elevated（requireAdministrator manifest），发布形态
