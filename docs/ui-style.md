@@ -563,13 +563,16 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   只读徽章）；local 标题行 = `[icon][标题] │ [状态徽章 或「正文自动生效，无需
   保存」] │ [N 行 · M B] [验证解析]`——各段以分隔线隔开（状态说明与行数字节同为
   Small 弱化字，无分隔会连读）；自动生效状态徽章见 8.5
-- **标题行布局与 y 轴口径（2026-11-27 实机反馈修复）**：remote/系统 hosts 标题行 =
-  **`ui.horizontal` 横排（egui 自带垂直居中）+ 右组经弹簧 `add_space(available -
-  右组宽)` 贴右缘**（条目行 ACTIONS_W 同款先例）；标题占位用 `add_sized` 定宽
-  truncate（预算 = 标题之后一切控件宽度和，防 truncate 撑满顶出右组）。**混合
-  高度行（meta 小字 + 32px 按钮）的 y 轴对齐归 horizontal 的垂直居中**——禁用
-  `Layout::right_to_left(Align::TOP)`（顶对齐使小字贴行顶、按钮文字居中钮内，
-  实测偏差 ~6px）与 `right_to_left(Align::Center)`（egui 0.37 下元素竖排散架，
+- **标题行布局与 y 轴口径（2026-12-16 实机反馈修订：底部对齐）**：local/remote/系统
+  hosts 三处标题行统一经助手 `title_row_bottom_aligned`——**固定行高
+  `BUTTON_HEIGHT`(32，库常量) + `Layout::left_to_right(Align::Max)` 整行底边对齐**：
+  行内所有元素（图标/标题/文字 meta/徽章/按钮）的底边落在同一条水平线（实机反馈
+  「按底部对齐，现在还是不对齐的」：原 `ui.horizontal` 中线对齐块中心一致但底边
+  参差——只读徽章框底 71 vs 验证解析按钮框底 74，文字墨迹底 63~66）；右组经弹簧
+  `add_space(available - 右组宽)` 贴右缘（条目行 ACTIONS_W 同款先例）；标题占位用
+  `add_sized` 定宽 truncate（预算 = 标题之后一切控件宽度和，防 truncate 撑满顶出
+  右组）。**禁用** `Layout::right_to_left(Align::TOP)`（顶对齐小字贴行顶、按钮文字
+  居中钮内 ~6px 不齐）与 `right_to_left(Align::Center)`（egui 0.37 下元素竖排散架，
   对照实验证死，allocate_ui/add_sized 均救不了）；左组 meta 在前、视觉序 =
   `[meta·刷新于][行数·字节] [icon][标题] [徽章] ··· [验证解析][刷新]`
 - 弱化提示与元信息语义的文字（标题行 meta、刷新时间、截断提示、弹窗/浮层/模态
@@ -583,7 +586,7 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   逐行 Label 方案（无 TextEdit 无错位面）
 - ~~编辑区 footer「N 行 · X B」保留~~ **2026-11-16 撤销（用户反馈「滚动条到不了底」
   根因）：独立 footer 与 ScrollArea 的高度账目差（-28 hack）永远差几像素——治本 =
-  footer 删除，「N 行 · X B」并入标题行**（horizontal 视觉序：
+  footer 删除，「N 行 · X B」并入标题行**（底对齐行视觉序：
   `[meta][行数·字节] [icon][标题] [徽章] ··· [↻]`，
   图标与行数间 `add_space(8)`）；ScrollArea 经 `content_card_frame` 卡壳占满
   卡内剩余高度（卡底与面板底对齐；「滚动条到不了底」治本契约的卡内延续

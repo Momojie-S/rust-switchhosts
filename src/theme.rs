@@ -26,8 +26,8 @@ use egui::{
 #[allow(unused_imports)]
 pub use egui_fluent2::{DARK, LIGHT};
 pub use egui_fluent2::{
-    ACCENT_HOVER_OPACITY, ACCENT_PRESSED_OPACITY, Palette, apply_preference, icon, icon_text,
-    mix_colors, palette,
+    ACCENT_HOVER_OPACITY, ACCENT_PRESSED_OPACITY, BUTTON_HEIGHT, Palette, apply_preference, icon,
+    icon_text, mix_colors, palette,
 };
 // 阶段二组件迁移转发（一组件一行，随消费位落门面）：ui.rs 两处下拉
 // （编辑弹窗刷新间隔 / 设置弹窗界面字号）+ 四处单行文本框

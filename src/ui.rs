@@ -1969,8 +1969,9 @@ impl UiApp {
 
         // 标题行：图标 + 标题 + 状态徽章。标题定宽截断（R4 N2：truncate 吃满
         // 剩余宽会把右侧徽章/行数顶出裁掉——同条目行 P0 根因，先给右侧留够
-        // 状态徽章最长档「✗ 失败（详情见状态栏）」+行数+间距的定宽）
-        ui.horizontal(|ui| {
+        // 状态徽章最长档「✗ 失败（详情见状态栏）」+行数+间距的定宽）。
+        // 底对齐（title_row_bottom_aligned）：整行底边一条线（实机反馈 2026-12-16）
+        title_row_bottom_aligned(ui, |ui| {
             ui.label(icon_label(icon::PAGE, "", 15.0).color(p.text_secondary));
             const TITLE_RESERVE: f32 = 380.0; // R5b ②：原 300 + 验证解析钮（状态徽章最长档+行数+钮+余量）
             let label_w = (ui.available_width() - TITLE_RESERVE).max(60.0);
@@ -2088,14 +2089,12 @@ impl UiApp {
     fn draw_remote_editor(&mut self, ui: &mut egui::Ui, entry: &Entry) {
         let p = theme::palette(ui.ctx().theme());
         let mut refresh_clicked = false;
-        // LTR 横排 + 弹簧右贴（实机反馈 y 轴不齐 7px：原 RTL Align::TOP 顶
-        // 对齐使小字贴行顶、按钮 32 高文字居中在钮内；对照实验证死 RTL
-        // Align::Center 在 egui 0.37 下元素竖排散架——弃 RTL 改 horizontal
-        // （local 标题行同构，横排居中正常），刷新钮贴右缘经弹簧 add_space
-        // （条目行 ACTIONS_W 同款先例）。视觉序与原 RTL 形态一致：meta 在左、
-        // 图标+标题居中组、验证/刷新贴右）。刷新中 = 进度环占位防重连点
+        // LTR 横排 + 弹簧右贴 + 底对齐（实机反馈 2026-12-16「按底部对齐」：
+        // 原 horizontal 中线对齐底边参差 3px；title_row_bottom_aligned 固定
+        // 行高 32 + cross_align=Max）。视觉序与原 RTL 形态一致：meta 在左、
+        // 图标+标题居中组、验证/刷新贴右。刷新中 = 进度环占位防重连点
         //（§8.4 刷新零反馈修复）
-        ui.horizontal(|ui| {
+        title_row_bottom_aligned(ui, |ui| {
             // 上次刷新时间进标题行（R5 UE #4③：原藏在 ✏ 弹窗里，自动刷新
             // 是否在正常跑用户不可见）
             if let Some(ms) = entry.last_refresh_ms {
@@ -2309,11 +2308,10 @@ impl UiApp {
                 _ => None,
             }
         };
-        // LTR 横排 + 弹簧右贴（同 remote 标题行改造：RTL Align::TOP 顶对齐 y
-        // 轴不齐 7px、RTL Align::Center 对照实验竖排散架——horizontal 横排居中
-        // 正常，刷新钮贴右缘经弹簧）。视觉序与原 RTL 形态一致：meta 在左、
+        // LTR 横排 + 弹簧右贴 + 底对齐（同 remote 标题行：title_row_bottom_aligned
+        // 固定行高 32 + cross_align=Max）。视觉序与原 RTL 形态一致：meta 在左、
         // 图标+标题组居中左、只读徽章、刷新钮贴右缘
-        ui.horizontal(|ui| {
+        title_row_bottom_aligned(ui, |ui| {
             // 行数字节并入标题行（同 remote：消除 footer 账目 hack）
             if let Some((lines, bytes)) = stats {
                 ui.label(weak_small(format!("{lines} 行 · {bytes} B")));
@@ -4119,6 +4117,29 @@ fn align_with_card<R>(
             bottom: 0,
         })
         .show(ui, add)
+}
+
+/// 编辑区标题行（local / remote / 系统 hosts 三处共用）：整行**底部对齐**。
+/// 实机反馈（2026-12-16「按底部对齐，现在还是不对齐的」）：原 `ui.horizontal`
+/// 是中线对齐（各元素中心都在同一 y），但底边参差——只读徽章框底 71、验证
+/// 解析按钮框底 74（差 3px）、文字墨迹底 63~66 参差不齐；用户要整行底边落
+/// 在同一条水平线上。实现：固定行高 32（= 库 `BUTTON_HEIGHT`，行内最高控
+/// 件约定）+ `left_to_right(Align::Max)` 底对齐。`allocate_ui_with_layout`
+/// 把整行 max_rect 钉成 32 高：cross_align=Max 时各 widget 的 frame 底对齐
+/// 到 available_rect 底（egui layout.rs:604-623），widget 自身在其 frame 内
+/// 底对齐 → 整行底边同线。行内 `add_space` 弹簧走 main 方向（advance_cursor）
+/// 不受 cross_align 影响，右组贴右缘语义不变
+fn title_row_bottom_aligned<R>(
+    ui: &mut egui::Ui,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let row_h = theme::BUTTON_HEIGHT;
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::Vec2::new(width, row_h),
+        egui::Layout::left_to_right(egui::Align::Max),
+        add,
+    )
 }
 
 /// 左列固定行（系统 hosts / 设置）：与条目行同壳——34px、全宽、hover 底、
