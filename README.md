@@ -2,36 +2,26 @@
 
 ![CI](https://github.com/Momojie-S/rust-switchhosts/actions/workflows/ci.yml/badge.svg)
 
-SwitchHosts 的 Rust 重写版：hosts 条目管理（egui 主窗口 + 系统托盘），内置 HTTP MCP server 供 agent 编程接入。仅支持 Windows x64，构建产物为单 exe，无浏览器内核。
+SwitchHosts 的 Rust 重写版：一个管理 Windows hosts 文件的桌面工具，并内置了 MCP 服务，让 AI 助手也能直接管理 hosts。
 
-## 功能
+## 它是什么
 
-- **条目管理**：local 条目（手写 hosts 片段）/ remote 条目（URL 拉取 + 定时刷新），行内开关 + ✏ 配置弹窗（刷新间隔预设下拉）+ 🗑 删除（确认后物理删除，不可恢复）；local 正文**自动生效**（输入停顿即 apply，无需保存）；**搜索过滤**（标题/内容/url 子串匹配）
-- **系统 hosts 写入**：只替换/追加 `RUST_SWITCHHOSTS_CONTENT` 标记区块，区块外内容逐字保留；自动迁移剥离旧 SwitchHosts 遗留区块；apply 报告统计可疑行（提示性）
-- **安全写入**：每次写盘前滚动备份 `hosts.bak` + 首次固定 `hosts.bak-first`；临时文件 + rename 原子替换；`ipconfig /flushdns` 可在设置中关闭；可选 apply 后置命令（如重启其他服务）
-- **系统托盘**：条目快捷开关、刷新全部、打开窗口、退出；关窗驻留托盘；**全局热键 Alt+Shift+S** 唤起/隐藏主窗口
-- **界面**：**Fluent 2 / Windows 11 原生设计语言**（Segoe UI + MDL2 图标 + `#0078D4` 强调蓝 + 无边框自绘标题栏），深色默认，浅色/跟随系统三选热切换；字号预设 80–200%（自定义 N% 兜底，×系统 DPI）；导入/导出（条目归档 JSON 追加合并 / 合并结果全文）
-- **MCP server**：HTTP JSON-RPC（Streamable HTTP 无状态模式），默认 `127.0.0.1:17877`，可在设置中启停与改端口（热重启）；11 个工具（含 `resolve_hostnames` DNS 验证）
-- **开机自启**：schtasks 实现，设置中开关
+SwitchHosts 是一个用来管理 hosts 文件的小工具：把常用的 hosts 规则存成一条条条目，按需开关，自动汇总写入系统 hosts。本项目用 Rust 重写了它，界面和操作习惯保持类似，同时增加了 MCP 功能——启动应用后，AI 编程助手可以通过本机 HTTP 接口查询和修改条目、开关规则、验证域名解析结果。
 
-## 构建
+只支持 Windows x64，打包成单个 exe，不带浏览器内核。
 
-需要 Rust stable（edition 2024）与 MSVC 工具链。
+## 主要功能
 
-```
-cargo build --release            # 产出 target/release/rust-switchhosts.exe（单文件）
-cargo run --release              # 默认构建嵌 requireAdministrator manifest，启动弹一次 UAC
-cargo run --no-default-features  # 开发调试：不嵌提权 manifest，跳过 UAC
-cargo test                       # 全量单测（hosts 合并 / MCP / 状态层 / 备份语义等）
-```
+- **条目管理**：手写条目（local）和远程订阅条目（remote，定时自动拉取并刷新），支持搜索过滤；编辑内容立即生效
+- **安全写入**：只替换或追加自己管理的 `RUST_SWITCHHOSTS_CONTENT` 区块，区块外的 hosts 内容逐字保留；每次写入前自动备份，写入采用原子替换，不会出现 hosts 短暂缺失
+- **系统托盘与热键**：关闭窗口后驻留托盘，全局热键 `Alt+Shift+S` 呼出或隐藏主窗口
+- **界面**：Windows 11 风格（Fluent 2），深色 / 浅色 / 跟随系统三选，字号可调，支持导入导出
+- **MCP 服务**：内置 HTTP MCP server（默认 `127.0.0.1:17877`），共 11 个工具，可在设置中启停和改端口
+- **开机自启**：通过计划任务实现，设置中可开关
 
-> 写系统 hosts 需要管理员权限；`--no-default-features` 模式下直接运行会因权限不足写盘失败（错误会显式反馈在 UI 状态栏与 MCP isError 中），仅适合调试 UI/逻辑。
+## 接入 AI 助手（MCP）
 
-> UI 组件库 [egui-fluent2](https://github.com/Momojie-S/egui-fluent2) 是私有仓，作为 git 依赖经凭据拉取（`.cargo/config.toml` 已配置走 git CLI）——无其访问权限的环境无法从源码构建，请直接下载 [Releases](https://github.com/Momojie-S/rust-switchhosts/releases) 的 exe。CI（push 到 main 自动 Windows 构建 + 全量测试）与发布（推 `v*` tag 自动出 release exe）见 [.github/workflows/](.github/workflows/)。
-
-## 接入 agent（MCP）
-
-启动应用后（设置中确认「启用 MCP」已开），在 ZCode 中添加：
+MCP 是让 AI 助手调用外部工具的一套协议。应用启动后（设置里确认「启用 MCP」已打开），在支持 MCP 的客户端中添加：
 
 ```json
 {
@@ -44,46 +34,17 @@ cargo test                       # 全量单测（hosts 合并 / MCP / 状态层
 }
 ```
 
-验证连通：
+MCP 工具覆盖：列出条目、读取和修改条目内容、新增和删除条目、启用和停用条目、刷新远程条目、强制写入系统 hosts、读取系统 hosts、解析域名以验证映射是否生效。完整工具说明见 [docs/mcp-api.md](docs/mcp-api.md)。
 
+## 构建
+
+需要 Rust（edition 2024，rust-version 1.95）和 MSVC 工具链。
+
+```bash
+cargo build --release            # 产出 target/release/rust-switchhosts.exe（单文件）
+cargo run --release              # 默认带管理员权限声明，启动时弹一次权限确认
+cargo run --no-default-features  # 开发调试：跳过提权（写 hosts 会失败）
+cargo test                       # 运行全部测试
 ```
-curl http://127.0.0.1:17877/health
-curl -s http://127.0.0.1:17877/mcp -H 'Content-Type: application/json' ^
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
-```
 
-### 工具清单（11 个，与 GUI 可操作内容对应）
-
-| 工具 | 说明 |
-|---|---|
-| `list_entries` | 列出条目（含开关状态与内容预览） |
-| `get_entry_content` | 读取条目正文（remote 返回缓存，只读） |
-| `set_entry_enabled` | 启用/停用条目（自动 apply） |
-| `set_entry_content` | 修改 local 条目正文（自动 apply） |
-| `add_entry` | 新增条目（默认停用；remote 校验 http/https） |
-| `delete_entry` | 删除条目（物理删除，不可恢复） |
-| `resolve_hostnames` | 系统解析器解析域名（尊重 hosts 文件）——agent 验证映射是否生效 |
-| `refresh_remote` | 刷新 remote 条目（缺省全部；内容变化才 apply） |
-| `update_entry` | 部分更新条目（title 通吃；url/间隔仅 remote，interval ≥ 60） |
-| `apply_hosts` | 强制重渲染写系统 hosts（返回含可疑行统计） |
-| `get_system_hosts` | 读取系统 hosts 全文（只读） |
-
-GUI 上的设置项（MCP 启停、端口、flushdns、自启）不对 MCP 暴露。完整规范见 [docs/mcp-api.md](docs/mcp-api.md)。
-
-## 安全设计（为什么不会像 SwitchHosts 那样覆盖你的 hosts）
-
-1. **区块外逐字保留**：合并算法基于掩码标记，只动 `RUST_SWITCHHOSTS_CONTENT` 区块；Tailscale MagicDNS 等有主内容永不被触碰（唯一例外是旧 SwitchHosts 遗留区块的一次性剥离）
-2. **标记注入防御**：条目内容中的标记行会被剥离（条目内容可来自任意 remote URL，不可信任）
-3. **写前备份**：`hosts.bak`（滚动）+ `hosts.bak-first`（首次固定），备份失败阻断写盘
-4. **原子替换**：同目录临时文件 + rename，无「系统短暂无 hosts」窗口
-5. **严格 UTF-8**：系统 hosts 非合法 UTF-8 时拒绝写入而非 lossy 重写
-6. **单点写路径**：全应用只有 apply 一条路径写 hosts，进程内 io_gate 串行
-
-规范与测试清单见 [docs/hosts-merge.md](docs/hosts-merge.md)。
-
-## 文档
-
-- [docs/design.md](docs/design.md) —— 总体设计（背景、决策、架构、验证清单）
-- [docs/hosts-merge.md](docs/hosts-merge.md) —— hosts 合并规范（安全核心）
-- [docs/mcp-api.md](docs/mcp-api.md) —— MCP server 规范
-- [docs/gui-selection.md](docs/gui-selection.md) —— GUI 框架选型调研（egui 确认依据）
+写入系统 hosts 需要管理员权限。
