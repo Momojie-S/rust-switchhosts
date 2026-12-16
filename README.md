@@ -1,5 +1,7 @@
 # rust-switchhosts
 
+![CI](https://github.com/Momojie-S/rust-switchhosts/actions/workflows/ci.yml/badge.svg)
+
 SwitchHosts 的 Rust 重写版：hosts 条目管理（egui 主窗口 + 系统托盘），内置 HTTP MCP server 供 agent 编程接入。仅支持 Windows x64，构建产物为单 exe，无浏览器内核。
 
 ## 功能
@@ -24,6 +26,8 @@ cargo test                       # 全量单测（hosts 合并 / MCP / 状态层
 ```
 
 > 写系统 hosts 需要管理员权限；`--no-default-features` 模式下直接运行会因权限不足写盘失败（错误会显式反馈在 UI 状态栏与 MCP isError 中），仅适合调试 UI/逻辑。
+
+> UI 组件库 [egui-fluent2](https://github.com/Momojie-S/egui-fluent2) 是私有仓，作为 git 依赖经凭据拉取（`.cargo/config.toml` 已配置走 git CLI）——无其访问权限的环境无法从源码构建，请直接下载 [Releases](https://github.com/Momojie-S/rust-switchhosts/releases) 的 exe。CI（push 到 main 自动 Windows 构建 + 全量测试）与发布（推 `v*` tag 自动出 release exe）见 [.github/workflows/](.github/workflows/)。
 
 ## 接入 agent（MCP）
 

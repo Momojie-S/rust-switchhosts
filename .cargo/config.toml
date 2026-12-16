@@ -1,0 +1,4 @@
+# egui-fluent2 是私有仓 git 依赖：cargo 改走 git CLI 拉取——本机吃凭据助手
+# （GCM），GitHub Actions 吃 actions/checkout 注入的 GITHUB_TOKEN 凭据
+[net]
+git-fetch-with-cli = true

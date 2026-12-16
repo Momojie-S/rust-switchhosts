@@ -1,0 +1,33 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      # 私有依赖仓拉取凭据，理由同 ci.yml
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PRIVATE_LIB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # default features = elevated（requireAdministrator manifest），发布形态
+      - name: Build release exe
+        run: cargo build --release --locked
+      - name: Create release with exe asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $asset = "rust-switchhosts-${{ github.ref_name }}.exe"
+          Copy-Item target/release/rust-switchhosts.exe $asset
+          gh release create "${{ github.ref_name }}" $asset `
+            --verify-tag `
+            --title "rust-switchhosts ${{ github.ref_name }}" `
+            --generate-notes

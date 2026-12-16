@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # 项目仅 Windows x64（AGENTS.md §1），CI 只在 windows 跑
+    runs-on: windows-latest
+    steps:
+      # GITHUB_TOKEN 读不到私有依赖仓 egui-fluent2，checkout 换用有私库读
+      # 权限的 token；persist-credentials（默认开）让后续 cargo 的 git CLI
+      # 拉取（.cargo/config.toml git-fetch-with-cli）继承同一凭据。
+      # fork PR 拿不到 secrets，会红在拉私库——本仓不接受外部贡献，属预期
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.PRIVATE_LIB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked
+      - name: Test
+        run: cargo test --locked

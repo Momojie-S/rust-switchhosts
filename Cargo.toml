@@ -29,9 +29,11 @@ eframe = { version = "0.37", default-features = false, features = [
 ] }
 egui = "0.37"
 # 自研 Fluent 2（Win11）主题与控件子集（docs/design.md §3 决策表）：
-# 同 egui 0.37、传递依赖仅 egui + log（树内已有，零新增）；path 依赖跟随
-# 库工作区（同机共迭代），库稳定后切 git 锁版本
-egui-fluent2 = { path = "../egui-fluent2" }
+# 同 egui 0.37、传递依赖仅 egui + log（树内已有，零新增）。git 依赖锁版本
+# （Cargo.lock 钉 commit）：私有仓经 git CLI 拉取（.cargo/config.toml
+# git-fetch-with-cli，本机走凭据助手 / CI 走 checkout 注入的 GITHUB_TOKEN）；
+# 库侧迭代后 `cargo update -p egui-fluent2` 跟进
+egui-fluent2 = { git = "https://github.com/Momojie-S/egui-fluent2" }
 
 tray-icon = "0.26"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }

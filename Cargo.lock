@@ -1152,6 +1152,7 @@ dependencies = [
 [[package]]
 name = "egui-fluent2"
 version = "0.1.0"
+source = "git+https://github.com/Momojie-S/egui-fluent2#5b046f863cabcae4b36587fe5901cf38c73c13be"
 dependencies = [
  "egui",
  "log",

@@ -9,3 +9,5 @@ tests/snapshots/*.new.png
 tests/snapshots/*.old.png
 # 真实字体轨基线（本地评审面，SNAPSHOT_FONT_MODE=real 会话专属，字体零入库）
 tests/snapshots-real/
+# ZCode 会话工作目录
+.zcode/

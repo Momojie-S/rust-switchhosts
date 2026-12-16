@@ -59,6 +59,7 @@ rust-switchhosts/
 - `cargo build` / `cargo run` / `cargo test`
 - 提权 manifest 由 feature 门控：默认构建带 `requireAdministrator`（启动弹一次 UAC）；开发调试用 `cargo run --no-default-features` 跳过提权，避免每次 run 都弹 UAC（此时写 hosts 权限失败属预期，可用于测试失败反馈路径）
 - 发布：`cargo build --release` 产出单 exe
+- CI/发布：push 到 main 触发 GitHub Actions Windows 构建 + 全量测试（`.github/workflows/ci.yml`）；推 `v*` tag 自动构建 release exe 并发 GitHub Release（`.github/workflows/release.yml`）。egui-fluent2 为私有仓 git 依赖（Cargo.lock 钉 commit，`.cargo/config.toml` 走 git CLI 拉取），CI 经仓库 secret `PRIVATE_LIB_TOKEN` 获取私库读权限
 
 ## 4. 硬性约束（违反即 bug）
 
