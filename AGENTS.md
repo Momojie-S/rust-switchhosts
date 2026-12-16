@@ -59,7 +59,7 @@ rust-switchhosts/
 - `cargo build` / `cargo run` / `cargo test`
 - 提权 manifest 由 feature 门控：默认构建带 `requireAdministrator`（启动弹一次 UAC）；开发调试用 `cargo run --no-default-features` 跳过提权，避免每次 run 都弹 UAC（此时写 hosts 权限失败属预期，可用于测试失败反馈路径）
 - 发布：`cargo build --release` 产出单 exe
-- CI/发布：push 到 main 触发 GitHub Actions Windows 构建 + 全量测试（`.github/workflows/ci.yml`）；推 `v*` tag 自动构建 release exe 并发 GitHub Release（`.github/workflows/release.yml`）。egui-fluent2 为私有仓 git 依赖（Cargo.lock 钉 commit，`.cargo/config.toml` 走 git CLI 拉取），CI 经仓库 secret `PRIVATE_LIB_TOKEN` 获取私库读权限
+- CI/发布：push 到 main 触发 GitHub Actions Windows 构建 + 测试（`.github/workflows/ci.yml`；像素快照层仅本机，见 §6.1 CI 口径条）；推 `v*` tag 自动构建 release exe 并发 GitHub Release（`.github/workflows/release.yml`）。egui-fluent2 为私有仓 git 依赖（Cargo.lock 钉 commit，`.cargo/config.toml` 走 git CLI 拉取），CI 经仓库 secret `PRIVATE_LIB_TOKEN` 获取私库读权限
 
 ## 4. 硬性约束（违反即 bug）
 
@@ -137,6 +137,7 @@ review 多轮进行，每轮都是**全量**无前提 review——冷读当前�
   - 基准图入库 `tests/snapshots/`；有意改视觉 `UPDATE_SNAPSHOTS=true` 重生成基准，无意漂移即红灯
   - 状态矩阵口径：控件 × 深浅主题 × rest/hover/pressed/focus/disabled 逐态一图（随控件接入逐步铺开）
   - **UI 面验收口径**：改 UI（新面板/新状态档/布局改动）的视觉与交互验收**先走 kittest 状态注入快照**——App 状态经 `write_state` 注入（`startup_notice` / `pending_conflict` / `dup_warnings` 等运行时字段），渲染目标面板出快照 + 构造事件断言交互，**不依赖真窗口、不造 fixture 文件、不打扰桌面**；快照入库成为永久回归基线。App 级快照要求 `UiApp` 可 headless 构造（无托盘、不装系统字体——字体安装职责归 main 启动序；真实字体轨会话的测试侧字体装配见本节快照字体双模式条，属评审面豁免）
+- **CI 口径**：GitHub Actions（windows-latest）跑第 1 层断言、交互/a11y 与全量编译；`t_snapshot_*` 像素层仅本机评审——基准在生成机 GPU 上逐像素钉死，跨适配器不保字节一致（实证 2026-12-16：WARP 软渲染 22 张中 19 张字节全同，仅编辑弹窗三景 ~120px AA 漂移）；CI 用 `cargo test -- --skip t_snapshot` 过滤（按函数名前缀命中，不误伤 testutil 模式解析逻辑测试）
 - **实机截图管线**（`%TEMP%\sh-ui\`：capture4.ps1 / click.ps1 / sendkey.ps1）：真实窗口走查（150% 缩放机器须 `SetProcessDPIAware`），**只承接 kittest 覆盖不了的专项**：系统 Segoe/MDL2 字体链的真实渲染（图标字形、缺字形检查）、真实系统集成端到端（真系统 hosts 比对、真 DNS、提权路径）；产出图交子 agent 读图（§6.2 第 3 层）
 
 两条基座规则：
