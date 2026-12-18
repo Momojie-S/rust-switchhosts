@@ -2,7 +2,7 @@
 
 > 本文是 UI 视觉改造的唯一设计依据，自包含。决策级变更须先改本文再动代码（AGENTS.md §1）。
 > 来源：两路调研（2026-11-14，egui 0.37 主题化能力 + 2025–2026 桌面 UI 风格趋势，事实均核对
-> docs.rs 0.37 rustdoc / crates.io 依赖 / 官方设计文档）。
+> docs.rs 0.37 rustdoc / crates.io 依赖 / 官方设计文档）；egui 0.38 升级批（2026-12-18）复核槽位无变更。
 > 修订记录：2026-11-14 设计评审（P0-1 design.md §13 非目标冲突未同步、P1-1 字阶换算公式错、
 > P1-2 selection.stroke 缺失与 border.focus 落点错、P1-3 fg_stroke 与 accent 勾选冲突、
 > P1-4 text.muted 错映射、P1-5 字体安装机制未写死、P1-6 Visuals 构造基线缺失、
@@ -51,9 +51,9 @@
 | `panel.bg` | `#1d1f22` | `visuals.panel_fill` |
 | `layer_bg` | `#212223` | 内容层面板底（构图批 B 档启用，库现役值——编辑区 CentralPanel fill） |
 | `card_bg` | `#282A2D` | 卡层底（库卡组件现役值，构图批启用——`content_card_frame` fill） |
-| `input.bg`（下沉层） | `#131416` | `visuals.extreme_bg_color`（TextEdit/滚动条；0.37 的 `text_edit_bg_color` 缺省取它） |
+| `input.bg`（下沉层） | `#131416` | `visuals.extreme_bg_color`（TextEdit/滚动条；`text_edit_bg_color` 缺省取它） |
 | `hover.bg` | `#26282c` | `widgets.hovered.weak_bg_fill` |
-| `selected.bg` | `#1b3345` | `visuals.selection.bg_fill`（0.37 语义含 selectable_label 选中行） |
+| `selected.bg` | `#1b3345` | `visuals.selection.bg_fill`（语义含 selectable_label 选中行） |
 | `selection.fg / focus.ring` | = `accent` | `visuals.selection.stroke`——**TextEdit 聚焦描边走此槽**（非 active 桶），兼选中文字色 |
 | `text.cursor` | = `accent` | `visuals.text_cursor.stroke`（文本框光标，1px accent——库 text-box 迭代定稿） |
 | `border.default` | `#2c2f33` | `widgets.{inactive,hovered}.bg_stroke`、`window_stroke` |
@@ -61,7 +61,7 @@
 | `border.strong` | `#3a3d42` | `widgets.noninteractive.bg_stroke`（分隔线/缩进线） |
 | `text.primary` | `#e8eaed` | `widgets.{inactive,hovered,active}.fg_stroke`（按钮文字与勾选标记同槽，**决策：均为中性文字色**，checkbox 勾不为 accent——accent 指示一律行内自绘/selection 槽，禁止为实现 accent 勾把 fg_stroke 染蓝） |
 | `text.primary`（非交互区） | 同上 | `widgets.noninteractive.fg_stroke` |
-| `text.secondary` | `#9aa0a6` | `visuals.weak_text_color`（0.37 槽位；占位/hint/`ui.weak` 均走它） |
+| `text.secondary` | `#9aa0a6` | `visuals.weak_text_color`（占位/hint/`ui.weak` 均走它） |
 | `text.muted` | `#5f6368` | **仅 palette 手绘位用**（禁用/占位性手绘文字）；egui 禁用态走 `disabled_alpha`（保持默认 0.5） |
 | `accent` | `#0078D4` | `selection.stroke`/`hyperlink_color`/手绘指示/主按钮填充 |
 | `accent.fg` | `#ffffff` | accent 底上的反白文字（主按钮 helper 用，egui 无 primary 槽位） |
@@ -124,7 +124,7 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
 - 字阶：**egui `FontId.size` 语义 = 逻辑像素（直接乘 ppp），无 CSS pt 换算**。落到
   `Style.text_styles`：Heading=16（semibold）、Body=Button=14（regular）、Small=12、
   Monospace=13。semibold 经 Inter-SemiBold 字体族/按 TextStyle 绑定实现
-- 滚动条：保持 0.37 默认 floating ScrollStyle（悬浮、静止隐形、hover 展开），颜色随
+- 滚动条：保持 egui 默认 floating ScrollStyle（悬浮、静止隐形、hover 展开），颜色随
   `extreme_bg_color`，不另行定制（留痕）
 - 弹层阴影：`window_shadow` / `popup_shadow` 均维持 egui 基线（§1 既有裁定延续；库版
   popup_shadow=NONE 经项目装配包装恢复，不采纳，弹层阴影语义随阶段二 flyout/modal
@@ -147,7 +147,7 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   Proportional, priority: FontPriority::Highest }] })`——`add_font` 按名幂等追加，
   语义安全；**禁止 `set_fonts`**（整体替换语义，会抹掉 add_font 生态已装字体——
   包括图标字体；此即放弃手工 FontDefinitions 的理由）
-- 中文：eframe 0.37 `system_fonts` feature（fontique/DirectWrite）自动兜底零成本补齐，
+- 中文：eframe `system_fonts` feature（fontique/DirectWrite）自动兜底零成本补齐，
   `system_font_fallback` 保持默认 true；不打包 MiSans 全同中西文（收益边际，留痕）
 - 测试基座字体双模式（真源 = AGENTS.md §6.1 快照字体双模式条）：快照默认内置字体轨管
   跨环境红线；真实字体轨（系统 Segoe/雅黑/符号，显式 env 会话，本地基线不入库）管
@@ -185,7 +185,7 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   `Settings.theme` 调 `ctx.set_theme(ThemePreference::…)`；`system` 时跟随 OS 自动
 - **Visuals 构造基线（评审 P1-6）**：两份 Style 一律增量构造
   `Visuals { token 覆盖, ..Visuals::dark()/light() }`（Style 同理基于
-  `Style::default()` 派生），**禁止白手 new**——保住 0.37 新增槽位：`ImeComposition`
+  `Style::default()` 派生），**禁止白手 new**——保住内建槽位：`ImeComposition`
   （中文输入组合串下划线配色，本项目核心场景）、`text_edit_bg_color`、
   `disabled_alpha`、`weak_text_alpha` 等
 - 接线（评审 P2-7/P2-8 写死）：
@@ -405,7 +405,7 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
 - **交互状态档（2026-11-15 用户拍板「悬浮必须看得见」+ Fluent 2 调研落地）**：
   任何可交互控件 hover 必须有可见反馈；中性淡底档 pressed 比 hover 再深
   一档——`hover_bg`（浅 #ECEEF0 / 深 #26282C）→ `pressed_bg`（浅 #E2E4E8 /
-  深 #2C2F33，新 token）；egui 0.37 显式 `.fill()` 会覆盖全局状态档，
+  深 #2C2F33，新 token）；egui 显式 `.fill()` 会覆盖全局状态档，
   accent/danger 实底按钮一律走库 `filled_button`（色档官方 opacity 阶梯：
   hover = `panel.bg` 向钮底色插值 0.9 / pressed 插值 0.8——dark 两档均比
   rest 深（hover #026FC2 方向随官方）、light 两档均比 rest 浅（hover
@@ -420,7 +420,7 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   pressed_bg（不再混用 selected_bg）、`w.open` = hovered（弹层/浮窗展开态高亮；
   消费位：导出浮窗聚焦标题栏高亮）
 - **seg_button 高度 28**（=控件行 interact_size），25 会与同段下拉/输入框错位
-- **键盘可达（egui 0.37 Sense::click 含 FOCUSABLE，自绘控件焦点会隐形）**：
+- **键盘可达（egui Sense::click 含 FOCUSABLE，自绘控件焦点会隐形）**：
   自绘控件 `has_focus()` 画 1.5px accent 圆角描边（`paint_focus_ring`）；resize
   手柄/标题栏拖拽区用 `Sense::CLICK | Sense::DRAG`（不含 FOCUSABLE，防死焦点污染
   Tab 序）；Enter = 保存（✏ 标题框）/ 删除确认 / 导入确认；Esc = 清过滤框 /
@@ -462,13 +462,13 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   MDL2 E706/E708；tooltip 动态（「切换到浅色/深色主题」），
   单击深↔浅瞬时切换并持久化；当前为「跟随系统」时首击按实际显示主题取反（转显式
   选择）；设置弹窗三选保留，两入口改同一 `settings.theme`
-- **egui 0.37 API 备忘（可行性评审核实）**：命令名为 `Minimized(bool)`（无 Minimize）、
+- **egui API 备忘（可行性评审核实）**：命令名为 `Minimized(bool)`（无 Minimize）、
   `Maximized(bool)`（无 toggle 变体——读 `viewport().maximized` 取反后发）、
   `BeginResize(ResizeDirection)`（8 方向）；自绘 ✕ 发 `ViewportCommand::Close` 与
   原生 Alt+F4 走同一 `close_requested` 拦截路径，ui.rs 现有拦截原样生效；
   `StartDrag`/`BeginResize` 须在 `drag_started_by(Primary)`/`drag_started()` 的**当帧**
   发出（官方 caveat：须在左键按下后立刻调用），不得在 `dragged()` 里每帧发
-- **resize（评审纠错：官方 custom_window_frame 范例 0.37.0 无 resize 代码）**：
+- **resize（评审纠错：官方 custom_window_frame 范例无 resize 代码）**：
   自实现 8 区域命中——窗口边缘/四角各一条不可见 `ui.interact(rect, …, Sense::click_and_drag())`
   手柄，`drag_started()` 时发 `ViewportCommand::BeginResize(ResizeDirection::*)`
   （须 `with_resizable(true)`，默认即 true）；**最大化态例外**：手柄禁用、拖拽标题栏
@@ -483,14 +483,14 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   Ui）上直接 `painter()` 画的东西垫在所有 Panel 背景之下（不可见）；叠加层一律走
   独立层（与 §8.4「根 Ui allocate 破坏 Panel」同源：根 Ui 只配 Panel 布局，
   别拿来做直接绘制）。③ **resize 手柄 = 全窗口点击失效的根因（实机定位，已修）**：
-  egui 0.37 里 ⑴ `Area` 在 `interactable` 默认开时会给**整个 Area 包围盒**注册一个
+  egui 0.38 里 ⑴ `Area` 在 `interactable` 默认开时会给**整个 Area 包围盒**注册一个
   隐式 click widget；⑵ 每个 `new_child` 出的 Ui 也会把**自身 max_rect** 注册为
   hover widget（`Ui::new` 默认 `sense=hover`）——而 hit-test 的层包含逻辑不看
   sense：8 条手柄的包围盒=全窗口，任何一个全窗口的 Foreground widget 都会让
   hit-test 在层包含判定处 break，其余层的控件全部被剔除——表现即「整个界面点击
   无响应」。故手柄必须**每条一个独立 Foreground 层 child Ui、max_rect=条带本身**
   （ui.rs `draw_resize_handles` 实现留痕）。④ 所有跨帧存在的 Area/interact/控件
-  id 必须逐帧稳定（egui 0.37 的 `Id::unique(source)` 是按 source 的确定性哈希，
+  id 必须逐帧稳定（`Id::unique(source)` 是按 source 的确定性哈希，
   本身稳定；不要引入逐次递增式 id），否则会打断「按下帧→抬起帧」的点击
   配对（titlebar-drag / Modal / local TextEdit 已核对为稳定 id）。
 - **已知取舍（用户接受）**：失去系统 resize 边缘与 Aero Snap
@@ -572,7 +572,7 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   `add_space(available - 右组宽)` 贴右缘（条目行 ACTIONS_W 同款先例）；标题占位用
   `add_sized` 定宽 truncate（预算 = 标题之后一切控件宽度和，防 truncate 撑满顶出
   右组）。**禁用** `Layout::right_to_left(Align::TOP)`（顶对齐小字贴行顶、按钮文字
-  居中钮内 ~6px 不齐）与 `right_to_left(Align::Center)`（egui 0.37 下元素竖排散架，
+  居中钮内 ~6px 不齐）与 `right_to_left(Align::Center)`（egui 0.37/0.38 下元素竖排散架，
   对照实验证死，allocate_ui/add_sized 均救不了）；左组 meta 在前、视觉序 =
   `[meta·刷新于][行数·字节] [icon][标题] [徽章] ··· [验证解析][刷新]`
 - 弱化提示与元信息语义的文字（标题行 meta、刷新时间、截断提示、弹窗/浮层/模态
@@ -619,7 +619,7 @@ hover 提亮 / pressed 压暗，§8.2），非全局机制。
   （persist + apply 移出区块）；persist/apply 失败 → 弹窗关闭 + 状态栏红字详情
   （AGENTS §4.4，不静默；ContentDialog 点击必关模型；重试 = 重新点行内删除钮，
   删除进行中行内钮禁用）。误删兜底 = hosts.bak 滚动备份与导出归档
-- **✏ 配置弹窗（新增/编辑共用组件）**：0.37 自带 **`egui::Modal`**（居中 + 自带背景
+- **✏ 配置弹窗（新增/编辑共用组件）**：egui 自带 **`egui::Modal`**（居中 + 自带背景
   压暗 + `should_close()` 统一处理点外部/Esc/✕；勿手写 Window+遮罩旧方案），宽
   ~400px，底部右对齐 [取消][保存（primary accent）]：
   - 编辑模式：标题（必填 trim）+ 类型只读徽章（创建后不可改）+ URL（remote）+

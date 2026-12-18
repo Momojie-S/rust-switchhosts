@@ -130,7 +130,7 @@ review 多轮进行，每轮都是**全量**无前提 review——冷读当前�
 ### 6.1 测试基座
 
 - **`cargo test` 单元测试**：纯逻辑主战场——`hosts.rs`（合并/渲染/判重/解析，§4.3）与 `mcp.rs`（JSON-RPC 分发与工具链路）必须持单测；`state.rs`（冲突语义/开关原子性/导入批）、`store.rs`（导入导出）、`remote.rs`（到期判断）、`resolve.rs`（解析/判定）随行为走
-- **快照回归（egui_kittest）**：UI 视觉与交互验收的**主体基座**——渲染进内存（不开真窗口，桌面零干扰）、输入是构造事件直接进 egui 队列；dev-dependency 与 egui **严格同版**（0.37，跨版不保渲染一致）。基座确定性规则（每条必守，范本 = 自用库 egui-fluent2 的 tests/）：
+- **快照回归（egui_kittest）**：UI 视觉与交互验收的**主体基座**——渲染进内存（不开真窗口，桌面零干扰）、输入是构造事件直接进 egui 队列；dev-dependency 与 egui **严格同版**（0.38，跨版不保渲染一致）。基座确定性规则（每条必守，范本 = 自用库 egui-fluent2 的 tests/）：
   - **快照字体双模式**：默认（内置字体轨）——测试内只用 egui 内置字体，不调 `install_fonts`（系统 Segoe 因机器而异）；CJK/图标字形显式 `.allow_missing_glyphs()`（渲染替换形，确定且不 panic）；基准图入库 `tests/snapshots/`，跨机器字节恒定，green/red 权威。真实字体轨（本地评审面，显式会话 `SNAPSHOT_FONT_MODE=real`）——探测到系统 Segoe UI / Segoe UI Symbol / MDL2 / 微软雅黑五文件俱读（正文/标题/图标/中文/符号）则整会话切换：测试侧自装生产同构字体链 per-Context（**不调库 `install_fonts`**——其 OnceLock 进程级幂等只装首个 Context；族名引库 pub 常量 `BOLD_FAMILY`；msyh.ttc 走 egui FontData 的 TTC face index **同份字节装 Proportional / BOLD_FAMILY / Monospace 三族各 Lowest**——epaint 字形回退按族构建，kittest 裸 Context 零 provider，缺族即该族中文方块；seguisym.ttf（Segoe UI Symbol）三族各 Lowest、插在中文档前，覆盖状态栏 ✓/✗ 符号；两档均为测试特有，生产中文/符号走 eframe provider）+ 字节指纹护栏（指纹不符或指纹文件损坏本地基线整体作废重播），基准图落 `tests/snapshots-real/`（gitignore，不入库），供可读构图/排版走查与本机度量级回归；真实轨经 builder 级 `with_options` 只切输出目录，快照调用点零改动，a11y 校验与默认轨同跑（`snapshot()` 同一入口）；`real` 指定而字体探测失败 → 降级 builtin 并提示原因。播种配方：本地基线 = `SNAPSHOT_FONT_MODE=real UPDATE_SNAPSHOTS=1 cargo test snapshot`，入库基线 = 裸 `UPDATE_SNAPSHOTS=1`；字体文件零入库——读本机系统盘与生产运行时同授权场景
   - Style 经 `with_context_setup(install_styles)` 安装（不晚于首帧布局）
   - 钉死 pixels_per_point 与主题；含动效的内容钉 time（`input_mut().time = Some(1.0)`——不钉则动效相位是 kittest 内部循环步数的副产品，升版会静默移位）

@@ -63,10 +63,10 @@
 
 - `Settings.ui_font_scale: f32`（serde default 1.0；合法域 0.8–2.0，**state 层单点 clamp**，update_settings 内完成）
 - 实现（**DPI 机制**，2026-11-14 评审修订）：`pixels_per_point = native_dpi_ppp × ui_font_scale`。
-  **实现留痕（代码评审 P2-12）**：egui 0.37 提供 `ctx.set_zoom_factor(scale)`，官方语义
+  **实现留痕（代码评审 P2-12）**：egui 0.38 提供 `ctx.set_zoom_factor(scale)`，官方语义
   ppp = zoom_factor × native_pixels_per_point 且 egui-winit 只管 native 部分、不重置
   zoom_factor——故实现为 `logic()` 里比较 `ctx.zoom_factor()` 与 settings 值、不等才
-  set，与设计的乘法机制等价且更贴合 0.37 API；DPI 变化自动叠加，用户缩放互不覆盖
+  set，与设计的乘法机制等价且更贴合 0.38 API；DPI 变化自动叠加，用户缩放互不覆盖
 - **v0.5 注（ui-style §8.6 覆盖）**：字号已从 drag 滑条改预设下拉（80–200%，自定义 N% 兜底）；本节提交机制（防抖即时提交）仍有效。
 - 设置窗口 drag 值滑条；提交沿用现有机制：**500ms 防抖即时提交 + 关窗立即提交**（ui.rs 现状如此，非「关窗才提交」）
 - 实现注意：比较用 f32 精确相等即可（同值来源）；跨显示器 DPI 变化无需额外事件，每帧比较天然自适应

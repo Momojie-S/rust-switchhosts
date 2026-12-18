@@ -18,7 +18,7 @@ elevated = []
 # wgpu 自动走 WARP 软渲染兜底；本机为远程使用场景（ToDesk + RDP），体积代价
 # （19MB vs 12.7MB）确认接受。只启用 wgpu 不并开 glow，Renderer::default() 即 Wgpu。
 # 仅 Windows 目标，Linux 的 wayland/x11 feature 一并裁掉。
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "wgpu",
     "default_fonts",
     "system_fonts",
@@ -27,9 +27,9 @@ eframe = { version = "0.37", default-features = false, features = [
     "links",
     "web_screen_reader",
 ] }
-egui = "0.37"
+egui = "0.38"
 # 自研 Fluent 2（Win11）主题与控件子集（docs/design.md §3 决策表）：
-# 同 egui 0.37、传递依赖仅 egui + log（树内已有，零新增）。git 依赖锁版本
+# 同 egui 0.38、传递依赖仅 egui + log（树内已有，零新增）。git 依赖锁版本
 # （Cargo.lock 钉 commit）：私有仓经 git CLI 拉取（.cargo/config.toml
 # git-fetch-with-cli，本机走凭据助手 / CI 走 checkout 注入的 GITHUB_TOKEN）；
 # 库侧迭代后 `cargo update -p egui-fluent2` 跟进
@@ -70,7 +70,7 @@ tower = { version = "0.5", features = ["util"] }
 # UI 快照回归（AGENTS.md §6.1）：与 egui 严格同版（跨版不保渲染一致）；
 # wgpu 与主渲染器同选型（glow 在 RDP 会话崩，egui #2573）；eframe 支持
 # build_eframe（App 级状态注入快照宿主，Frame 由 kittest 自造）
-egui_kittest = { version = "0.37", features = ["snapshot", "wgpu", "eframe"] }
+egui_kittest = { version = "0.38", features = ["snapshot", "wgpu", "eframe"] }
 
 [profile.release]
 strip = true

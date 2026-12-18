@@ -375,7 +375,7 @@ pub fn install_real_fonts(ctx: &egui::Context) {
     }
 
     // 中文档（测试特有，r4 I1）：msyh.ttc face 0 同份字节**单次 FontInsert 携
-    // 三族**各 Lowest（egui 0.37 原生支持 TTC index）——生产中文走 eframe
+    // 三族**各 Lowest（egui 0.38 原生支持 TTC index）——生产中文走 eframe
     // provider 按族发现，kittest 裸 Context 零 provider 且 epaint 字形回退按族
     // 构建（本族 → provider → notdef），缺族即该族中文 tofu；同名三次 add_font
     // 会静默丢两族（add_font 按名幂等，r5 M1 实证）。Lowest：雅黑含拉丁字形，

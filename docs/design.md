@@ -49,7 +49,7 @@
 | MCP 端口 | 127.0.0.1:17877（config 可改）；`settings.mcp_enabled` 可整体开关，**改动热生效**——关=不监听，改端口=旧 listener graceful shutdown 后按新端口重启，无需重启应用 |
 | Rust 基线 | stable 1.100+（2026-11-14 现状）；`edition = "2024"`；不建 `rust-toolchain.toml`，随 rustup 全局 stable 走 |
 | 工程原则 | 任何方案治本、最优优先，禁止补丁式绕过（AGENTS.md §4.8）；权衡取舍先明示再定 |
-| GUI 版本策略 | egui 0.37 线（0.37.0，2026-11 现状），Cargo.lock 锁定，minor 升级视为独立变更；选型依据与实现注意见 [gui-selection.md](gui-selection.md) |
+| GUI 版本策略 | egui 0.38 线（0.38.1，2026-12 现状；组件库 egui-fluent2 同批升 0.38），Cargo.lock 锁定，minor 升级视为独立变更；选型依据与实现注意见 [gui-selection.md](gui-selection.md) |
 | UI 主题 | **Fluent 2 / Windows 11 原生设计语言**（2026-11-15 v0.5 定稿，ui-style.md §8，用户拍板）：Segoe UI + MDL2 图标（系统字体运行时加载，Inter/Material 兜底）、accent `#0078D4`、Win11 ListView 选中式、Fluent ToggleSwitch、**自绘无边框标题栏**（用户明确「要无边框」，失去系统 resize/Snap 的取舍已接受）；深浅/跟随系统三选热切换保留（`settings.theme`）；Mica/Acrylic 材质仍不做 |
 | 窗口圆角 | **DWM 显式圆角**（2026-11-23 用户拍板「都做」，翻 v0.5「直角接受」案）：无边框窗口经 `DWMWA_WINDOW_CORNER_PREFERENCE=DWMWCP_ROUND` 由系统合成器上 8px 圆角（win.rs `apply_rounded_corners`，run_native 闭包内一次性调用）；失败环境（非 Win11 等）warn 后静默降级直角；Aero Snap 取舍维持 v0.5 已接受状态（ui-style.md §1/§8.3 同步翻案） |
 | 三层表面体系 | **B 档卡片承载**（2026-11-24 用户从 A/B/C 三候选对比快照中拍板）：窗底 `window_bg`（左列）→ 内容层 `layer_bg`（编辑区）→ 卡层 `card_bg`+描边（hosts 正文容器 `content_card_frame`）三级梯度；系统性页边距（左列 12/编辑区外缘 16）；全用库现役 token 零库改动；瞬态行/验证面板跟随标题行所在层（B=卡外面板层）；最小窗 760×560 快照档入验收（ui-style.md §8.4 三层表面体系句/页边距句同步） |
@@ -93,7 +93,7 @@
 
 ## 6. 依赖（实现时取 crates.io 当前最新稳定版，不在文档锁版本）
 
-eframe（egui）、tray-icon、tokio、axum、reqwest（rustls-tls）、serde + serde_json、anyhow、log + env_logger（日志文件写 `%APPDATA%\rust-switchhosts\logs`）、dirs、uuid（v4）、chrono（时间展示）、futures（join_all 并发解析）、rfd（导入/导出对话框，最新稳定线）、embed-manifest + embed-resource（build.rs 用）、windows-sys（单实例/提权检查/消息框/全局热键）、tower（dev-dependency，axum oneshot 测试用）、egui-fluent2（path 依赖 `../egui-fluent2`，自研 Fluent 2 主题与控件子集；传递依赖仅 egui + log，树内已有——零新增；同 egui 0.37 线，升版与 egui 同步，见 §3 GUI 版本策略）。（v0.5：egui_material_icons 已移除——图标改系统 segmdl2.ttf，ui-style.md §8.1）
+eframe（egui）、tray-icon、tokio、axum、reqwest（rustls-tls）、serde + serde_json、anyhow、log + env_logger（日志文件写 `%APPDATA%\rust-switchhosts\logs`）、dirs、uuid（v4）、chrono（时间展示）、futures（join_all 并发解析）、rfd（导入/导出对话框，最新稳定线）、embed-manifest + embed-resource（build.rs 用）、windows-sys（单实例/提权检查/消息框/全局热键）、tower（dev-dependency，axum oneshot 测试用）、egui-fluent2（path 依赖 `../egui-fluent2`，自研 Fluent 2 主题与控件子集；传递依赖仅 egui + log，树内已有——零新增；同 egui 0.38 线，升版与 egui 同步，见 §3 GUI 版本策略）。（v0.5：egui_material_icons 已移除——图标改系统 segmdl2.ttf，ui-style.md §8.1）
 
 cargo（1.100+）默认对未使用依赖告警，构建时留意清理，作为 AGENTS.md §4.7「依赖保持精简」的例行检查手段。
 

@@ -115,7 +115,7 @@ pub const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold
 /// 两次赋值），随后**两主题各修三差异槽位**（取值自 `ctx.style_of` 克隆后
 /// `set_style_of` 回写）：
 /// - `selection` 整对恢复现状（bg_fill=selected_bg 淡底、stroke=accent）——egui
-///   0.37 此槽双职：`stroke.color` 兼**选中文本前景色**与**聚焦 TextEdit 边框**；
+///   0.38 此槽双职：`stroke.color` 兼**选中文本前景色**与**聚焦 TextEdit 边框**；
 ///   单行四处与 hosts 多行编辑器均已迁库（聚焦=accent 下划线，不走本槽），
 ///   本槽聚焦边框消费位清零——「库版 accent 实底成对演进」议题随之消解，
 ///   整对维持现状恢复点（stroke=accent 兼选中文字色，2026-11-19 裁定）
@@ -196,6 +196,7 @@ pub fn hosts_line_job(line: &str, p: &Palette, sc: &SyntaxColors) -> egui::text:
         fmt.color = color;
         job.sections.push(LayoutSection {
             leading_space: 0.0,
+            wrap_indent: 0.0,
             byte_range: ByteIndex(start)..ByteIndex(job.text.len()),
             format: fmt,
         });

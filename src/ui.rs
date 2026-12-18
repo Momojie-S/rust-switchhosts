@@ -2,7 +2,7 @@
 //! 自绘无边框标题栏 + 左列（系统 hosts 卡片/工具行/过滤/条目行/设置卡片）+
 //! 编辑区（local 自动生效 / remote 只读预览）+ 状态栏。
 //!
-//! eframe 0.37 App 形态：
+//! eframe 0.38 App 形态：
 //! - `logic()`：每帧调用且**窗口隐藏时也会被调用**（`Context::run_logic`）——托盘事件
 //!   poll、托盘菜单同步、设置防抖提交、**local 自动生效防抖 flush**、关窗拦截、
 //!   兜底重绘都放这里，托盘常驻期零 egui pass
@@ -327,7 +327,7 @@ pub struct UiApp {
     flip_failed: Arc<StdMutex<Option<(String, std::time::Instant)>>>,
     /// 冲突模态动作进行中（覆盖重写/导入异步期禁用按钮，防双发）
     conflict_in_flight: bool,
-    /// 冲突模态 expected 折叠自管状态：模态 Area id 每帧新（egui 0.37 Modal 无
+    /// 冲突模态 expected 折叠自管状态：模态 Area id 每帧新（egui 0.38 Modal 无
     /// 固定 id 通道），CollapsingHeader 的 id_salt 相对父 id → 开合态跨帧不保持，
     /// 自管字段补保持
     conflict_expected_open: bool,
@@ -1051,12 +1051,12 @@ impl UiApp {
     // ------------------------------------------------------------------
 
     /// 边缘 resize 手柄（ui-style.md §8.3：8 区域命中，drag_started 当帧发
-    /// BeginResize；官方 custom_window_frame 范例 0.37.0 无 resize 代码，自实现）。
+    /// BeginResize；官方 custom_window_frame 范例 0.38.0 无 resize 代码，自实现）。
     /// **每条手柄一个独立 Foreground 层 child Ui**——三个坑都是实机踩出来的：
     /// ① 根 Ui 直接 allocate 破坏 Panel 布局（2026-11-14 整窗黑屏）；
     /// ② `Area` 在 interactable 默认开时给整个包围盒注册隐式 click widget，而 8 条
     ///    手柄的包围盒=全窗口 → 全窗口点击被吞；
-    /// ③ egui 0.37 每个 child Ui 都会把自身 max_rect 注册为 hover widget（`Ui::new`
+    /// ③ egui 0.38 每个 child Ui 都会把自身 max_rect 注册为 hover widget（`Ui::new`
     ///    默认 sense=hover），hit-test 的层包含逻辑不看 sense——所以单个覆盖全窗口
     ///    的 child Ui 同样屏蔽全部点击。只有「每条手柄一个小 Ui、max_rect=条带本身」
     ///    才能既盖住边缘又不遮主界面。最大化态禁用。
@@ -1321,7 +1321,7 @@ impl UiApp {
                     // 左列系统性页边距（2026-11-24 构图批，ui-style.md §8.4）：内容
                     // 水平内缩 12，行壳/控件宽 300−24，hover/选中底随行壳缩进
                     // （Win11 NavigationView 形态）；顶距 12 由下方 add_space 承担
-                    // 不变（Margin 字段 pub i8，无单边构造器——epaint-0.37 直写）
+                    // 不变（Margin 字段 pub i8，无单边构造器——epaint-0.38 直写）
                     .inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }),
             )
             .show(ui, |ui| {
@@ -1399,7 +1399,7 @@ impl UiApp {
                         )
                     })
                     .inner;
-                // Esc 清空（UE 审计）。egui 0.37 引擎在帧初把无修饰 Escape 映射为
+                // Esc 清空（UE 审计）。egui 0.38 引擎在帧初把无修饰 Escape 映射为
                 // 焦点 surrender（memory Focus::begin_pass；TextEdit 默认
                 // EventFilter.escape=false 不拦）——Escape 帧绘制时 has_focus 已
                 // false，旧判定「has_focus && Escape」在引擎语义下恒假（死分支，
@@ -1578,7 +1578,7 @@ impl UiApp {
                 ui.label(icon_label(glyph, "", 13.0).color(p.text_secondary));
                 // 右侧动作区：✏(26)+间距8+🗑(26)+间距8+开关(40)+右内缩10
                 const ACTIONS_W: f32 = 26.0 + 8.0 + 26.0 + 8.0 + 40.0 + 10.0;
-                // 标题先占满「剩余减动作区」的定宽再 truncate（P0：egui 0.37
+                // 标题先占满「剩余减动作区」的定宽再 truncate（P0：egui 0.38
                 // Label::truncate 会把 galley 撑到全部剩余宽，后续 add_space 补偿
                 // 恒为 0，动作控件被分配到行矩形外且被 child clip_rect 裁掉不可点）
                 let label_w = (ui.available_width() - ACTIONS_W).max(40.0);
@@ -2577,7 +2577,7 @@ impl UiApp {
     }
 
     // ------------------------------------------------------------------
-    // 弹窗：编辑/设置为复杂表单保持 egui 0.37 Modal（居中 + 自带背景压暗；
+    // 弹窗：编辑/设置为复杂表单保持 egui 0.38 Modal（居中 + 自带背景压暗；
     // should_close 统一处理点外部/Esc，ui-style.md §8.5）；删除确认/区块
     // 冲突三选/导入错误/导入预览四处标准内容对话框已换库 ContentDialog
     //（烟层纯模态点烟层不关、命令钮点击必关、退场写回收敛——见各 draw
@@ -2807,7 +2807,7 @@ impl UiApp {
             });
         });
         // 保存中锁窗（F4/I2）：Esc / 点烟层统一走 Modal should_close 汇聚点
-        //（egui 0.37 modal.rs:151-163——Esc 经 consume_key 亦达此处），
+        //（egui 0.38 modal.rs:151-163——Esc 经 consume_key 亦达此处），
         // in-flight 期门控即堵死全部被动关闭通道；保存完成恢复（成功关 /
         // 失败留窗红字，poll_edit_save_result 既有链路）
         let close = !dlg.save_in_flight && res.should_close();
@@ -5375,7 +5375,7 @@ mod snapshot_tests {
             "前置：标题框应已聚焦（role+value 通道）"
         );
         h.key_press(egui::Key::Enter);
-        h.run(); // Enter 帧：单行框 surrender_focus（egui builder.rs:1331）同帧
+        h.run(); // Enter 帧：单行框 surrender_focus（egui builder.rs:1357）同帧
                  // lost_focus → save_clicked → spawn 异步保存
         // 确定性轮询（r3-M5）：异步保存结果被 poll 消费后才关弹窗
         for _ in 0..100 {
@@ -5410,7 +5410,7 @@ mod snapshot_tests {
     // a11y 槽位机制（实现期核实 egui response.rs/context.rs）：帧内同 id 复用同一
     // accesskit builder（Vacant entry 只插一次）——库件 widget_info 先写 toggled、
     // 调用点 widget_info 后写 label；Role::Switch 不命中 CheckBox+selected=None 的
-    // set_toggled(Mixed) 打回分支（response.rs :1040-1043），双槽并存。
+    // set_toggled(Mixed) 打回分支（response.rs :1069-1072），双槽并存。
 
     /// A1+A2（条目行开关）：双条目 fixture 两枚 Switch role 并存——get_by_role
     /// 单节点契约遇多节点必 panic（verify-busy 先例），计数走 query_all 变体、
