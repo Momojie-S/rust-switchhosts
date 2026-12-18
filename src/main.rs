@@ -1,6 +1,7 @@
 //! 启动序（design.md §5 main.rs）：
 //! 系统目录解析（config_dir/home_dir，失败即消息框报错退出——绝不回退
-//! cwd 猜测）→ logger → 单实例 mutex → 加载 store（首启则导入）→ tokio
+//! cwd 猜测）→ logger → 单实例 mutex → 加载 store（首启则导入）→ 写盘
+//! 能力探测（probe_write_capability 写入 AppState，仅提示面）→ tokio
 //! runtime（MCP supervisor + remote 刷新循环）→ eframe（AppCreator 内
 //! 创建托盘）。
 //! 初始化失败给明确报错：目录解析步早于 logger 初始化，该失败路径仅
@@ -78,6 +79,16 @@ fn run() -> Result<()> {
     let client = remote::new_client();
     let (settings_tx, settings_rx) = tokio::sync::watch::channel(config.settings.clone());
     let app = App::new(config, handle, settings_tx, client);
+    // 写盘能力启动探测（提示面专用，不裁决写路径；微秒级 IO 同步调用，
+    // 20-api §1.2）：结果写入 AppState 供状态栏/设置弹窗消费，实际路径由
+    // apply 后回填自愈
+    {
+        let capability = apply::probe_write_capability();
+        if let Some(c) = &capability {
+            info!("写盘能力探测: {c:?}");
+        }
+        app.write_state().write_capability = capability;
+    }
     // 首启导入反馈线穿（r5b-plan §4）：run_native 之前写（单线程 happens-before，
     // UiApp 在 AppCreator 回调才读）；Loaded 无横幅不写入
     if !matches!(startup, store::StartupLoad::Loaded) {

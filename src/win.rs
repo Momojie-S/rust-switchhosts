@@ -33,7 +33,9 @@ pub fn acquire_single_instance() -> bool {
     true
 }
 
-/// 当前进程是否以管理员身份运行（写系统 hosts 的前提）
+/// 当前进程是否以管理员身份运行（提权即写盘能力常态可原子写；非提权时
+/// hosts 写盘取决于文件权限：目录不可建文件时降级直写仍可生效，目录与
+/// 文件均不可写才失败——hosts-merge.md §5.4）
 pub fn is_elevated() -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Security::{

@@ -6242,6 +6242,7 @@ mod snapshot_tests {
             invalid_lines: 0,
             error: Some("mock apply 失败".to_string()),
             post_cmd_error: None,
+            fallback_used: false,
         });
         h.run(); // 状态栏出现「重新应用」钮
         h.get_by_label("重新应用（重试写入系统 hosts）").click();

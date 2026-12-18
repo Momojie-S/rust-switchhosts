@@ -159,6 +159,9 @@ pub struct ApplyStatus {
     pub error: Option<String>,
     /// apply 后置命令的异步执行错误（命令后台跑，完成经此显式可见；成功清空）
     pub post_cmd_error: Option<String>,
+    /// 本次写入走了直写降级（在 hosts 目录建临时文件被拒、非原子直写成功）；
+    /// UI 状态栏「✓ 已应用 · 直写」标记与 MCP `used_fallback` 的数据源
+    pub fallback_used: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +212,11 @@ pub struct AppState {
     /// 热键失败不入此源（hotkey_error 自有生命周期，弹窗分源只读呈现）。
     /// 运行时字段，不入盘
     pub settings_save_error: Option<String>,
+    /// 写盘能力（启动探测，仅提示面；apply_now_policy 按实际落盘路径回填
+    /// 自愈——直写成功 → DirectOnly，原子成功 → Atomic；失败不回填，
+    /// 「写盘 ✓」与「apply ✗」短暂并存属已知留痕，r2-N-M15）。
+    /// 运行时字段，不入盘；None = 未探测/探测不定（测试、启动前、占用类干扰）
+    pub write_capability: Option<apply::WriteCapability>,
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +285,7 @@ impl App {
             conflict_dismissed: false,
             startup_notice: None,
             settings_save_error: None,
+            write_capability: None,
         };
         Self {
             state: Arc::new(RwLock::new(state)),
@@ -412,6 +421,7 @@ impl App {
             invalid_lines: report.invalid_lines,
             error: report.error.clone(),
             post_cmd_error,
+            fallback_used: report.fallback_used,
         });
         (persist_r, report.error)
     }
@@ -429,7 +439,8 @@ impl App {
 
     // -- apply ---------------------------------------------------------------
 
-    /// 渲染 + 合并 + 冲突检测 + 备份 + 原子写系统 hosts（+flushdns，视 settings）。
+    /// 渲染 + 合并 + 冲突检测 + 备份 + 写盘（原子优先；在 hosts 目录建临时
+    /// 文件被拒时降级直写，hosts-merge.md §5.4）+ flushdns（视 settings）。
     /// GUI 全路径默认 Ask（冲突跳写 + 置 pending_conflict 交模态二选一）；
     /// MCP/模态解决路径用 [`Self::apply_now_policy`]（Overwrite）。
     /// 经 io_gate 与 persist 串行化。失败显式反馈（AGENTS.md §4.4）。
@@ -476,6 +487,7 @@ impl App {
                         invalid_lines: 0,
                         error: Some(format!("apply 任务 join 失败: {e}")),
                         external_overwritten: false,
+                        fallback_used: false,
                     },
                     None,
                 )
@@ -495,6 +507,14 @@ impl App {
             } else if report.ok {
                 st.pending_conflict = None;
                 st.conflict_dismissed = false;
+                // 写盘能力回填（自愈，r2-N-M15）：按实际落盘路径——直写成功
+                // → DirectOnly、原子成功 → Atomic；失败不回填（走 else 分支
+                // 之外，能力态保持原值）
+                st.write_capability = Some(if report.fallback_used {
+                    apply::WriteCapability::DirectOnly
+                } else {
+                    apply::WriteCapability::Atomic
+                });
             }
             // post_cmd_error 保留上一轮值（post_cmd 异步执行，完成时单独更新此字段）
             let post_cmd_error = st
@@ -509,6 +529,7 @@ impl App {
                 invalid_lines: report.invalid_lines,
                 error: report.error.clone(),
                 post_cmd_error,
+                fallback_used: report.fallback_used,
             });
         }
         self.waker.wake();
@@ -1756,5 +1777,112 @@ mod tests {
             ThemePref::System
         );
         assert!(serde_json::from_str::<ThemePref>("\"blue\"").is_err());
+    }
+
+    // -- 直写降级接线（C 组，40-acceptance §3）--------------------------------
+
+    /// C1：apply_now_policy 透传 fallback_used 进 ApplyStatus（:504 主构造），
+    /// 原子（false）与降级（true）两态各断言一次
+    #[tokio::test]
+    async fn t_apply_status_fallback_passthrough() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("a", "dev", true, "1.1.1.1 dev.local")]);
+        // 原子路径：false 透传
+        let report = app.apply_now().await;
+        assert!(report.ok && !report.fallback_used);
+        assert!(
+            !app.read_state()
+                .apply_status
+                .as_ref()
+                .expect("ApplyStatus 应已写入")
+                .fallback_used,
+            "原子路径 fallback_used=false 透传"
+        );
+        // 降级路径：true 透传
+        let mut g = testutil::DenyGuard::deny_write_append(testutil::hosts_dir());
+        let report = app.apply_now().await;
+        assert!(report.ok && report.fallback_used, "降级成功: {:?}", report.error);
+        assert!(
+            app.read_state()
+                .apply_status
+                .as_ref()
+                .expect("ApplyStatus 应已写入")
+                .fallback_used,
+            "降级路径 fallback_used=true 透传"
+        );
+        assert!(g.remove());
+    }
+
+    /// C2：能力回填自愈——原子成功回填 Atomic；直写成功回填 DirectOnly；
+    /// 失败不回填（断言前先把能力态置为有值再令 apply 失败——区分「未回填」
+    /// 与「回填成空」，r4-R4-M11.4）
+    #[tokio::test]
+    async fn t_capability_backfill() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("a", "dev", true, "1.1.1.1 dev.local")]);
+        // 原子成功 → Atomic
+        let report = app.apply_now().await;
+        assert!(report.ok);
+        assert_eq!(
+            app.read_state().write_capability,
+            Some(apply::WriteCapability::Atomic),
+            "原子成功回填 Atomic"
+        );
+        // 直写成功 → DirectOnly
+        let mut g = testutil::DenyGuard::deny_write_append(testutil::hosts_dir());
+        let report = app.apply_now().await;
+        assert!(report.ok && report.fallback_used);
+        assert_eq!(
+            app.read_state().write_capability,
+            Some(apply::WriteCapability::DirectOnly),
+            "直写成功回填 DirectOnly（自愈）"
+        );
+        assert!(g.remove());
+        // 失败不回填：句柄「共享读写、不共享删除」占住 hosts → rename 失败；
+        // 先置有值（DirectOnly）→ 失败后仍为 DirectOnly
+        let _h = testutil::HeldHandle::open(
+            &testutil::hosts_file(),
+            testutil::SHARE_READ_WRITE_NO_DELETE,
+        );
+        app.write_state().write_capability = Some(apply::WriteCapability::DirectOnly);
+        let report = app.apply_now().await;
+        assert!(!report.ok, "rename 被拒不降级，显式失败");
+        assert!(
+            !report.fallback_used,
+            "rename 失败不降级（A6a 语义在编排层）"
+        );
+        assert_eq!(
+            app.read_state().write_capability,
+            Some(apply::WriteCapability::DirectOnly),
+            "失败不回填——保持置入的原值（区分「未回填」与「回填成空」）"
+        );
+    }
+
+    /// C3：退出同步 flush 路径透传 fallback_used、不回填能力（能力态保持
+    /// 调用前的值）
+    #[tokio::test]
+    async fn t_quit_flush_fallback_passthrough() {
+        let _g = testutil::io_lock();
+        testutil::write_hosts("127.0.0.1 localhost\n");
+        let app = app_with(vec![local("a", "dev", true, "1.1.1.1 dev.local")]);
+        // 能力态置 None（调用前状态），退出 flush 后应保持 None（不回填）
+        app.write_state().write_capability = None;
+        let (persist_r, apply_err) = app.flush_and_apply_sync();
+        assert!(persist_r.is_ok(), "persist 应成功");
+        assert!(apply_err.is_none(), "apply 应成功: {apply_err:?}");
+        let st = app.read_state();
+        assert!(
+            !st.apply_status
+                .as_ref()
+                .expect("ApplyStatus 应已写入")
+                .fallback_used,
+            "fallback_used 透传（原子路径 false）"
+        );
+        assert_eq!(
+            st.write_capability, None,
+            "退出 flush 路径不回填能力"
+        );
     }
 }

@@ -1,9 +1,14 @@
-//! 测试专用环境：把 store 的 config 目录与系统 hosts 路径重定向到进程级临时目录。
-//! `cargo test` 全部测试共享同一套 override（OnceLock 语义），需要特定 hosts
-//! 内容的测试直接重写 `test_root()/hosts` 文件。
+//! 测试专用环境：把 store 的 config 目录与系统 hosts 路径重定向到进程级临时目录
+//! （hosts 在 `test_root()/etc/hosts`——独立子目录，供访问控制类测试对目录本身
+//! 加 deny 而不波及共享根目录）。`cargo test` 全部测试共享同一套 override
+//! （OnceLock 语义），需要特定 hosts 内容的测试直接重写 `hosts_file()` 文件。
+//!
+//! 另含访问控制测试基建（直写降级批）：icacls deny 守卫（`DenyGuard`，SID 形式
+//! 加拒绝项 / 显式 remove + Drop 兜底）与 `share_mode` 占用句柄夹具（`HeldHandle`）。
 
 #![cfg(test)]
 
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -36,7 +41,11 @@ pub fn test_root() -> &'static Path {
             std::env::temp_dir().join(format!("rust-switchhosts-tests-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建测试目录失败");
-        let hosts = dir.join("hosts");
+        // hosts 放独立子目录 etc/：ACL 类测试对目录本身加 deny（拦新建临时文件）
+        // 时不波及共享根目录（r2 已核对全仓夹具访问无旁路）；**先建目录再设覆盖**
+        let etc = dir.join("etc");
+        std::fs::create_dir_all(&etc).expect("创建测试 etc 目录失败");
+        let hosts = etc.join("hosts");
         std::fs::write(&hosts, "127.0.0.1 localhost\n").expect("写测试 hosts 失败");
         crate::store::set_test_overrides(dir.clone(), hosts);
         crate::store::set_test_sh_dir(dir.join(".SwitchHosts"));
@@ -45,7 +54,126 @@ pub fn test_root() -> &'static Path {
 }
 
 pub fn hosts_file() -> PathBuf {
-    test_root().join("hosts")
+    test_root().join("etc").join("hosts")
+}
+
+/// hosts 夹具所在目录（`test_root()/etc`）——ACL 类测试对目录本身加 deny 的目标
+pub fn hosts_dir() -> PathBuf {
+    test_root().join("etc")
+}
+
+// ---------------------------------------------------------------------------
+// 访问控制测试基建（直写降级批；30-spec §2.5 ACL 测试守则）
+// ---------------------------------------------------------------------------
+
+/// `icacls` 的 `CREATE_NO_WINDOW`：测试进程 spawn 控制台程序避免闪黑窗
+const ICACLS_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Users 组 SID（icacls 用 `*SID` 形式——不受系统语言影响，对提权/非提权进程
+/// 均生效）
+const USERS_SID: &str = "*S-1-5-32-545";
+
+/// 跑 icacls 子命令，返回退出码是否为 0（**只判退出码不解析输出**——本机
+/// 输出中文，r2 守则）
+fn icacls_exit_ok(path: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .creation_flags(ICACLS_NO_WINDOW)
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+/// icacls deny 守卫：构造时对目标路径加 Users 组 deny ACE（`(WD,AD)`，写数据 +
+/// 追加数据——拦新建/写入，不拦读），显式 `remove()` 撤销；Drop 仅兜底
+/// （已移除则不动、失败不 panic 只记一行）。
+///
+/// 守则（30-spec §2.5）：
+/// - 目录 deny **不加继承标志**（icacls 默认即不加、只作用目录本身；加了
+///   `(OI)(CI)` 会让目录内已有文件立刻继承拒绝项）
+/// - 撤销命令 `icacls <路径> /remove:d *S-1-5-32-545` **不带权限掩码**——带掩码
+///   写法静默无效（提示处理 0 个文件、退出码 1337、拒绝项残留，r4-R4-M5）
+/// - icacls 本身失败 = 测试显式红（环境问题不得静默跳过，AGENTS.md §6.4）
+/// - 声明顺序：`io_lock` 在前、守卫在后（Rust 逆序 Drop：守卫先移除拒绝、再放锁）
+pub struct DenyGuard {
+    path: PathBuf,
+    removed: bool,
+}
+
+impl DenyGuard {
+    /// 对路径加 deny `(WD,AD)`（不加继承标志）。icacls 失败即 panic（显式红）
+    pub fn deny_write_append(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        assert!(
+            icacls_exit_ok(&path, &["/deny", &format!("{USERS_SID}:(WD,AD)")]),
+            "icacls 加拒绝项失败（路径 {}）——ACL 夹具环境问题，测试显式红",
+            path.display()
+        );
+        Self {
+            path,
+            removed: false,
+        }
+    }
+
+    /// 显式撤销拒绝项（`/remove:d` **不带权限掩码**）。可重复调用；返回撤销
+    /// 是否成功（退出码 0）。测试体末尾调用并断言
+    pub fn remove(&mut self) -> bool {
+        if self.removed {
+            return true;
+        }
+        let ok = icacls_exit_ok(&self.path, &["/remove:d", USERS_SID]);
+        if ok {
+            self.removed = true;
+        }
+        ok
+    }
+}
+
+impl Drop for DenyGuard {
+    fn drop(&mut self) {
+        if self.removed {
+            return; // 已显式移除，兜底不动
+        }
+        if !self.remove() {
+            // 兜底失败不 panic（Drop 中 panic 会连环炸）；记一行留痕
+            eprintln!(
+                "[testutil] DenyGuard Drop 兜底撤销失败（路径 {}）——拒绝项可能残留",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// `share_mode` 占用句柄夹具：以指定共享模式打开文件并持住句柄，Drop 时关闭。
+/// 构造失败 panic（夹具自身失败 = 环境问题，显式红）
+///
+/// 典型用法（r2 实验六）：
+/// - `SHARE_READ_WRITE_NO_DELETE`（共享读写、不共享删除）占住 hosts → 其他
+///   rename（替换目标 = 需删除）报 os error 5
+/// - `SHARE_NONE`（独占）占住 hosts → 其他写打开报 os error 32
+pub struct HeldHandle {
+    _file: std::fs::File,
+}
+
+/// 共享读 + 共享写、**不共享删除**（FILE_SHARE_READ | FILE_SHARE_WRITE）
+pub const SHARE_READ_WRITE_NO_DELETE: u32 = 0x0000_0001 | 0x0000_0002;
+
+/// 独占（不共享任何访问）
+pub const SHARE_NONE: u32 = 0x0000_0000;
+
+impl HeldHandle {
+    /// 以读+写访问权、指定共享模式打开文件（不 truncate）
+    pub fn open(path: &Path, share_mode: u32) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(share_mode)
+            .open(path)
+            .unwrap_or_else(|e| panic!("占用句柄夹具打开失败（{}）: {e}", path.display()));
+        Self { _file: file }
+    }
 }
 
 /// 覆写测试 hosts 文件内容。快照文件（hosts.last）是 hosts 的衍生物，
